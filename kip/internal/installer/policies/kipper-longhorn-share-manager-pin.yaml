@@ -1,0 +1,41 @@
+# Keeps encrypted shared volumes on server nodes by requiring their Longhorn
+# share-manager pods to select control-plane nodes. Applies at pod creation in
+# longhorn-system to pods labeled longhorn.io/component=share-manager with a
+# container's ENCRYPTED environment variable set to the literal value "True".
+# Plain shared volumes and updates to existing pods are unaffected.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kipper-longhorn-share-manager-pin
+  labels:
+    app.kubernetes.io/managed-by: kipper
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: longhorn-system
+    objectSelector:
+      matchLabels:
+        longhorn.io/component: share-manager
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    - name: encrypted
+      expression: "object.spec.containers.exists(c, has(c.env) && c.env.exists(e, e.name == 'ENCRYPTED' && has(e.value) && e.value == 'True'))"
+  validations:
+    - expression: "has(object.spec.nodeSelector) && 'node-role.kubernetes.io/control-plane' in object.spec.nodeSelector && object.spec.nodeSelector['node-role.kubernetes.io/control-plane'] == 'true'"
+      message: "An encrypted shared volume runs only on a server node: its share-manager pod must select node-role.kubernetes.io/control-plane=true."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kipper-longhorn-share-manager-pin
+  labels:
+    app.kubernetes.io/managed-by: kipper
+spec:
+  policyName: kipper-longhorn-share-manager-pin
+  validationActions: ["Deny"]
