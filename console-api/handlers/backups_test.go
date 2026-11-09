@@ -113,6 +113,7 @@ func TestBackupsCreateSharesTheBackupSelection(t *testing.T) {
 		spec := createdSpec(t, h, backupGVR)
 		assert.Contains(t, spec["includedClusterScopedResources"], "projects.kipper.run", body)
 		assert.Contains(t, spec["excludedNamespaceScopedResources"], "orders.acme.cert-manager.io", body)
+		assert.Contains(t, spec, "labelSelector", "%s: share-manager pods stay out of console backups", body)
 		if wantExcludedNamespaces {
 			// Excluding velero prevents backups from hanging while reading their own MinIO storage.
 			assert.Contains(t, spec["excludedNamespaces"], "velero", body)

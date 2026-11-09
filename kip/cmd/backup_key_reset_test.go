@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"strings"
 	"testing"
@@ -105,10 +106,11 @@ func (h *outdatedScheduleHost) Run(cmd string) (string, error) {
 		return "schedule.velero.io/weekly-system", nil
 	case strings.Contains(cmd, "managed-by=Helm") && h.scoped:
 		h.ran = append(h.ran, cmd)
-		return `weekly-system=["` + strings.Join(backupscope.TransientResources(), `","`) + `"]`, nil
+		selector, _ := json.Marshal(backupscope.ShareManagerSelector())
+		return "weekly-system\t" + `["` + strings.Join(backupscope.TransientResources(), `","`) + `"]` + "\t" + string(selector), nil
 	case strings.Contains(cmd, "managed-by=Helm"):
 		h.ran = append(h.ran, cmd)
-		return `weekly-system=["certificaterequests.cert-manager.io"]`, nil
+		return "weekly-system\t" + `["certificaterequests.cert-manager.io"]` + "\t", nil
 	}
 	return h.routedHost.Run(cmd)
 }

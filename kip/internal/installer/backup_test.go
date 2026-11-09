@@ -156,6 +156,9 @@ func TestVeleroManifestSchedulesBackUpKipperClusterObjects(t *testing.T) {
 		assert.NotContains(t, template, "excludedResources", "%s: Velero rejects old filters next to scoped ones", name)
 		assert.ElementsMatch(t, backupscope.BackedUpClusterResources(), template["includedClusterScopedResources"], name)
 		assert.ElementsMatch(t, backupscope.TransientResources(), template["excludedNamespaceScopedResources"], name)
+		assert.Equal(t, map[string]any{"matchExpressions": []any{map[string]any{
+			"key": backupscope.ShareManagerLabel, "operator": "NotIn", "values": []any{backupscope.ShareManagerComponent},
+		}}}, template["labelSelector"], "%s: share-manager pods stay out of scheduled backups", name)
 	}
 }
 

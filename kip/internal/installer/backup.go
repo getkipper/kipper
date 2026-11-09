@@ -682,7 +682,13 @@ func veleroManifest(cfg *BackupStorageConfig, selinux bool) string {
 	scopeBlock := "          excludedNamespaceScopedResources:\n" +
 		renderYAMLList(backupscope.TransientResources(), "            ") +
 		"\n          includedClusterScopedResources:\n" +
-		renderYAMLList(backupscope.BackedUpClusterResources(), "            ")
+		renderYAMLList(backupscope.BackedUpClusterResources(), "            ") +
+		"\n          labelSelector:\n" +
+		"            matchExpressions:\n" +
+		"              - key: " + backupscope.ShareManagerLabel + "\n" +
+		"                operator: NotIn\n" +
+		"                values:\n" +
+		"                  - " + backupscope.ShareManagerComponent
 	return fmt.Sprintf(`apiVersion: helm.cattle.io/v1
 kind: HelmChart
 metadata:

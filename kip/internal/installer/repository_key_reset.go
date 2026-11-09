@@ -70,8 +70,9 @@ type BackupMirror struct {
 // RepositoryKeyReset describes the scope of a backup repository key reset.
 // Run deletes every backup in the bucket and every Velero record of one,
 // creates a new key on the server and takes a full backup from each schedule
-// unless OutdatedSchedule is set. OutdatedSchedule names a schedule missing
-// transient-resource exclusions on a cluster stopped by an unfinished reset.
+// in kip's Velero chart unless OutdatedSchedule is set. OutdatedSchedule names
+// a schedule missing kip's backup exclusions on a cluster stopped by an
+// unfinished reset.
 // In that case, Run applies the exclusions to kip's schedules before restarting
 // Velero and skips new backups. Run kip upgrade to update the rest of the chart.
 // Run sets VersionsUnchecked when older object versions may remain because
@@ -106,10 +107,10 @@ type ResetBackup struct {
 // are unconfigured, multiple backup locations exist, the default location is
 // read-only or has a prefix or invalid endpoint, or Velero is running with an
 // unfinished backup or restore. Read failures and unsupported Velero chart inputs
-// also return errors. A kip schedule missing transient-resource exclusions returns
-// an error unless an unfinished reset has stopped Velero. In that case, it records
-// OutdatedSchedule
-// so Run applies the exclusions to kip's schedules and skips new backups.
+// also return errors. A kip schedule missing transient-resource or share-manager
+// exclusions returns an error unless an unfinished reset has stopped Velero.
+// In that case, it records OutdatedSchedule so Run applies the exclusions to
+// kip's schedules and skips new backups.
 // When Velero is stopped, unfinished backup and restore records may be stale
 // and are ignored.
 func SurveyRepositoryKeyReset(client CommandRunner) (*RepositoryKeyReset, error) {
@@ -130,7 +131,7 @@ func SurveyRepositoryKeyReset(client CommandRunner) (*RepositoryKeyReset, error)
 			return nil, err
 		}
 		if !stoppedByReset {
-			return nil, fmt.Errorf("schedule %s predates the exclusion of Dex's signing keys and sessions, so the backups the reset takes would include them. "+
+			return nil, fmt.Errorf("schedule %s is missing kip's backup exclusions, so backups taken during the reset could include Dex's signing keys and sessions or Longhorn's share-manager pods. "+
 				"Run kip upgrade first, which updates kip's schedules. Nothing was changed", schedule)
 		}
 	}
@@ -203,28 +204,42 @@ func countBackupLocations(client CommandRunner) (int, error) {
 	return len(nonEmptyLines(out)), nil
 }
 
-// unscopedSchedule names the first schedule of kip's Velero chart whose
-// backups would include a transient resource, or returns an empty string when
-// they all exclude them. Schedules kip did not create are not checked, because
-// kip upgrade cannot change them and their own runs back up the same resources.
+// unscopedSchedule returns the first schedule in kip's Velero chart missing
+// a required transient-resource or share-manager exclusion, or an empty string
+// if all have the exclusions. Only kip's schedules are checked because
+// kip upgrade can update them. Other schedules run with their own selections.
 func unscopedSchedule(client CommandRunner) (string, error) {
-	out, err := client.Run(`kubectl -n velero get schedules.velero.io -l app.kubernetes.io/instance=velero,app.kubernetes.io/managed-by=Helm -o jsonpath='{range .items[*]}{.metadata.name}={.spec.template.excludedNamespaceScopedResources}{"\n"}{end}' 2>/dev/null`)
+	out, err := client.Run(`kubectl -n velero get schedules.velero.io -l app.kubernetes.io/instance=velero,app.kubernetes.io/managed-by=Helm -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.template.excludedNamespaceScopedResources}{"\t"}{.spec.template.labelSelector}{"\n"}{end}' 2>/dev/null`)
 	if err != nil {
 		return "", failedRead("listing backup schedules", out, err)
 	}
 	for _, line := range nonEmptyLines(out) {
-		name, excluded, _ := strings.Cut(line, "=")
+		fields := strings.SplitN(line, "\t", 3)
+		for len(fields) < 3 {
+			fields = append(fields, "")
+		}
+		name, excluded, rawSelector := fields[0], fields[1], strings.TrimSpace(fields[2])
 		for _, resource := range backupscope.TransientResources() {
 			if !strings.Contains(excluded, `"`+resource+`"`) {
 				return name, nil
 			}
 		}
+		var selector map[string]interface{}
+		if rawSelector != "" {
+			if err := json.Unmarshal([]byte(rawSelector), &selector); err != nil {
+				return "", fmt.Errorf("reading the label selector of schedule %s: %w", name, err)
+			}
+		}
+		if !backupscope.ExcludesShareManagers(selector) {
+			return name, nil
+		}
 	}
 	return "", nil
 }
 
-// scopeSchedules applies the resource filters rendered by kip upgrade to every
-// schedule in kip's Velero chart and verifies the transient-resource exclusions.
+// scopeSchedules applies the resource filters and label selector rendered by
+// kip upgrade to every schedule in kip's Velero chart, then verifies the
+// transient-resource and share-manager exclusions.
 // It removes the older excludedResources filter because Velero rejects it when
 // combined with scoped filters. Velero must be stopped to prevent outdated
 // schedules from backing up Dex's signing keys and sessions.
@@ -237,6 +252,8 @@ func scopeSchedules(client CommandRunner) error {
 		"excludedNamespaceScopedResources": backupscope.TransientResources(),
 		"includedClusterScopedResources":   backupscope.BackedUpClusterResources(),
 		"excludedResources":                nil,
+		"labelSelector":                    backupscope.ShareManagerSelector(),
+		"orLabelSelectors":                 nil,
 	}}})
 	if err != nil {
 		return err
@@ -252,7 +269,7 @@ func scopeSchedules(client CommandRunner) error {
 		return err
 	}
 	if schedule != "" {
-		return fmt.Errorf("schedule %s still backs up Dex's signing keys and sessions after kip added the exclusions", schedule)
+		return fmt.Errorf("schedule %s still lacks kip's backup exclusions after kip added them", schedule)
 	}
 	return nil
 }
@@ -460,7 +477,7 @@ func (r *RepositoryKeyReset) Run(progress func(string)) ([]ResetBackup, error) {
 	}
 
 	if r.OutdatedSchedule != "" {
-		progress("Excluding Dex's signing keys and sessions from kip's schedules")
+		progress("Adding kip's backup exclusions to its schedules")
 		if err := scopeSchedules(r.client); err != nil {
 			return nil, stopped(err)
 		}
@@ -472,7 +489,7 @@ func (r *RepositoryKeyReset) Run(progress func(string)) ([]ResetBackup, error) {
 	if r.OutdatedSchedule != "" {
 		return nil, nil
 	}
-	progress("Taking a full backup from each schedule")
+	progress("Taking a full backup from each of kip's schedules")
 	return r.backUpNow()
 }
 
@@ -881,9 +898,11 @@ func (r *RepositoryKeyReset) startVelero(replicas int) error {
 	}
 }
 
-// backUpNow starts a backup from every schedule and waits for all of them.
+// backUpNow starts a backup from every schedule in kip's Velero chart and
+// waits for all of them. Only these schedules have their selections checked
+// before the reset. Other schedules continue on their own timers.
 func (r *RepositoryKeyReset) backUpNow() ([]ResetBackup, error) {
-	out, err := r.client.Run(`kubectl -n velero get schedules.velero.io -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null`)
+	out, err := r.client.Run(`kubectl -n velero get schedules.velero.io -l app.kubernetes.io/instance=velero,app.kubernetes.io/managed-by=Helm -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null`)
 	if err != nil {
 		return nil, failedRead("listing backup schedules", out, err)
 	}

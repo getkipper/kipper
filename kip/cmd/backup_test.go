@@ -61,6 +61,7 @@ func TestBuildBackupCR(t *testing.T) {
 			assert.Equal(t, "default", spec["storageLocation"])
 			assert.Equal(t, true, spec["defaultVolumesToFsBackup"])
 			assert.NotContains(t, spec, "excludedResources", "Velero rejects old filters next to scoped ones")
+			assert.Contains(t, spec, "labelSelector", "share-manager pods stay out of every backup, system backups included")
 			if tt.includeSystem {
 				assert.Equal(t, []interface{}{"*"}, spec["includedClusterScopedResources"], "a whole-cluster backup keeps every cluster-scoped kind")
 			} else {

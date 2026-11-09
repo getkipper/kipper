@@ -21,6 +21,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/getkipper/kipper/controller/pkg/backupscope"
 	"github.com/getkipper/kipper/kip/internal/backuplocation"
 	"github.com/getkipper/kipper/kip/internal/velerolabel"
 )
@@ -2347,4 +2348,26 @@ func TestStartBackupRefusesReadOnlyStorage(t *testing.T) {
 	list, err := client.Resource(veleroBackupGVR).Namespace(VeleroNamespace).List(context.Background(), metav1.ListOptions{})
 	require.NoError(t, err)
 	assert.Empty(t, list.Items, "no Backup is created on read-only storage")
+}
+
+// Both AI backups exclude Longhorn's share-manager pods. The configuration
+// backup also retains its Kipper label filter to select only AI resources.
+func TestCreateBackupLeavesShareManagerPodsOut(t *testing.T) {
+	client := veleroDynamicFake()
+	markCompletedOnGet(client, veleroBackupGVR)
+	inst := fastInstaller(client, installedNamespace(), aiConfigSecret())
+
+	_, err := inst.CreateBackup(context.Background(), "scoped")
+	require.NoError(t, err)
+
+	for _, name := range []string{"scoped", "scoped" + configBackupSuffix} {
+		got, err := client.Tracker().Get(veleroBackupGVR, VeleroNamespace, name)
+		require.NoError(t, err)
+		selector, _, _ := unstructured.NestedMap(got.(*unstructured.Unstructured).Object, "spec", "labelSelector")
+		assert.True(t, backupscope.ExcludesShareManagers(selector), name)
+	}
+	sibling, err := client.Tracker().Get(veleroBackupGVR, VeleroNamespace, "scoped"+configBackupSuffix)
+	require.NoError(t, err)
+	labels, _, _ := unstructured.NestedStringMap(sibling.(*unstructured.Unstructured).Object, "spec", "labelSelector", "matchLabels")
+	assert.Equal(t, "kipper-ai", labels["app.kubernetes.io/part-of"])
 }

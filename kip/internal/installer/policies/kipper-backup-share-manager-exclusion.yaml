@@ -1,0 +1,49 @@
+# New Velero Backups that can include longhorn-system must exclude Longhorn's
+# share-manager pods with longhorn.io/component NotIn (share-manager).
+# Each orLabelSelectors branch must include that requirement. Backups that
+# explicitly exclude longhorn-system or include only literal names of other
+# namespaces are exempt because those pods are outside their scope.
+# Velero's own account is exempt so scheduled and synced backups keep working.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: kipper-backup-share-manager-exclusion
+  labels:
+    app.kubernetes.io/managed-by: kipper
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["velero.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["backups"]
+  matchConditions:
+    - name: not-velero
+      expression: "request.userInfo.username != 'system:serviceaccount:velero:velero-server'"
+  variables:
+    - name: included
+      expression: "has(object.spec) && has(object.spec.includedNamespaces) && object.spec.includedNamespaces != null ? object.spec.includedNamespaces : []"
+    - name: excluded
+      expression: "has(object.spec) && has(object.spec.excludedNamespaces) && object.spec.excludedNamespaces != null ? object.spec.excludedNamespaces : []"
+    - name: outsideLonghorn
+      expression: "'longhorn-system' in variables.excluded || (size(variables.included) > 0 && variables.included.all(n, n != 'longhorn-system' && n.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')))"
+    - name: orSelectors
+      expression: "has(object.spec) && has(object.spec.orLabelSelectors) && object.spec.orLabelSelectors != null ? object.spec.orLabelSelectors : []"
+    - name: labelSelectorExcludes
+      expression: "has(object.spec) && has(object.spec.labelSelector) && object.spec.labelSelector != null && has(object.spec.labelSelector.matchExpressions) && object.spec.labelSelector.matchExpressions.exists(r, r.key == 'longhorn.io/component' && r.operator == 'NotIn' && has(r.values) && 'share-manager' in r.values)"
+    - name: orSelectorsExclude
+      expression: "variables.orSelectors.all(s, s != null && has(s.matchExpressions) && s.matchExpressions.exists(r, r.key == 'longhorn.io/component' && r.operator == 'NotIn' && has(r.values) && 'share-manager' in r.values))"
+  validations:
+    - expression: "variables.outsideLonghorn || (size(variables.orSelectors) > 0 ? variables.orSelectorsExclude : variables.labelSelectorExcludes)"
+      message: "This backup can include the longhorn-system namespace, so its label selector must exclude Longhorn's share-manager pods with longhorn.io/component NotIn (share-manager). Create it with a current version of kip, which adds that selector."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: kipper-backup-share-manager-exclusion
+  labels:
+    app.kubernetes.io/managed-by: kipper
+spec:
+  policyName: kipper-backup-share-manager-exclusion
+  validationActions: ["Deny"]

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/getkipper/kipper/controller/pkg/backupscope"
 	"github.com/getkipper/kipper/kip/internal/backuplocation"
 	"github.com/getkipper/kipper/kip/internal/velerolabel"
 
@@ -511,6 +512,7 @@ func (i *Installer) refuseIfBackupNameTaken(ctx context.Context, name string) er
 }
 
 func (i *Installer) createVeleroBackup(ctx context.Context, name string, spec map[string]interface{}, annotations map[string]string) error {
+	backupscope.ExcludeShareManagers(spec)
 	meta := map[string]interface{}{
 		"name":      name,
 		"namespace": VeleroNamespace,

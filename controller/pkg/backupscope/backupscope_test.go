@@ -159,3 +159,88 @@ func TestUnfinishedCountsEveryPhaseThatIsNotAnEnd(t *testing.T) {
 		assert.False(t, Unfinished(phase), phase)
 	}
 }
+
+func shareManagerExclusion() map[string]interface{} {
+	return map[string]interface{}{"key": ShareManagerLabel, "operator": "NotIn", "values": []interface{}{ShareManagerComponent}}
+}
+
+// Longhorn's share-manager pods are recreated from their volume, so no backup
+// needs them. Objects without the label still match NotIn.
+func TestBackupLeavesShareManagerPodsOut(t *testing.T) {
+	spec := map[string]interface{}{}
+	Backup(spec)
+	assert.Equal(t, map[string]interface{}{"matchExpressions": []interface{}{shareManagerExclusion()}}, spec["labelSelector"])
+	assert.NotContains(t, spec, "orLabelSelectors")
+
+	spec = map[string]interface{}{}
+	BackupWholeCluster(spec)
+	assert.Equal(t, map[string]interface{}{"matchExpressions": []interface{}{shareManagerExclusion()}}, spec["labelSelector"])
+}
+
+// Velero allows at most one selector field, so the exclusion extends the
+// selector the caller supplied.
+func TestBackupAddsTheExclusionToAnExistingSelector(t *testing.T) {
+	spec := map[string]interface{}{"labelSelector": map[string]interface{}{
+		"matchLabels":      map[string]interface{}{"app": "db"},
+		"matchExpressions": []interface{}{map[string]interface{}{"key": "tier", "operator": "Exists"}},
+	}}
+	Backup(spec)
+	assert.Equal(t, map[string]interface{}{
+		"matchLabels": map[string]interface{}{"app": "db"},
+		"matchExpressions": []interface{}{
+			map[string]interface{}{"key": "tier", "operator": "Exists"},
+			shareManagerExclusion(),
+		},
+	}, spec["labelSelector"])
+
+	spec = map[string]interface{}{"orLabelSelectors": []interface{}{
+		map[string]interface{}{"matchLabels": map[string]interface{}{"app": "db"}},
+		map[string]interface{}{"matchLabels": map[string]interface{}{"app": "web"}},
+	}}
+	Backup(spec)
+	assert.NotContains(t, spec, "labelSelector")
+	assert.Equal(t, []interface{}{
+		map[string]interface{}{"matchLabels": map[string]interface{}{"app": "db"}, "matchExpressions": []interface{}{shareManagerExclusion()}},
+		map[string]interface{}{"matchLabels": map[string]interface{}{"app": "web"}, "matchExpressions": []interface{}{shareManagerExclusion()}},
+	}, spec["orLabelSelectors"])
+
+	Backup(spec)
+	assert.Len(t, spec["orLabelSelectors"].([]interface{})[0].(map[string]interface{})["matchExpressions"], 1, "a second call adds nothing")
+}
+
+// A NotIn requirement for another component still matches share-manager pods,
+// so the selector also needs a requirement that excludes share-manager.
+func TestBackupExcludesShareManagersPastANotInForAnotherComponent(t *testing.T) {
+	other := map[string]interface{}{"key": ShareManagerLabel, "operator": "NotIn", "values": []interface{}{"engine"}}
+	spec := map[string]interface{}{"labelSelector": map[string]interface{}{"matchExpressions": []interface{}{other}}}
+	Backup(spec)
+	assert.Equal(t, []interface{}{other, shareManagerExclusion()}, spec["labelSelector"].(map[string]interface{})["matchExpressions"])
+
+	spec = map[string]interface{}{"orLabelSelectors": []interface{}{
+		map[string]interface{}{"matchExpressions": []interface{}{other}},
+	}}
+	Backup(spec)
+	assert.Equal(t, []interface{}{other, shareManagerExclusion()},
+		spec["orLabelSelectors"].([]interface{})[0].(map[string]interface{})["matchExpressions"])
+}
+
+// Velero rejects both selector fields together, even when orLabelSelectors is empty.
+func TestBackupDropsAnEmptyOrSelectorList(t *testing.T) {
+	spec := map[string]interface{}{"orLabelSelectors": []interface{}{}}
+	Backup(spec)
+	assert.NotContains(t, spec, "orLabelSelectors")
+	assert.Equal(t, map[string]interface{}{"matchExpressions": []interface{}{shareManagerExclusion()}}, spec["labelSelector"])
+}
+
+func TestExcludesShareManagers(t *testing.T) {
+	assert.False(t, ExcludesShareManagers(nil))
+	assert.False(t, ExcludesShareManagers(map[string]interface{}{"matchExpressions": []interface{}{
+		map[string]interface{}{"key": ShareManagerLabel, "operator": "NotIn", "values": []interface{}{"engine"}},
+	}}))
+	assert.False(t, ExcludesShareManagers(map[string]interface{}{"matchExpressions": []interface{}{
+		map[string]interface{}{"key": ShareManagerLabel, "operator": "In", "values": []interface{}{ShareManagerComponent}},
+	}}))
+	assert.True(t, ExcludesShareManagers(map[string]interface{}{"matchExpressions": []interface{}{
+		map[string]interface{}{"key": ShareManagerLabel, "operator": "NotIn", "values": []interface{}{"engine", ShareManagerComponent}},
+	}}))
+}

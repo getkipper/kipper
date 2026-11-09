@@ -47,18 +47,19 @@ kip stops Velero, waits for the node agents to finish their transfers and
 deletes the backups, restores, Kopia and Restic repositories, and incomplete
 uploads in the bucket, including older object versions where the store lists
 them. Then it deletes Velero's records of them, creates a new key on the
-server and starts Velero again. Finally, it takes a full backup from each
-schedule and waits for all of them to complete. The command asks for the
-bucket's name before deleting anything. It supports clusters with exactly
+server and starts Velero again. Finally, it takes a full backup from each of
+kip's schedules and waits for all of them to complete. Schedules you created
+yourself continue on their own schedules. The command asks for the bucket's
+name before deleting anything. It supports clusters with exactly
 one backup location. It refuses a bucket whose default retention locks every
 object, a versioned bucket whose versions kip cannot list, Velero chart
 settings kip does not set, such as set overrides or a HelmChartConfig, and a
-kip schedule that predates the exclusion of Dex's signing keys and sessions.
-Run kip upgrade to update these schedules. If an earlier reset is unfinished,
-kip adds the exclusion to its schedules before it starts Velero, finishes the
-reset without taking backups, then asks you to run kip upgrade and kip backup
-create. The command warns when the store prevents it from listing object
-versions or incomplete uploads.
+kip schedule missing the backup exclusions for Dex's signing keys and
+sessions or Longhorn's share-manager pods. Run kip upgrade to update these
+schedules. If an earlier reset is unfinished, kip adds the exclusions to its
+schedules before it starts Velero, finishes the reset without taking backups,
+then asks you to run kip upgrade and kip backup create. The command warns when
+the store prevents it from listing object versions or incomplete uploads.
 
 A backup mirror keeps its existing copies, each locked for at least the
 mirror's retention period. Their volume data needs the old key, so export it
@@ -169,10 +170,10 @@ func resetRepositoryKeyOn(server installer.CommandRunner, in io.Reader, out io.W
 	say(out, "  This deletes every backup of this cluster in bucket %s at %s: %d backups and %d volume repositories.\n",
 		reset.Bucket, reset.Endpoint, reset.Backups, reset.Repositories)
 	if reset.OutdatedSchedule == "" {
-		say(out, "  kip then creates a new key on the server and takes a full backup from each schedule.\n")
+		say(out, "  kip then creates a new key on the server and takes a full backup from each of its schedules.\n")
 	} else {
-		say(out, "  kip then creates a new key on the server. Schedule %s predates the exclusion of Dex's signing keys and sessions,\n", reset.OutdatedSchedule)
-		say(out, "  so kip adds the exclusion to its schedules before it starts Velero. kip upgrade can update the rest of the\n")
+		say(out, "  kip then creates a new key on the server. Schedule %s predates kip's backup exclusions,\n", reset.OutdatedSchedule)
+		say(out, "  so kip adds them to its schedules before it starts Velero. kip upgrade can update the rest of the\n")
 		say(out, "  Velero chart only after the reset finishes, so this reset skips taking new backups.\n")
 	}
 	say(out, "  Velero is stopped during cleanup and key replacement, so backups and restores wait.\n")
