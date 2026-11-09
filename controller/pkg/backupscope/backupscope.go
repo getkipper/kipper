@@ -77,15 +77,90 @@ func BackedUpClusterResources() []string {
 	return append(projectResources(), clusterIdentityResources()...)
 }
 
+// ShareManagerLabel and ShareManagerComponent identify Longhorn's
+// share-manager pods for exclusion from backups. Longhorn recreates these
+// pods from their volumes.
+const (
+	ShareManagerLabel     = "longhorn.io/component"
+	ShareManagerComponent = "share-manager"
+)
+
 // Backup overwrites excludedNamespaceScopedResources and
 // includedClusterScopedResources in a non-nil Velero Backup spec with the
 // cert-manager issuance and Dex key and session exclusions, plus the Kipper
-// cluster resource selection.
+// cluster resource selection. It also excludes share-manager pods through
+// ExcludeShareManagers.
 // Callers control namespace selection. Velero's scoped filters cannot be
 // combined with includedResources, excludedResources or includeClusterResources.
 func Backup(spec map[string]interface{}) {
 	spec["excludedNamespaceScopedResources"] = toAnySlice(TransientResources())
 	spec["includedClusterScopedResources"] = toAnySlice(BackedUpClusterResources())
+	ExcludeShareManagers(spec)
+}
+
+// ExcludeShareManagers mutates a non-nil Velero Backup or Schedule template
+// spec to exclude ShareManagerComponent with a NotIn requirement on
+// ShareManagerLabel. This requirement also matches objects without the label.
+// Selectors must use the map[string]interface{} and []interface{} representation
+// used by Kubernetes unstructured objects.
+//
+// The requirement is added to every branch of a non-empty orLabelSelectors.
+// Otherwise, orLabelSelectors is removed and labelSelector is updated or created.
+// Existing selector criteria are preserved. A selector with the NotIn requirement
+// recognized by ExcludesShareManagers is unchanged. Other spec fields are unchanged.
+// Callers must supply at most one selector field because Velero rejects both.
+func ExcludeShareManagers(spec map[string]interface{}) {
+	if branches, ok := spec["orLabelSelectors"].([]interface{}); ok && len(branches) > 0 {
+		for i, b := range branches {
+			selector, _ := b.(map[string]interface{})
+			branches[i] = withShareManagerExclusion(selector)
+		}
+		return
+	}
+	delete(spec, "orLabelSelectors")
+	selector, _ := spec["labelSelector"].(map[string]interface{})
+	spec["labelSelector"] = withShareManagerExclusion(selector)
+}
+
+// ExcludesShareManagers reports whether a label selector contains a NotIn
+// requirement on ShareManagerLabel whose values include ShareManagerComponent.
+// It expects Kubernetes unstructured maps and slices, as in ExcludeShareManagers.
+// A nil selector returns false. Other ways to exclude the component are not recognized.
+func ExcludesShareManagers(selector map[string]interface{}) bool {
+	requirements, _ := selector["matchExpressions"].([]interface{})
+	for _, r := range requirements {
+		m, _ := r.(map[string]interface{})
+		if m["key"] != ShareManagerLabel || m["operator"] != "NotIn" {
+			continue
+		}
+		values, _ := m["values"].([]interface{})
+		for _, v := range values {
+			if v == ShareManagerComponent {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ShareManagerSelector returns a label selector holding only the
+// share-manager exclusion. Each call returns a fresh map.
+func ShareManagerSelector() map[string]interface{} {
+	return withShareManagerExclusion(nil)
+}
+
+func withShareManagerExclusion(selector map[string]interface{}) map[string]interface{} {
+	if selector == nil {
+		selector = map[string]interface{}{}
+	}
+	if ExcludesShareManagers(selector) {
+		return selector
+	}
+	requirements, _ := selector["matchExpressions"].([]interface{})
+	selector["matchExpressions"] = append(requirements, map[string]interface{}{
+		"key": ShareManagerLabel, "operator": "NotIn", "values": []interface{}{ShareManagerComponent},
+	})
+	return selector
 }
 
 // BackupWholeCluster applies Backup to a non-nil spec, then selects every

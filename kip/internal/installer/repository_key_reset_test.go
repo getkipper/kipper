@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ type veleroCluster struct {
 	repos        int
 	schedules    []string
 	unscoped     []string // Schedules whose template predates the transient-resource exclusions.
+	unselected   []string // Schedules whose template keeps Longhorn's share-manager pods.
 	patchIgnored bool     // Simulates a successful patch response without applying the patch.
 	custom       []string
 	helmRaced    bool     // A chart apply brings Velero back while kip waits for the writers.
@@ -258,29 +260,43 @@ func (c *veleroCluster) Run(cmd string) (string, error) {
 		if !strings.Contains(cmd, `"excludedResources":null`) {
 			return "", fmt.Errorf("patch of %s keeps the older excludedResources filter", name)
 		}
+		selector, _ := json.Marshal(backupscope.ShareManagerSelector())
+		if !strings.Contains(cmd, `"labelSelector":`+string(selector)) {
+			return "", fmt.Errorf("patch of %s misses the share-manager exclusion", name)
+		}
 		if !c.patchIgnored {
 			c.unscoped = slices.DeleteFunc(c.unscoped, func(s string) bool { return s == name })
+			c.unselected = slices.DeleteFunc(c.unselected, func(s string) bool { return s == name })
 		}
 		c.events = append(c.events, "scoped "+name)
 	case strings.Contains(cmd, "rollout restart ds/node-agent"):
 		c.events = append(c.events, "node-agent restarted")
 	case strings.Contains(cmd, "get schedules.velero.io") && strings.Contains(cmd, "excludedNamespaceScopedResources"):
 		var lines []string
+		excluding, _ := json.Marshal(backupscope.ShareManagerSelector())
 		for _, name := range c.schedules {
 			scope := `["` + strings.Join(backupscope.TransientResources(), `","`) + `"]`
 			if slices.Contains(c.unscoped, name) {
 				scope = `["certificaterequests.cert-manager.io"]`
 			}
-			lines = append(lines, name+"="+scope)
+			selector := string(excluding)
+			if slices.Contains(c.unselected, name) {
+				selector = ""
+			}
+			lines = append(lines, name+"\t"+scope+"\t"+selector)
 		}
 		if !strings.Contains(cmd, "-l app.kubernetes.io/instance=velero,app.kubernetes.io/managed-by=Helm") {
 			for _, name := range c.custom {
-				lines = append(lines, name+`=["certificaterequests.cert-manager.io"]`)
+				lines = append(lines, name+"\t"+`["certificaterequests.cert-manager.io"]`+"\t")
 			}
 		}
 		return strings.Join(lines, "\n"), nil
 	case strings.Contains(cmd, "get schedules.velero.io"):
-		return strings.Join(c.schedules, "\n"), nil
+		names := slices.Clone(c.schedules)
+		if !strings.Contains(cmd, "-l app.kubernetes.io/instance=velero,app.kubernetes.io/managed-by=Helm") {
+			names = append(names, c.custom...)
+		}
+		return strings.Join(names, "\n"), nil
 	case strings.Contains(cmd, "backup create"):
 		_, rest, _ := strings.Cut(cmd, "backup create ")
 		fields := strings.Fields(rest)
@@ -831,6 +847,36 @@ func TestRepositoryKeyResetRefusesASchedulePredatingTheDexExclusions(t *testing.
 	assert.Empty(t, c.changed())
 }
 
+// The reset requires a share-manager exclusion before starting backups from
+// kip's schedules.
+func TestRepositoryKeyResetRefusesAScheduleThatKeepsShareManagerPods(t *testing.T) {
+	c := resettableCluster()
+	c.unselected = []string{"weekly-system"}
+
+	_, err := SurveyRepositoryKeyReset(c)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "weekly-system")
+	assert.Contains(t, err.Error(), "kip upgrade")
+	assert.Empty(t, c.changed())
+}
+
+func TestRepositoryKeyResetAddsTheShareManagerExclusionWhenItFinishesAnUnfinishedReset(t *testing.T) {
+	fastReset(t)
+	c := resettableCluster()
+	c.unselected = []string{"weekly-system"}
+	c.replicas, c.veleroPods, c.stoppedBy = 0, 0, veleroStoppedByReset
+
+	reset, err := SurveyRepositoryKeyReset(c)
+	require.NoError(t, err)
+	assert.Equal(t, "weekly-system", reset.OutdatedSchedule)
+
+	_, err = reset.Run(func(string) {})
+
+	require.NoError(t, err)
+	assert.Empty(t, c.unselected)
+}
+
 func TestRepositoryKeyResetFinishesAnUnfinishedResetWhoseSchedulesPredateTheDexExclusions(t *testing.T) {
 	fastReset(t)
 	c := resettableCluster()
@@ -950,6 +996,27 @@ func TestRepositoryKeyResetLeavesSchedulesKipDidNotCreateAlone(t *testing.T) {
 	_, err := SurveyRepositoryKeyReset(c)
 
 	require.NoError(t, err, "kip upgrade cannot change such a schedule, and its own runs include the same resources")
+}
+
+// Only kip's schedules have their selections checked before the reset, so
+// other schedules continue on their own timers.
+func TestRepositoryKeyResetTakesBackupsOnlyFromKipsSchedules(t *testing.T) {
+	fastReset(t)
+	c := resettableCluster()
+	c.custom = []string{"app-only"}
+	reset, err := SurveyRepositoryKeyReset(c)
+	require.NoError(t, err)
+
+	backups, err := reset.Run(func(string) {})
+
+	require.NoError(t, err)
+	require.NotEmpty(t, backups)
+	for _, b := range backups {
+		assert.NotContains(t, b.Name, "app-only")
+	}
+	for _, e := range c.events {
+		assert.NotContains(t, e, "backup app-only")
+	}
 }
 
 func TestRepositoryKeyResetStopsWhenAChartApplyStartedVeleroAgain(t *testing.T) {
