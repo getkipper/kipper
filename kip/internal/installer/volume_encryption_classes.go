@@ -16,7 +16,7 @@ const shareManagerPinPolicyName = "kipper-longhorn-share-manager-pin"
 
 const (
 	kipperClassEncryptionQuery    = `kubectl get storageclasses --request-timeout=30s -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.parameters.encrypted}{"\n"}{end}'`
-	longhornVolumeEncryptionQuery = `kubectl -n longhorn-system get volumes.longhorn.io --ignore-not-found --request-timeout=30s -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.encrypted}{"\n"}{end}'`
+	longhornVolumeEncryptionQuery = `kubectl -n longhorn-system get volumes.longhorn.io --ignore-not-found --request-timeout=30s -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.encrypted}{"\t"}{.status.kubernetesStatus.namespace}{"\t"}{.status.kubernetesStatus.pvcName}{"\t"}{.status.kubernetesStatus.lastPVCRefAt}{"\t"}{.status.state}{"\n"}{end}'`
 	shareManagerPinPolicyQuery    = `kubectl get validatingadmissionpolicy ` + shareManagerPinPolicyName + ` --ignore-not-found --request-timeout=30s -o jsonpath='{.metadata.name}'`
 	pendingClaimsQuery            = `kubectl get pvc -A --request-timeout=30s -o jsonpath='{range .items[?(@.status.phase=="Pending")]}{.metadata.namespace}/{.metadata.name}{"\t"}{.spec.storageClassName}{"\n"}{end}'`
 	shareManagerPinBindingQuery   = `kubectl get validatingadmissionpolicybinding ` + shareManagerPinPolicyName + ` --ignore-not-found --request-timeout=30s -o jsonpath='{.spec.policyName}{"\t"}{.spec.validationActions}'`
@@ -109,17 +109,28 @@ func refuseWhileClaimsPending(client CommandRunner, class string) error {
 }
 
 // storageClassEncryption reads the record for encryption in progress or enabled.
-// It returns nil when the record is absent and neither Kipper's Longhorn classes
-// nor any Longhorn volume indicates encryption. A missing fingerprint, an
-// unsupported state, encryption without a record, or a read failure is an error.
-// It only reads cluster state.
+// It returns nil when the record is absent, neither Kipper's Longhorn classes
+// nor any Longhorn volume indicates encryption, and spec.volumeEncryption is not
+// "on". A missing fingerprint, an unsupported record state or a read failure
+// returns an error, as does encryption indicated by storage or the setting
+// without a record. It only reads cluster state.
 func storageClassEncryption(client CommandRunner) (*VolumeEncryptionRecord, error) {
 	rec, err := ReadVolumeEncryptionRecord(client)
 	if err != nil {
 		return nil, err
 	}
 	if rec == nil {
-		return nil, encryptedStorageWithoutRecord(client)
+		if err := encryptedStorageWithoutRecord(client); err != nil {
+			return nil, err
+		}
+		setting, err := volumeEncryptionSetting(client)
+		if err != nil {
+			return nil, err
+		}
+		if setting == "on" {
+			return nil, fmt.Errorf("spec.volumeEncryption is on, but ConfigMap %s/%s, kip's record of the key, is missing, so kip does not know whether new volumes should be encrypted and leaves the Longhorn storage classes unchanged. Run 'kip cluster volume-encryption enable' to turn encryption on or to record the key the cluster already uses", NodeRecordsNamespace, VolumeEncryptionConfigMap)
+		}
+		return nil, nil
 	}
 	if !rec.WellFormed() {
 		return nil, fmt.Errorf("ConfigMap %s/%s is not in the form kip writes, so kip leaves the Longhorn storage classes as they are. Leave Secret %s/%s in place", NodeRecordsNamespace, VolumeEncryptionConfigMap, VolumeKeyNamespace, VolumeKeySecret)
@@ -149,7 +160,7 @@ func encryptedRenderGates(client CommandRunner, rec *VolumeEncryptionRecord) err
 	case !live.Exists:
 		return fmt.Errorf("the key Secret %s is missing. %s. Then run this command again", secret, MissingKeyAdvice(*rec))
 	case live.Key == nil || VolumeKeyFingerprint(live.Key) != rec.Fingerprint:
-		return fmt.Errorf("the key Secret %s does not hold the recorded key. Restore it with 'kip cluster volume-encryption key import --from <file>', then run this command again", secret)
+		return fmt.Errorf("the key Secret %s does not hold the recorded key. %s, then run this command again", secret, RestoreKeyAdvice(*rec, live))
 	case !live.safe():
 		return fmt.Errorf("the key Secret %s lacks its backup exclusion label or keeps a copy of the key in its last-applied annotation, so a backup could copy the key. %s, then run this command again", secret, RewriteKeyAdvice(*rec))
 	}
@@ -215,18 +226,11 @@ func encryptedStorageWithoutRecord(client CommandRunner) error {
 			found = append(found, "StorageClass "+f[0])
 		}
 	}
-	out, err = client.Run(longhornVolumeEncryptionQuery)
+	encrypted, err := encryptedLonghornVolumes(client)
 	if err != nil {
-		return fmt.Errorf("reading the Longhorn volumes: %w", err)
+		return err
 	}
-	volumes := 0
-	for _, f := range encryptionRows(out) {
-		// spec.encrypted is a boolean field, which kubectl prints as true or false.
-		if f[1] == "true" {
-			volumes++
-		}
-	}
-	switch volumes {
+	switch volumes := len(encrypted); volumes {
 	case 0:
 	case 1:
 		found = append(found, "1 Longhorn volume")
@@ -237,6 +241,84 @@ func encryptedStorageWithoutRecord(client CommandRunner) error {
 		return nil
 	}
 	return fmt.Errorf("kip found encrypted storage (%s). ConfigMap %s/%s, its volume encryption record, is missing, so kip leaves the Longhorn storage classes unchanged. Leave Secret %s/%s in place", strings.Join(found, ", "), NodeRecordsNamespace, VolumeEncryptionConfigMap, VolumeKeyNamespace, VolumeKeySecret)
+}
+
+// settingPrefix marks the value line in volumeEncryptionSetting's output, which
+// also carries kubectl's warnings from stderr.
+const settingPrefix = "setting="
+
+// volumeEncryptionSetting reads PlatformConfig.spec.volumeEncryption with
+// kubectl. A missing PlatformConfig, an unset field or a PlatformConfig kind the
+// API server does not serve yet returns an empty string. Other read failures
+// return an error.
+func volumeEncryptionSetting(client CommandRunner) (string, error) {
+	out, err := client.Run(`kubectl get platformconfig platform --ignore-not-found --request-timeout=30s -o jsonpath='{"` + settingPrefix + `"}{.spec.volumeEncryption}'`)
+	if err != nil {
+		if strings.Contains(out, "doesn't have a resource type") {
+			return "", nil
+		}
+		return "", failedRead("reading spec.volumeEncryption", out, err)
+	}
+	value := ""
+	for _, line := range strings.Split(out, "\n") {
+		if v, found := strings.CutPrefix(strings.TrimSpace(line), settingPrefix); found {
+			value = v
+		}
+	}
+	return value, nil
+}
+
+// EncryptedVolume is a Longhorn volume whose spec.encrypted is true.
+type EncryptedVolume struct {
+	Name         string
+	Namespace    string
+	Claim        string
+	ClaimDeleted bool
+	Attached     bool
+}
+
+// String names the volume by its claim, or by the volume name when it has no
+// claim or the claim was deleted.
+func (v EncryptedVolume) String() string {
+	switch {
+	case v.Claim == "":
+		return v.Name + " (no claim)"
+	case v.ClaimDeleted:
+		return fmt.Sprintf("%s (claim %s/%s deleted)", v.Name, v.Namespace, v.Claim)
+	default:
+		return v.Namespace + "/" + v.Claim
+	}
+}
+
+// encryptedLonghornVolumes returns the Longhorn volumes whose spec.encrypted is
+// true, sorted by String. An error means the list could not be read, so callers
+// cannot rule out encrypted volumes.
+func encryptedLonghornVolumes(client CommandRunner) ([]EncryptedVolume, error) {
+	out, err := client.Run(longhornVolumeEncryptionQuery)
+	if err != nil {
+		return nil, failedRead("reading the Longhorn volumes", out, err)
+	}
+	var volumes []EncryptedVolume
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "Warning:") {
+			continue
+		}
+		f := append(strings.Split(line, "\t"), make([]string, 6)...)
+		// spec.encrypted is a boolean field, which kubectl prints as true or false.
+		if strings.TrimSpace(f[1]) != "true" {
+			continue
+		}
+		volumes = append(volumes, EncryptedVolume{
+			Name:         strings.TrimSpace(f[0]),
+			Namespace:    strings.TrimSpace(f[2]),
+			Claim:        strings.TrimSpace(f[3]),
+			ClaimDeleted: strings.TrimSpace(f[4]) != "",
+			Attached:     strings.TrimSpace(f[5]) == "attached",
+		})
+	}
+	slices.SortFunc(volumes, func(a, b EncryptedVolume) int { return strings.Compare(a.String(), b.String()) })
+	return volumes, nil
 }
 
 // encryptionRows splits kubectl output into name/value pairs at the first tab,

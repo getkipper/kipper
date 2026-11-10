@@ -28,6 +28,7 @@ const (
 	volumeKeyField        = "CRYPTO_KEY_VALUE"
 	volumeKeyRawBytes     = 64
 	maxVolumeKeyFileBytes = 1024
+	maxSecretBytes        = 1 << 20
 	lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 )
 
@@ -78,6 +79,16 @@ func RewriteKeyAdvice(rec VolumeEncryptionRecord) string {
 		return "Rewrite it with 'kip cluster volume-encryption key import --from <file>'"
 	}
 	return "Save the key with 'kip cluster volume-encryption key export --to <file>' first, then rewrite the Secret with 'kip cluster volume-encryption key import --from <file>'"
+}
+
+// RestoreKeyAdvice returns instructions for restoring the recorded key. It
+// includes exporting any other nonempty value first so import can verify that
+// a copy exists before replacing it.
+func RestoreKeyAdvice(rec VolumeEncryptionRecord, live LiveVolumeKey) string {
+	if len(live.Value) == 0 || (CheckVolumeKey(live.Value) == nil && VolumeKeyFingerprint(live.Value) == rec.Fingerprint) {
+		return "Restore it with 'kip cluster volume-encryption key import --from <file>'"
+	}
+	return "Save what it holds with 'kip cluster volume-encryption key export --to <saved>', then restore the recorded key with 'kip cluster volume-encryption key import --from <file> --displaced <saved>'"
 }
 
 // VolumeKeyFingerprint returns the first 16 lowercase hexadecimal characters
@@ -136,13 +147,15 @@ func ParseVolumeEncryptionRecord(d map[string]string) VolumeEncryptionRecord {
 // cryptsetup setting matches kip's settings. Value holds the stored key even
 // when validation fails. Labeled reports the backup exclusion label, and
 // LastApplied reports the presence of the client-side kubectl apply annotation,
-// which can contain a copy of the Secret's data.
+// which can contain a copy of the Secret's data. ResourceVersion is the version
+// kip read, which a write must match.
 type LiveVolumeKey struct {
-	Exists      bool
-	Key         []byte
-	Value       []byte
-	Labeled     bool
-	LastApplied bool
+	Exists          bool
+	Key             []byte
+	Value           []byte
+	Labeled         bool
+	LastApplied     bool
+	ResourceVersion string
 }
 
 // holds reports whether the Secret holds key with kip's settings and backup
@@ -170,8 +183,9 @@ func readVolumeKeySecret(client CommandRunner) (LiveVolumeKey, error) {
 	}
 	var secret struct {
 		Metadata struct {
-			Labels      map[string]string `json:"labels"`
-			Annotations map[string]string `json:"annotations"`
+			ResourceVersion string            `json:"resourceVersion"`
+			Labels          map[string]string `json:"labels"`
+			Annotations     map[string]string `json:"annotations"`
 		} `json:"metadata"`
 		Data map[string]string `json:"data"`
 	}
@@ -185,7 +199,9 @@ func readVolumeKeySecret(client CommandRunner) (LiveVolumeKey, error) {
 			data[field] = v
 		}
 	}
-	return VolumeKeyFromSecret(secret.Metadata.Labels, secret.Metadata.Annotations, data), nil
+	live := VolumeKeyFromSecret(secret.Metadata.Labels, secret.Metadata.Annotations, data)
+	live.ResourceVersion = secret.Metadata.ResourceVersion
+	return live, nil
 }
 
 // VolumeKeyFromSecret describes an existing key Secret from its labels,
@@ -228,13 +244,6 @@ func VolumeKeySecretData(key []byte) map[string][]byte {
 	return data
 }
 
-// replacementAtRisk reports whether enable is replacing the key and the
-// Secret holds something other than key, which may be the new key that a
-// volume already uses even when the Secret is malformed.
-func replacementAtRisk(rec *VolumeEncryptionRecord, live LiveVolumeKey, key []byte) bool {
-	return rec.ReplacingKey && live.Exists && subtle.ConstantTimeCompare(live.Value, key) != 1
-}
-
 // UnrecordedKeyAdvice explains why kip leaves an existing Secret alone while
 // enable is replacing the key, and how enable handles its contents. Callers must
 // first establish that replacement is in progress and the Secret holds an
@@ -242,41 +251,49 @@ func replacementAtRisk(rec *VolumeEncryptionRecord, live LiveVolumeKey, key []by
 func UnrecordedKeyAdvice(live LiveVolumeKey) string {
 	name := VolumeKeyNamespace + "/" + VolumeKeySecret
 	switch {
+	case len(live.Value) == 0:
+		return fmt.Sprintf("the Secret %s holds no key value while kip is replacing the key. No volume can use an empty value, so 'kip cluster volume-encryption enable' replaces it", name)
 	case live.Key != nil:
 		return fmt.Sprintf("the Secret %s holds a new key that kip has not recorded yet. Run 'kip cluster volume-encryption enable' to finish recording it", name)
 	case CheckVolumeKey(live.Value) == nil:
 		return fmt.Sprintf("the Secret %s holds a key that kip has not recorded yet, and its settings are not the ones kip writes. Run 'kip cluster volume-encryption enable', which restores the settings around that key and records it", name)
 	default:
-		return fmt.Sprintf("the Secret %s holds a value kip cannot read as a key while kip is replacing the key. A volume created during replacement may depend on it, so kip leaves it unchanged. Run 'kip cluster volume-encryption enable', which replaces it only when no encrypted volume exists", name)
+		return fmt.Sprintf("the Secret %s holds a value kip cannot read as a key while kip is replacing the key. A volume created during replacement may depend on it, so kip leaves it unchanged. Save it with 'kip cluster volume-encryption key export --to <file>'. If no encrypted volume exists, run 'kip cluster volume-encryption enable --displaced <file>' to replace it", name)
 	}
 }
 
 // writeVolumeKeySecret sends the key through stdin to keep it out of command
-// lines. It uses server-side apply and, when lastApplied is true, removes the
-// annotation left by an earlier client-side apply to remove that copy of the key.
-func writeVolumeKeySecret(client CommandRunner, key []byte, lastApplied bool) error {
+// lines. It creates a missing Secret or replaces one at live's resource version,
+// failing on concurrent changes to preserve them. The replacement omits all
+// annotations to remove any last-applied copy of the key.
+func writeVolumeKeySecret(client CommandRunner, key []byte, live LiveVolumeKey) error {
+	name := VolumeKeyNamespace + "/" + VolumeKeySecret
+	metadata := map[string]any{
+		"name":      VolumeKeySecret,
+		"namespace": VolumeKeyNamespace,
+		"labels":    map[string]string{"velero.io/exclude-from-backup": "true"},
+	}
+	command := "kubectl create -f - >/dev/null 2>&1"
+	if live.Exists {
+		if live.ResourceVersion == "" {
+			return fmt.Errorf("kip read Secret %s without a resource version, so it cannot replace it safely. Nothing was written", name)
+		}
+		metadata["resourceVersion"] = live.ResourceVersion
+		command = "kubectl replace -f - >/dev/null 2>&1"
+	}
 	// JSON marshaling supplies the base64 encoding required by Secret data.
 	manifest, err := json.Marshal(map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Secret",
 		"type":       "Opaque",
-		"metadata": map[string]any{
-			"name":      VolumeKeySecret,
-			"namespace": VolumeKeyNamespace,
-			"labels":    map[string]string{"velero.io/exclude-from-backup": "true"},
-		},
-		"data": VolumeKeySecretData(key),
+		"metadata":   metadata,
+		"data":       VolumeKeySecretData(key),
 	})
 	if err != nil {
 		return err
 	}
-	if _, err := client.RunStdin("kubectl apply --server-side --force-conflicts --field-manager=kip -f - >/dev/null 2>&1", bytes.NewReader(manifest)); err != nil {
-		return fmt.Errorf("writing Secret %s/%s failed", VolumeKeyNamespace, VolumeKeySecret)
-	}
-	if lastApplied {
-		if _, err := client.Run("kubectl -n " + VolumeKeyNamespace + " annotate secret " + VolumeKeySecret + " " + lastAppliedAnnotation + "- >/dev/null 2>&1"); err != nil {
-			return fmt.Errorf("removing the annotation %s from Secret %s/%s failed", lastAppliedAnnotation, VolumeKeyNamespace, VolumeKeySecret)
-		}
+	if _, err := client.RunStdin(command, bytes.NewReader(manifest)); err != nil {
+		return fmt.Errorf("writing Secret %s failed, possibly because it changed after kip read it, in which case nothing was overwritten. Run the command again, which reads the Secret again. If this repeats, the Secret may be one kip cannot replace, such as one of another type", name)
 	}
 	return nil
 }
@@ -296,56 +313,68 @@ func recordedVolumeKey(client CommandRunner) (*VolumeEncryptionRecord, error) {
 	return rec, nil
 }
 
-// ExportVolumeKey saves the cluster's volume encryption key to a new file at
-// path, then records the export in the cluster's ConfigMap. The file contains
-// only the key, with no newline. Its mode is 0600 on Unix, and it inherits its
-// folder's permissions on Windows. An existing file or symlink causes an error.
-// The Secret must hold a valid key matching the recorded fingerprint.
-// ExportVolumeKey calls confirm after validating the Secret and before writing
-// the file. The callback must be non-nil, and its error cancels the export.
+// ExportVolumeKey saves the value the cluster's key Secret holds to a new file
+// at path, exactly as stored, without adding a newline. Its mode is 0600 on Unix, and
+// it inherits its folder's permissions on Windows. An existing file or symlink
+// causes an error. It returns true when the saved value is the recorded key, and
+// only then records the export in the cluster's ConfigMap. Other values, such as
+// an unrecorded key or a value outside kip's key format, are saved for import or
+// enable to verify that a copy exists before replacement,
+// leaving the record's export flag unchanged. A missing record or a missing or
+// empty key value is an error.
+//
+// Before writing, ExportVolumeKey calls confirm with an empty note for the
+// recorded key. For another value, the note includes the recorded fingerprint
+// and describes the stored value, including its fingerprint only if it passes
+// CheckVolumeKey. The callback must be non-nil, and its error cancels the export.
 // If recording the export fails, the saved file remains and an error is returned.
-func ExportVolumeKey(client CommandRunner, path string, confirm func() error) error {
+func ExportVolumeKey(client CommandRunner, path string, confirm func(note string) error) (bool, error) {
 	rec, err := recordedVolumeKey(client)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if rec == nil {
-		return errors.New("this cluster has no volume encryption key, so there is nothing to export")
+		return false, errors.New("this cluster has no volume encryption key, so there is nothing to export")
 	}
 	live, err := readVolumeKeySecret(client)
 	if err != nil {
-		return err
+		return false, err
 	}
 	name := VolumeKeyNamespace + "/" + VolumeKeySecret
 	switch {
-	case rec.ReplacingKey && live.Exists && VolumeKeyFingerprint(live.Value) != rec.Fingerprint:
-		return errors.New(UnrecordedKeyAdvice(live) + ", then export the key")
 	case !live.Exists:
-		return fmt.Errorf("the Secret %s is missing. %s", name, MissingKeyAdvice(*rec))
-	case live.Key == nil:
-		return fmt.Errorf("the Secret %s is malformed. Restore it from an earlier export with 'kip cluster volume-encryption key import --from <file>'", name)
-	case VolumeKeyFingerprint(live.Key) != rec.Fingerprint:
-		return fmt.Errorf("the Secret %s does not match the recorded key (fingerprint %s). Restore it from an earlier export with 'kip cluster volume-encryption key import --from <file>'", name, rec.Fingerprint)
+		return false, fmt.Errorf("the Secret %s is missing. %s", name, MissingKeyAdvice(*rec))
+	case len(live.Value) == 0:
+		return false, fmt.Errorf("the Secret %s holds no key value, so there is nothing to export. %s", name, MissingKeyAdvice(*rec))
 	}
-	if err := confirm(); err != nil {
-		return err
+	recorded := CheckVolumeKey(live.Value) == nil && VolumeKeyFingerprint(live.Value) == rec.Fingerprint
+	note := ""
+	if !recorded {
+		note = fmt.Sprintf("The Secret %s holds %s, not the key kip recorded (fingerprint %s). kip saves a copy so a later replacement can verify that the value was preserved. Saving it does not change whether the recorded key counts as exported.", name, describeVolumeKeyValue(live.Value), rec.Fingerprint)
+		if rec.ReplacingKey && CheckVolumeKey(live.Value) == nil {
+			note += " kip is replacing the key: 'kip cluster volume-encryption enable' records this one, and --displaced puts the recorded key back instead."
+		}
 	}
-	if err := writeNewKeyFile("--to", path, live.Key); err != nil {
-		return err
+	if err := confirm(note); err != nil {
+		return false, err
+	}
+	if err := writeNewKeyFile("--to", path, live.Value); err != nil {
+		return false, err
+	}
+	if !recorded {
+		return false, nil
 	}
 	if _, err := client.Run("kubectl -n " + NodeRecordsNamespace + " patch configmap " + VolumeEncryptionConfigMap + ` --type merge -p '{"data":{"exported":"true"}}' >/dev/null`); err != nil {
-		return fmt.Errorf("the key was saved to %s, but recording the export failed: %w. Export it again to a new file so the cluster records it", path, err)
+		return true, fmt.Errorf("the key was saved to %s, but recording the export failed: %w. Export it again to a new file so the cluster records it", path, err)
 	}
-	return nil
+	return true, nil
 }
 
-// ReadVolumeKeyFile reads an exported volume encryption key from a regular
-// file of at most 1 KiB, removing one trailing LF or CRLF and validating the
-// key with CheckVolumeKey. On systems other than Windows, it rejects any group
-// or other permissions. On Windows, the caller is responsible for checking
-// the file's ACL.
-func ReadVolumeKeyFile(path string) ([]byte, error) {
-	const flag = "--from"
+// readPrivateFile reads at most limit+1 bytes from the regular file at path,
+// opened without blocking so a FIFO cannot stall kip. On systems other than
+// Windows, it rejects any group or other permissions. Errors name flag and
+// path, never the content.
+func readPrivateFile(flag, path string, limit int64) ([]byte, error) {
 	f, err := openWithoutBlocking(path)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", flag, err)
@@ -361,9 +390,23 @@ func ReadVolumeKeyFile(path string) ([]byte, error) {
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("%s %s grants permissions to other users. Run chmod 600 %s", flag, path, path)
 	}
-	content, err := io.ReadAll(io.LimitReader(f, maxVolumeKeyFileBytes+1))
+	content, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", flag, err)
+	}
+	return content, nil
+}
+
+// ReadVolumeKeyFile reads an exported volume encryption key from a regular
+// file of at most 1 KiB, removing one trailing LF or CRLF and validating the
+// key with CheckVolumeKey. On systems other than Windows, it rejects any group
+// or other permissions. On Windows, the caller is responsible for checking
+// the file's ACL.
+func ReadVolumeKeyFile(path string) ([]byte, error) {
+	const flag = "--from"
+	content, err := readPrivateFile(flag, path, maxVolumeKeyFileBytes)
+	if err != nil {
+		return nil, err
 	}
 	key := content
 	if trimmed, ok := bytes.CutSuffix(content, []byte("\n")); ok {
@@ -375,50 +418,131 @@ func ReadVolumeKeyFile(path string) ([]byte, error) {
 	return key, nil
 }
 
+// readDisplacedFile reads a value saved by key export from a regular file of
+// at most 1 MiB, preserving its bytes exactly. It requires the same file type
+// and permissions as ReadVolumeKeyFile but accepts any content because a
+// manually set value may need to be preserved.
+func readDisplacedFile(path string) ([]byte, error) {
+	const flag = "--displaced"
+	content, err := readPrivateFile(flag, path, maxSecretBytes)
+	if err != nil {
+		return nil, err
+	}
+	if len(content) > maxSecretBytes {
+		return nil, fmt.Errorf("%s %s is larger than a Secret can hold, so it cannot hold the value the Secret holds", flag, path)
+	}
+	return content, nil
+}
+
+// describeVolumeKeyValue says what a Secret holds that is not the recorded
+// key. It gives the fingerprint only of a kip-format key: a short value set by
+// hand could be recovered from its fingerprint by guessing.
+func describeVolumeKeyValue(value []byte) string {
+	if CheckVolumeKey(value) != nil {
+		return "a value that is not a key kip writes"
+	}
+	return fmt.Sprintf("a key kip did not record (fingerprint %s)", VolumeKeyFingerprint(value))
+}
+
+// checkDisplaced allows replacing live's non-empty value only when the file
+// at displaced holds exactly that value, so its only copy is not lost. A
+// volume may have been created with it, and kip cannot rule that out.
+func checkDisplaced(live LiveVolumeKey, displaced, path string) error {
+	name := VolumeKeyNamespace + "/" + VolumeKeySecret
+	if displaced == "" {
+		return fmt.Errorf("the Secret %s holds %s, not the key in %s. A volume may have been created with this value and still need it, so kip requires a saved copy before replacing it. Nothing was changed. Save it first with 'kip cluster volume-encryption key export --to <file>', then run this command again with --displaced <file>", name, describeVolumeKeyValue(live.Value), path)
+	}
+	saved, err := readDisplacedFile(displaced)
+	if err != nil {
+		return err
+	}
+	if subtle.ConstantTimeCompare(saved, live.Value) != 1 {
+		return fmt.Errorf("--displaced %s does not hold what the Secret %s holds (%s). Nothing was changed. Save it with 'kip cluster volume-encryption key export --to <file>'", displaced, name, describeVolumeKeyValue(live.Value))
+	}
+	return nil
+}
+
+// refuseWhileReplacementKeyMissing stops a write of the recorded key while
+// enable is replacing the key, the Secret is missing, and an encrypted volume
+// exists or the volumes cannot be read. Such a volume may need the replacement
+// key, which only the missing Secret held.
+func refuseWhileReplacementKeyMissing(client CommandRunner) error {
+	name := VolumeKeyNamespace + "/" + VolumeKeySecret
+	volumes, err := encryptedLonghornVolumes(client)
+	if err != nil {
+		return fmt.Errorf("the Secret %s is missing while kip is replacing the volume encryption key, and kip could not read the Longhorn volumes to tell whether one needs the replacement key (%w). Nothing was changed", name, err)
+	}
+	if len(volumes) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(volumes))
+	for _, v := range volumes {
+		names = append(names, v.String())
+	}
+	return fmt.Errorf("the Secret %s is missing while kip is replacing the volume encryption key, and encrypted volumes exist: %s. kip cannot tell which key they need, and one created during the replacement may need the replacement key, which only that Secret held. Writing the recorded key would make the cluster look healthy while such a volume cannot attach, so nothing was changed. kip leaves the volumes alone. A copy of the replacement key, for example in a k3s etcd snapshot taken while it was live, can restore them: put it back in the Secret and run 'kip cluster volume-encryption enable', which records it", name, strings.Join(names, ", "))
+}
+
 // ImportVolumeKey restores the cluster's key Secret from a file validated by
 // ReadVolumeKeyFile. The key must match the recorded fingerprint. It writes the
 // Secret when it is missing, malformed, lacks its backup exclusion label, holds
-// another key or carries a last-applied annotation, which it removes. While
-// key replacement is in progress, it refuses to overwrite a Secret holding any
-// other value, even a malformed one, because a volume may already depend on it.
-// It reads the Secret back to verify the write. It returns false and nil when
-// the Secret already matches. A true result means the write and any annotation
-// removal succeeded, even if verification then fails. A false result with an
-// error can still mean the Secret was written if annotation removal failed.
-func ImportVolumeKey(client CommandRunner, path string) (bool, error) {
+// another value or carries a last-applied annotation, which the write removes.
+// It replaces another nonempty value only when displaced names a regular file
+// of at most 1 MiB containing exactly that value. On systems other than Windows,
+// that file must grant no group or other permissions. When there is no other
+// nonempty value, displaced is ignored. While enable is replacing the key and
+// the Secret is missing, it refuses when an encrypted
+// volume exists or the volumes cannot be read. The write is conditional on the
+// Secret it read, so a concurrent change makes it fail. It reads the Secret
+// back to verify the write. It returns false, an empty description and nil when
+// the Secret already matches. A true result means the write succeeded, even if
+// verification then fails. The description identifies any other nonempty value
+// replaced by a successful write and is empty otherwise.
+func ImportVolumeKey(client CommandRunner, path, displaced string) (bool, string, error) {
 	key, err := ReadVolumeKeyFile(path)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	rec, err := recordedVolumeKey(client)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if rec == nil {
-		return false, errors.New("this cluster has no record of a volume encryption key, so kip cannot check the file against it. Nothing was changed")
+		return false, "", errors.New("this cluster has no record of a volume encryption key, so kip cannot check the file against it. Nothing was changed")
 	}
 	if fp := VolumeKeyFingerprint(key); fp != rec.Fingerprint {
-		return false, fmt.Errorf("%s holds a different key (fingerprint %s) from this cluster's (fingerprint %s). Nothing was changed", path, fp, rec.Fingerprint)
+		return false, "", fmt.Errorf("%s holds a different key (fingerprint %s) from this cluster's (fingerprint %s). Nothing was changed", path, fp, rec.Fingerprint)
 	}
 	live, err := readVolumeKeySecret(client)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	if live.holds(key) {
-		return false, nil
+		return false, "", nil
 	}
-	if replacementAtRisk(rec, live, key) {
-		return false, errors.New(UnrecordedKeyAdvice(live) + ". Nothing was changed")
+	replaced := ""
+	switch {
+	case rec.ReplacingKey && !live.Exists:
+		if err := refuseWhileReplacementKeyMissing(client); err != nil {
+			return false, "", err
+		}
+	case len(live.Value) > 0 && subtle.ConstantTimeCompare(live.Value, key) != 1:
+		if displaced == "" && rec.ReplacingKey && CheckVolumeKey(live.Value) == nil {
+			return false, "", fmt.Errorf("%s. Nothing was changed. To put the recorded key back instead, save what the Secret holds with 'kip cluster volume-encryption key export --to <file>', then run this command again with --displaced <file>", UnrecordedKeyAdvice(live))
+		}
+		if err := checkDisplaced(live, displaced, path); err != nil {
+			return false, "", err
+		}
+		replaced = describeVolumeKeyValue(live.Value)
 	}
-	if err := writeVolumeKeySecret(client, key, live.LastApplied); err != nil {
-		return false, err
+	if err := writeVolumeKeySecret(client, key, live); err != nil {
+		return false, "", err
 	}
 	live, err = readVolumeKeySecret(client)
 	if err != nil {
-		return true, fmt.Errorf("the Secret %s/%s was written, but reading it back failed. Run the import again", VolumeKeyNamespace, VolumeKeySecret)
+		return true, replaced, fmt.Errorf("the Secret %s/%s was written, but reading it back failed. Run the import again", VolumeKeyNamespace, VolumeKeySecret)
 	}
 	if !live.holds(key) {
-		return true, fmt.Errorf("the Secret %s/%s does not hold the imported key after writing it. Run the import again", VolumeKeyNamespace, VolumeKeySecret)
+		return true, replaced, fmt.Errorf("the Secret %s/%s does not hold the imported key after writing it. Run the import again", VolumeKeyNamespace, VolumeKeySecret)
 	}
-	return true, nil
+	return true, replaced, nil
 }
