@@ -81,7 +81,8 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println()
 
-	if client.StorageMode(ctx) == platform.StorageLocal {
+	local := client.StorageMode(ctx) == platform.StorageLocal
+	if local {
 		reportLocalStorage(ctx, os.Stdout, client.Clientset(), nodes, backupsConfiguredOn(ctx, client.Dynamic()), func() ([]volumeUsage, error) {
 			if cluster.Host == "" {
 				return nil, fmt.Errorf("no host recorded for this cluster")
@@ -108,6 +109,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	reportCrashLoopingServices(ctx, client)
 	reportPlaintextPostgres(ctx, client)
 	reportStorageCopies(ctx, os.Stdout, client.Dynamic())
+	reportVolumeEncryption(ctx, os.Stdout, client.Clientset(), client.Dynamic(), local)
 
 	records, recordsErr := nodeRecordsFromAPI(ctx, client.Clientset(), cluster)
 	reportRecordFallback(os.Stdout, recordsErr)

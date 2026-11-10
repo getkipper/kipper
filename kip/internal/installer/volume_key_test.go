@@ -35,7 +35,7 @@ type volumeKeyServer struct {
 func (s *volumeKeyServer) Run(command string) (string, error) {
 	s.commands = append(s.commands, command)
 	switch {
-	case strings.Contains(command, "get configmap "+volumeEncryptionRecordName):
+	case strings.Contains(command, "get configmap "+VolumeEncryptionConfigMap):
 		if s.record == nil {
 			return "", nil
 		}
@@ -52,7 +52,7 @@ func (s *volumeKeyServer) Run(command string) (string, error) {
 			delete(s.secret["metadata"].(map[string]any), "annotations")
 		}
 		return "", nil
-	case strings.Contains(command, "patch configmap "+volumeEncryptionRecordName):
+	case strings.Contains(command, "patch configmap "+VolumeEncryptionConfigMap):
 		if s.failPatch {
 			return "", errors.New("patch failed")
 		}
@@ -365,4 +365,14 @@ func TestImportVolumeKeyNeverOverwritesAReplacementKeyWhileOneIsBeingRecorded(t 
 	changed, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
 	require.NoError(t, err)
 	assert.True(t, changed)
+}
+
+func TestImportVolumeKeyRewritesASecretWhoseDataIsNotBase64(t *testing.T) {
+	secret := keySecret(testVolumeKey)
+	secret["data"].(map[string]any)["CRYPTO_KEY_CIPHER"] = "!"
+	s := &volumeKeyServer{record: onRecord(), secret: secret}
+	changed, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Len(t, s.applied, 1)
 }

@@ -19,13 +19,16 @@ const (
 	// for encrypted Longhorn volumes and the settings Longhorn passes to
 	// cryptsetup.
 	VolumeKeySecret = "longhorn-crypto" //nolint:gosec // G101: Kubernetes Secret object name, not a credential value
+	// VolumeKeyNamespace is the namespace of VolumeKeySecret.
+	VolumeKeyNamespace = "longhorn-system"
+	// VolumeEncryptionConfigMap names the ConfigMap in kipper-system that
+	// records the state of volume encryption.
+	VolumeEncryptionConfigMap = "volume-encryption"
 
-	volumeKeyNamespace         = "longhorn-system"
-	volumeKeyField             = "CRYPTO_KEY_VALUE"
-	volumeKeyRawBytes          = 64
-	volumeEncryptionRecordName = "volume-encryption"
-	maxVolumeKeyFileBytes      = 1024
-	lastAppliedAnnotation      = "kubectl.kubernetes.io/last-applied-configuration"
+	volumeKeyField        = "CRYPTO_KEY_VALUE"
+	volumeKeyRawBytes     = 64
+	maxVolumeKeyFileBytes = 1024
+	lastAppliedAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 )
 
 // volumeKeySettings are the Secret's fields besides the key, as Longhorn
@@ -70,9 +73,9 @@ func CheckVolumeKey(key []byte) error {
 // ReadVolumeEncryptionRecord returns the cluster's volume encryption record,
 // or nil when there is none. Errors never include the command's output.
 func ReadVolumeEncryptionRecord(client CommandRunner) (*VolumeEncryptionRecord, error) {
-	out, err := client.Run("kubectl -n " + NodeRecordsNamespace + " get configmap " + volumeEncryptionRecordName + " --ignore-not-found -o json 2>/dev/null")
+	out, err := client.Run("kubectl -n " + NodeRecordsNamespace + " get configmap " + VolumeEncryptionConfigMap + " --ignore-not-found -o json 2>/dev/null")
 	if err != nil {
-		return nil, fmt.Errorf("reading ConfigMap %s/%s failed", NodeRecordsNamespace, volumeEncryptionRecordName)
+		return nil, fmt.Errorf("reading ConfigMap %s/%s failed", NodeRecordsNamespace, VolumeEncryptionConfigMap)
 	}
 	if strings.TrimSpace(out) == "" {
 		return nil, nil
@@ -81,25 +84,33 @@ func ReadVolumeEncryptionRecord(client CommandRunner) (*VolumeEncryptionRecord, 
 		Data map[string]string `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(out), &cm); err != nil {
-		return nil, fmt.Errorf("ConfigMap %s/%s is not valid JSON", NodeRecordsNamespace, volumeEncryptionRecordName)
+		return nil, fmt.Errorf("ConfigMap %s/%s is not valid JSON", NodeRecordsNamespace, VolumeEncryptionConfigMap)
 	}
-	d := cm.Data
-	return &VolumeEncryptionRecord{
+	rec := ParseVolumeEncryptionRecord(cm.Data)
+	return &rec, nil
+}
+
+// ParseVolumeEncryptionRecord reads the record from its ConfigMap's data without
+// validation. Missing fields have zero values. Boolean fields are true only
+// when their stored value is exactly "true".
+func ParseVolumeEncryptionRecord(d map[string]string) VolumeEncryptionRecord {
+	return VolumeEncryptionRecord{
 		State:          d["state"],
 		StartedAt:      d["startedAt"],
 		Fingerprint:    d["fingerprint"],
 		Exported:       d["exported"] == "true",
 		ReplacingKey:   d["replacingKey"] == "true",
 		BackupsChecked: d["backupsChecked"] == "true",
-	}, nil
+	}
 }
 
-// liveVolumeKey is what the cluster's key Secret holds. Key is set only when
-// the Secret is well formed: every setting as kip writes it and a valid key.
-// Value is the stored key value whatever its form. LastApplied reports the
-// annotation client-side kubectl apply leaves, which holds a copy of the
-// Secret's data.
-type liveVolumeKey struct {
+// LiveVolumeKey describes the cluster's key Secret. Its zero value represents
+// a missing Secret. Key is set only when the key is valid and every required
+// cryptsetup setting matches kip's settings. Value holds the stored key even
+// when validation fails. Labeled reports the backup exclusion label, and
+// LastApplied reports the presence of the client-side kubectl apply annotation,
+// which can contain a copy of the Secret's data.
+type LiveVolumeKey struct {
 	Exists      bool
 	Key         []byte
 	Value       []byte
@@ -107,22 +118,22 @@ type liveVolumeKey struct {
 	LastApplied bool
 }
 
-// holds reports whether the Secret holds key in the form kip writes, with no
-// other copy of it in an annotation.
-func (l liveVolumeKey) holds(key []byte) bool {
+// holds reports whether the Secret holds key with kip's settings and backup
+// exclusion label, and without a last-applied annotation that could copy the key.
+func (l LiveVolumeKey) holds(key []byte) bool {
 	return l.Labeled && !l.LastApplied && l.Key != nil && subtle.ConstantTimeCompare(l.Key, key) == 1
 }
 
 // readVolumeKeySecret reads the key Secret. Errors name only the Secret, so
 // the key never reaches a diagnostic.
-func readVolumeKeySecret(client CommandRunner) (liveVolumeKey, error) {
-	name := volumeKeyNamespace + "/" + VolumeKeySecret
-	out, err := client.Run("kubectl -n " + volumeKeyNamespace + " get secret " + VolumeKeySecret + " --ignore-not-found -o json 2>/dev/null")
+func readVolumeKeySecret(client CommandRunner) (LiveVolumeKey, error) {
+	name := VolumeKeyNamespace + "/" + VolumeKeySecret
+	out, err := client.Run("kubectl -n " + VolumeKeyNamespace + " get secret " + VolumeKeySecret + " --ignore-not-found -o json 2>/dev/null")
 	if err != nil {
-		return liveVolumeKey{}, fmt.Errorf("reading Secret %s failed", name)
+		return LiveVolumeKey{}, fmt.Errorf("reading Secret %s failed", name)
 	}
 	if strings.TrimSpace(out) == "" {
-		return liveVolumeKey{}, nil
+		return LiveVolumeKey{}, nil
 	}
 	var secret struct {
 		Metadata struct {
@@ -132,61 +143,78 @@ func readVolumeKeySecret(client CommandRunner) (liveVolumeKey, error) {
 		Data map[string]string `json:"data"`
 	}
 	if err := json.Unmarshal([]byte(out), &secret); err != nil {
-		return liveVolumeKey{}, fmt.Errorf("the Secret %s is not valid JSON", name)
+		return LiveVolumeKey{}, fmt.Errorf("the Secret %s is not valid JSON", name)
 	}
-	_, lastApplied := secret.Metadata.Annotations[lastAppliedAnnotation]
-	return liveVolumeKey{
-		Exists:      true,
-		Key:         wellFormedVolumeKey(secret.Data),
-		Value:       decodedField(secret.Data, volumeKeyField),
-		Labeled:     secret.Metadata.Labels["velero.io/exclude-from-backup"] == "true",
-		LastApplied: lastApplied,
-	}, nil
+	// Skip invalid base64 so malformed required fields can be repaired by import.
+	data := map[string][]byte{}
+	for field, encoded := range secret.Data {
+		if v, err := base64.StdEncoding.DecodeString(encoded); err == nil {
+			data[field] = v
+		}
+	}
+	return VolumeKeyFromSecret(secret.Metadata.Labels, secret.Metadata.Annotations, data), nil
 }
 
-// wellFormedVolumeKey returns the key from a Secret's base64 data when every
+// VolumeKeyFromSecret describes an existing key Secret from its labels,
+// annotations and decoded data. Exists is true even for empty input. Key is nil
+// if validation fails. Key and Value share the input data's underlying bytes.
+func VolumeKeyFromSecret(labels, annotations map[string]string, data map[string][]byte) LiveVolumeKey {
+	_, lastApplied := annotations[lastAppliedAnnotation]
+	return LiveVolumeKey{
+		Exists:      true,
+		Key:         wellFormedVolumeKey(data),
+		Value:       data[volumeKeyField],
+		Labeled:     labels["velero.io/exclude-from-backup"] == "true",
+		LastApplied: lastApplied,
+	}
+}
+
+// wellFormedVolumeKey returns the key from a Secret's decoded data when every
 // setting is as kip writes it and the key is valid, and nil otherwise.
-func wellFormedVolumeKey(data map[string]string) []byte {
+func wellFormedVolumeKey(data map[string][]byte) []byte {
 	for field, want := range volumeKeySettings {
-		if string(decodedField(data, field)) != want {
+		if string(data[field]) != want {
 			return nil
 		}
 	}
-	key := decodedField(data, volumeKeyField)
+	key := data[volumeKeyField]
 	if CheckVolumeKey(key) != nil {
 		return nil
 	}
 	return key
 }
 
-// decodedField decodes a Secret data field. A missing or empty field returns
-// an empty slice, and invalid base64 returns nil.
-func decodedField(data map[string]string, field string) []byte {
-	v, err := base64.StdEncoding.DecodeString(data[field])
-	if err != nil {
-		return nil
+// VolumeKeySecretData returns the key Secret's data as kip writes it: the
+// key value and the settings Longhorn passes to cryptsetup. The returned map
+// shares key's underlying bytes. Call CheckVolumeKey first to validate the key.
+func VolumeKeySecretData(key []byte) map[string][]byte {
+	data := map[string][]byte{volumeKeyField: key}
+	for field, value := range volumeKeySettings {
+		data[field] = []byte(value)
 	}
-	return v
+	return data
 }
 
 // replacementAtRisk reports whether enable is replacing the key and the
 // Secret holds something other than key, which may be the new key that a
 // volume already uses even when the Secret is malformed.
-func replacementAtRisk(rec *VolumeEncryptionRecord, live liveVolumeKey, key []byte) bool {
+func replacementAtRisk(rec *VolumeEncryptionRecord, live LiveVolumeKey, key []byte) bool {
 	return rec.ReplacingKey && live.Exists && subtle.ConstantTimeCompare(live.Value, key) != 1
 }
 
-// unrecordedKeyError explains why kip leaves the Secret alone while enable is
-// replacing the key, and what enable does with what the Secret holds.
-func unrecordedKeyError(live liveVolumeKey) string {
-	name := volumeKeyNamespace + "/" + VolumeKeySecret
+// UnrecordedKeyAdvice explains why kip leaves an existing Secret alone while
+// enable is replacing the key, and how enable handles its contents. Callers must
+// first establish that replacement is in progress and the Secret holds an
+// unrecorded value. The text starts with a lowercase letter for use in errors.
+func UnrecordedKeyAdvice(live LiveVolumeKey) string {
+	name := VolumeKeyNamespace + "/" + VolumeKeySecret
 	switch {
 	case live.Key != nil:
 		return fmt.Sprintf("the Secret %s holds a new key that kip has not recorded yet. Run 'kip cluster volume-encryption enable' to finish recording it", name)
 	case CheckVolumeKey(live.Value) == nil:
 		return fmt.Sprintf("the Secret %s holds a key that kip has not recorded yet, and its settings are not the ones kip writes. Run 'kip cluster volume-encryption enable', which restores the settings around that key and records it", name)
 	default:
-		return fmt.Sprintf("the Secret %s holds a value kip cannot read as a key while kip is replacing the key. A volume created since may depend on it, so kip leaves it as it is. Run 'kip cluster volume-encryption enable', which replaces it only when no encrypted volume exists", name)
+		return fmt.Sprintf("the Secret %s holds a value kip cannot read as a key while kip is replacing the key. A volume created during replacement may depend on it, so kip leaves it unchanged. Run 'kip cluster volume-encryption enable', which replaces it only when no encrypted volume exists", name)
 	}
 }
 
@@ -194,30 +222,27 @@ func unrecordedKeyError(live liveVolumeKey) string {
 // lines. It uses server-side apply and, when lastApplied is true, removes the
 // annotation left by an earlier client-side apply to remove that copy of the key.
 func writeVolumeKeySecret(client CommandRunner, key []byte, lastApplied bool) error {
-	data := map[string]string{volumeKeyField: base64.StdEncoding.EncodeToString(key)}
-	for field, value := range volumeKeySettings {
-		data[field] = base64.StdEncoding.EncodeToString([]byte(value))
-	}
+	// JSON marshaling supplies the base64 encoding required by Secret data.
 	manifest, err := json.Marshal(map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Secret",
 		"type":       "Opaque",
 		"metadata": map[string]any{
 			"name":      VolumeKeySecret,
-			"namespace": volumeKeyNamespace,
+			"namespace": VolumeKeyNamespace,
 			"labels":    map[string]string{"velero.io/exclude-from-backup": "true"},
 		},
-		"data": data,
+		"data": VolumeKeySecretData(key),
 	})
 	if err != nil {
 		return err
 	}
 	if _, err := client.RunStdin("kubectl apply --server-side --force-conflicts --field-manager=kip -f - >/dev/null 2>&1", bytes.NewReader(manifest)); err != nil {
-		return fmt.Errorf("writing Secret %s/%s failed", volumeKeyNamespace, VolumeKeySecret)
+		return fmt.Errorf("writing Secret %s/%s failed", VolumeKeyNamespace, VolumeKeySecret)
 	}
 	if lastApplied {
-		if _, err := client.Run("kubectl -n " + volumeKeyNamespace + " annotate secret " + VolumeKeySecret + " " + lastAppliedAnnotation + "- >/dev/null 2>&1"); err != nil {
-			return fmt.Errorf("removing the annotation %s from Secret %s/%s failed", lastAppliedAnnotation, volumeKeyNamespace, VolumeKeySecret)
+		if _, err := client.Run("kubectl -n " + VolumeKeyNamespace + " annotate secret " + VolumeKeySecret + " " + lastAppliedAnnotation + "- >/dev/null 2>&1"); err != nil {
+			return fmt.Errorf("removing the annotation %s from Secret %s/%s failed", lastAppliedAnnotation, VolumeKeyNamespace, VolumeKeySecret)
 		}
 	}
 	return nil
@@ -255,10 +280,10 @@ func ExportVolumeKey(client CommandRunner, path string, confirm func() error) er
 	if err != nil {
 		return err
 	}
-	name := volumeKeyNamespace + "/" + VolumeKeySecret
+	name := VolumeKeyNamespace + "/" + VolumeKeySecret
 	switch {
 	case rec.ReplacingKey && live.Exists && VolumeKeyFingerprint(live.Value) != rec.Fingerprint:
-		return errors.New(unrecordedKeyError(live) + ", then export the key")
+		return errors.New(UnrecordedKeyAdvice(live) + ", then export the key")
 	case !live.Exists:
 		return fmt.Errorf("the Secret %s is missing. Restore it from an earlier export with 'kip cluster volume-encryption key import --from <file>'", name)
 	case live.Key == nil:
@@ -272,7 +297,7 @@ func ExportVolumeKey(client CommandRunner, path string, confirm func() error) er
 	if err := writeNewKeyFile("--to", path, live.Key); err != nil {
 		return err
 	}
-	if _, err := client.Run("kubectl -n " + NodeRecordsNamespace + " patch configmap " + volumeEncryptionRecordName + ` --type merge -p '{"data":{"exported":"true"}}' >/dev/null`); err != nil {
+	if _, err := client.Run("kubectl -n " + NodeRecordsNamespace + " patch configmap " + VolumeEncryptionConfigMap + ` --type merge -p '{"data":{"exported":"true"}}' >/dev/null`); err != nil {
 		return fmt.Errorf("the key was saved to %s, but recording the export failed: %w. Export it again to a new file so the cluster records it", path, err)
 	}
 	return nil
@@ -347,17 +372,17 @@ func ImportVolumeKey(client CommandRunner, path string) (bool, error) {
 		return false, nil
 	}
 	if replacementAtRisk(rec, live, key) {
-		return false, errors.New(unrecordedKeyError(live) + ". Nothing was changed")
+		return false, errors.New(UnrecordedKeyAdvice(live) + ". Nothing was changed")
 	}
 	if err := writeVolumeKeySecret(client, key, live.LastApplied); err != nil {
 		return false, err
 	}
 	live, err = readVolumeKeySecret(client)
 	if err != nil {
-		return true, fmt.Errorf("the Secret %s/%s was written, but reading it back failed. Run the import again", volumeKeyNamespace, VolumeKeySecret)
+		return true, fmt.Errorf("the Secret %s/%s was written, but reading it back failed. Run the import again", VolumeKeyNamespace, VolumeKeySecret)
 	}
 	if !live.holds(key) {
-		return true, fmt.Errorf("the Secret %s/%s does not hold the imported key after writing it. Run the import again", volumeKeyNamespace, VolumeKeySecret)
+		return true, fmt.Errorf("the Secret %s/%s does not hold the imported key after writing it. Run the import again", VolumeKeyNamespace, VolumeKeySecret)
 	}
 	return true, nil
 }

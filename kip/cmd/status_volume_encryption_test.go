@@ -1,0 +1,267 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/getkipper/kipper/kip/internal/installer"
+	"github.com/getkipper/kipper/kip/internal/service"
+)
+
+const (
+	statusVolumeKey   = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+Pw=="
+	statusVolumeKeyFP = "25134bdc72c5e564"
+	statusOtherKey    = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QA=="
+)
+
+func encryptionRecord(data map[string]string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: installer.VolumeEncryptionConfigMap, Namespace: installer.NodeRecordsNamespace},
+		Data:       data,
+	}
+}
+
+func recordOn(extra ...string) *corev1.ConfigMap {
+	data := map[string]string{"state": "on", "fingerprint": statusVolumeKeyFP, "exported": "true"}
+	for i := 0; i+1 < len(extra); i += 2 {
+		data[extra[i]] = extra[i+1]
+	}
+	return encryptionRecord(data)
+}
+
+func volumeKeySecret(key string, edit ...func(*corev1.Secret)) *corev1.Secret {
+	s := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: installer.VolumeKeySecret, Namespace: installer.VolumeKeyNamespace,
+			Labels: map[string]string{"velero.io/exclude-from-backup": "true"}},
+		Data: installer.VolumeKeySecretData([]byte(key)),
+	}
+	for _, e := range edit {
+		e(s)
+	}
+	return s
+}
+
+func longhornVolume(name string, encrypted bool, namespace, claim string) *unstructured.Unstructured {
+	v := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "longhorn.io/v1beta2", "kind": "Volume",
+		"metadata": map[string]any{"name": name, "namespace": "longhorn-system"},
+		"spec":     map[string]any{"encrypted": encrypted},
+	}}
+	if claim != "" {
+		v.Object["status"] = map[string]any{"kubernetesStatus": map[string]any{"namespace": namespace, "pvcName": claim}}
+	}
+	return v
+}
+
+func longhornVolumes(volumes ...*unstructured.Unstructured) *dynamicfake.FakeDynamicClient {
+	objects := make([]runtime.Object, 0, len(volumes))
+	for _, v := range volumes {
+		objects = append(objects, v)
+	}
+	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		service.LonghornVolumeGVR: "VolumeList",
+	}, objects...)
+}
+
+func volumeEncryptionStatus(t *testing.T, local bool, objects []runtime.Object, volumes ...*unstructured.Unstructured) string {
+	t.Helper()
+	var out bytes.Buffer
+	reportVolumeEncryption(context.Background(), &out, fake.NewSimpleClientset(objects...), longhornVolumes(volumes...), local)
+	got := out.String()
+	assert.NotContains(t, got, statusVolumeKey)
+	assert.NotContains(t, got, statusOtherKey)
+	return got
+}
+
+func TestStatusSaysVolumeEncryptionIsOffWithoutARecordOrEncryptedVolume(t *testing.T) {
+	got := volumeEncryptionStatus(t, false, nil, longhornVolume("pvc-1", false, "shop", "data-db-0"))
+	assert.Contains(t, got, "Off. Turn it on with 'kip cluster volume-encryption enable'")
+}
+
+func TestStatusSaysVolumeEncryptionCoversLonghornOnly(t *testing.T) {
+	got := volumeEncryptionStatus(t, true, nil)
+	assert.Contains(t, got, "Longhorn storage only")
+	assert.NotContains(t, got, "enable")
+}
+
+func TestStatusReportsEncryptedVolumesWithoutARecordAsAnError(t *testing.T) {
+	got := volumeEncryptionStatus(t, false, nil, longhornVolume("pvc-1", true, "shop", "data-db-0"))
+	assert.Contains(t, got, "✗  1 of 1 Longhorn volumes are encrypted, but ConfigMap kipper-system/volume-encryption")
+	assert.NotContains(t, got, "Off")
+}
+
+func TestStatusCountsEncryptedVolumesAndListsThePlaintextOnes(t *testing.T) {
+	got := volumeEncryptionStatus(t, false, []runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey)},
+		longhornVolume("pvc-1", true, "shop", "data-db-0"),
+		longhornVolume("pvc-2", false, "shop", "data-cache-0"),
+		longhornVolume("pvc-3", false, "", ""))
+	assert.Contains(t, got, "✔  On for new volumes, 1 of 3 Longhorn volumes encrypted")
+	assert.Contains(t, got, "Plaintext volumes:\n         pvc-3 (no claim)\n         shop/data-cache-0\n")
+	assert.NotContains(t, got, "data-db-0")
+	assert.NotContains(t, got, "⚠")
+	assert.NotContains(t, got, "✗")
+}
+
+func TestStatusPointsAtEnableWhileEncryptionIsBeingTurnedOn(t *testing.T) {
+	got := volumeEncryptionStatus(t, false, []runtime.Object{
+		encryptionRecord(map[string]string{"state": "enabling", "fingerprint": statusVolumeKeyFP, "exported": "true"}),
+		volumeKeySecret(statusVolumeKey)})
+	assert.Contains(t, got, "⚠  Being turned on, 0 of 0 Longhorn volumes encrypted. Enabling encryption has not finished")
+	assert.Contains(t, got, "'kip cluster volume-encryption enable' to finish")
+}
+
+func TestStatusWarnsUntilTheKeyIsExported(t *testing.T) {
+	got := volumeEncryptionStatus(t, false, []runtime.Object{recordOn("exported", "false"), volumeKeySecret(statusVolumeKey)})
+	assert.Contains(t, got, "⚠  The volume encryption key was never exported")
+	assert.Contains(t, got, "'kip cluster volume-encryption key export --to <file>'")
+}
+
+func TestStatusReportsAMissingMalformedOrMismatchedKeySecret(t *testing.T) {
+	malformed := volumeKeySecret(statusVolumeKey, func(s *corev1.Secret) { s.Data["CRYPTO_KEY_CIPHER"] = []byte("aes-cbc") })
+	unlabeled := func(s *corev1.Secret) { s.Labels = nil }
+	importAdvice := "Restore it with 'kip cluster volume-encryption key import"
+	restoreAdvice := "until it is restored with 'kip cluster volume-encryption key import"
+	cases := map[string]struct {
+		objects []runtime.Object
+		inUse   bool
+		want    string
+	}{
+		"missing, in use":         {[]runtime.Object{recordOn("exported", "false")}, true, "is missing. Encrypted volumes cannot attach without it. " + importAdvice},
+		"missing, exported":       {[]runtime.Object{recordOn()}, false, "is missing. Encrypted volumes cannot attach without it. " + importAdvice},
+		"missing, never used":     {[]runtime.Object{recordOn("exported", "false")}, false, "is missing. No volume uses the key and it was never exported, so 'kip cluster volume-encryption enable' creates a new one"},
+		"malformed":               {[]runtime.Object{recordOn(), malformed}, true, "is malformed. Encrypted volumes cannot attach " + restoreAdvice},
+		"malformed, never used":   {[]runtime.Object{recordOn("exported", "false"), malformed}, false, "is malformed. Encrypted volumes cannot attach " + restoreAdvice},
+		"another key":             {[]runtime.Object{recordOn(), volumeKeySecret(statusOtherKey)}, true, "does not hold the recorded key (fingerprint 25134bdc72c5e564). Encrypted volumes cannot attach " + restoreAdvice},
+		"another key, never used": {[]runtime.Object{recordOn("exported", "false"), volumeKeySecret(statusOtherKey)}, false, restoreAdvice},
+		"unlabeled":               {[]runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey, unlabeled)}, true, "⚠  The Secret longhorn-system/longhorn-crypto lacks its backup exclusion label, so a backup can copy the key. Rewrite it with 'kip cluster volume-encryption key import --from <file>'"},
+		"unlabeled, not exported": {[]runtime.Object{recordOn("exported", "false"), volumeKeySecret(statusVolumeKey, unlabeled)}, true, "Save the key with 'kip cluster volume-encryption key export' first, then rewrite the Secret"},
+		"last-applied annotation": {[]runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey, func(s *corev1.Secret) {
+			s.Annotations = map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{}"}
+		})}, true, "keeps a second copy of the key in its last-applied annotation"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			var volumes []*unstructured.Unstructured
+			if c.inUse {
+				volumes = append(volumes, longhornVolume("pvc-1", true, "shop", "data-db-0"))
+			}
+			got := volumeEncryptionStatus(t, false, c.objects, volumes...)
+			assert.Contains(t, got, c.want)
+			if name != "missing, never used" {
+				assert.NotContains(t, got, "creates a new one")
+			}
+			if strings.Contains(c.want, "cannot attach") {
+				assert.Contains(t, got, "⚠  On for new volumes", "a broken key is never under a ✔")
+			}
+		})
+	}
+}
+
+func TestStatusReportsTheSecretWhileTheKeyIsBeingReplaced(t *testing.T) {
+	replacing := func() *corev1.ConfigMap { return recordOn("replacingKey", "true", "exported", "false") }
+	brokenSettings := volumeKeySecret(statusOtherKey, func(s *corev1.Secret) { delete(s.Data, "CRYPTO_KEY_SIZE") })
+	cases := map[string]struct {
+		objects []runtime.Object
+		inUse   bool
+		want    string
+	}{
+		"new key":             {[]runtime.Object{replacing(), volumeKeySecret(statusOtherKey)}, true, "⚠  kip is replacing the volume encryption key: the Secret longhorn-system/longhorn-crypto holds a new key that kip has not recorded yet"},
+		"new key, broken":     {[]runtime.Object{replacing(), brokenSettings}, true, "restores the settings around that key and records it"},
+		"recorded key":        {[]runtime.Object{replacing(), volumeKeySecret(statusVolumeKey)}, true, "holds the recorded key. Run 'kip cluster volume-encryption enable' to finish"},
+		"missing, in use":     {[]runtime.Object{replacing()}, true, "✗  The Secret longhorn-system/longhorn-crypto is missing while kip is replacing the volume encryption key. An encrypted volume created during the replacement used the missing key"},
+		"missing, never used": {[]runtime.Object{replacing()}, false, "No volume uses it, so 'kip cluster volume-encryption enable' creates a new one"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			var volumes []*unstructured.Unstructured
+			if c.inUse {
+				volumes = append(volumes, longhornVolume("pvc-1", true, "shop", "data-db-0"))
+			}
+			got := volumeEncryptionStatus(t, false, c.objects, volumes...)
+			assert.Contains(t, got, c.want)
+			assert.NotContains(t, got, "✔", "a replacement is never reported as settled")
+			assert.NotContains(t, got, "never exported", "export refuses during a replacement")
+		})
+	}
+}
+
+func TestStatusReportsReadsThatFailWithoutGuessing(t *testing.T) {
+	forbidden := func(resource string) *fake.Clientset {
+		client := fake.NewSimpleClientset(recordOn("exported", "false"))
+		client.PrependReactor("get", resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: resource}, "x", errors.New("no access"))
+		})
+		return client
+	}
+	var out bytes.Buffer
+	reportVolumeEncryption(context.Background(), &out, forbidden("configmaps"), longhornVolumes(), false)
+	assert.Contains(t, out.String(), "⚠  Could not read ConfigMap kipper-system/volume-encryption: configmaps \"x\" is forbidden")
+	assert.NotContains(t, out.String(), "Off")
+
+	out.Reset()
+	reportVolumeEncryption(context.Background(), &out, forbidden("secrets"), longhornVolumes(), false)
+	assert.Contains(t, out.String(), "⚠  Could not read Secret longhorn-system/longhorn-crypto: secrets \"x\" is forbidden")
+	assert.Contains(t, out.String(), "never exported", "the export warning depends on the record alone")
+	assert.NotContains(t, out.String(), "missing")
+
+	// Volumes that cannot be listed count as in use, so a missing Secret is
+	// never answered with a new key.
+	failing := longhornVolumes()
+	failing.PrependReactor("list", "volumes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("connection refused")
+	})
+	out.Reset()
+	reportVolumeEncryption(context.Background(), &out, fake.NewSimpleClientset(recordOn("exported", "false")), failing, false)
+	assert.Contains(t, out.String(), "Could not read the Longhorn volumes, so the plaintext ones are not listed: connection refused")
+	assert.Contains(t, out.String(), "Restore it with 'kip cluster volume-encryption key import")
+	assert.NotContains(t, out.String(), "creates a new one")
+
+	// During a replacement kip cannot claim that a volume used the missing
+	// key when it could not list the volumes.
+	out.Reset()
+	reportVolumeEncryption(context.Background(), &out, fake.NewSimpleClientset(recordOn("exported", "false", "replacingKey", "true")), failing, false)
+	assert.Contains(t, out.String(), "kip could not read the Longhorn volumes to tell whether one used the missing key")
+	assert.NotContains(t, out.String(), "used the missing key and cannot be unlocked")
+	assert.NotContains(t, out.String(), "creates a new one")
+}
+
+func TestStatusReportsEncryptedClassesWithoutARecordAsAnError(t *testing.T) {
+	class := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "longhorn-single"}, Parameters: map[string]string{"encrypted": "true"}}
+	got := volumeEncryptionStatus(t, false, []runtime.Object{class})
+	assert.Contains(t, got, "✗  Storage class longhorn-single encrypts new volumes, but ConfigMap kipper-system/volume-encryption")
+	assert.Contains(t, got, "Leave Secret longhorn-system/longhorn-crypto in place")
+	assert.NotContains(t, got, "Off")
+}
+
+func TestStatusDoesNotCheckTheKeyAgainstARecordWithoutOne(t *testing.T) {
+	for name, data := range map[string]map[string]string{
+		"no fingerprint": {"state": "on", "exported": "true"},
+		"unknown state":  {"state": "paused", "fingerprint": statusVolumeKeyFP},
+	} {
+		got := volumeEncryptionStatus(t, false, []runtime.Object{encryptionRecord(data), volumeKeySecret(statusOtherKey)})
+		assert.Contains(t, got, "is not in the form kip writes, so kip cannot check the volume encryption key", name)
+		assert.NotContains(t, got, "fingerprint", name)
+	}
+}
+
+func TestStatusNamesARetainedPlaintextVolumeWhoseClaimIsGone(t *testing.T) {
+	v := longhornVolume("pvc-9", false, "shop", "data-old-0")
+	v.Object["status"].(map[string]any)["kubernetesStatus"].(map[string]any)["lastPVCRefAt"] = "2026-11-01T10:00:00Z"
+	got := volumeEncryptionStatus(t, false, []runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey)}, v)
+	assert.Contains(t, got, "pvc-9 (claim shop/data-old-0 deleted)")
+}

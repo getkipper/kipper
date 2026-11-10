@@ -257,6 +257,14 @@ On a cluster with Longhorn storage, a Storage section appears when the server's 
 
 Two storage copies sections appear when they have something to list. The first names the services, volumes and project shared storage whose copies are unset, with the copy counts reported by Longhorn when available, and how to record them. The second names those whose copies need attention: fewer healthy copies than set, a volume held back at creation (for example, two copies asked for while fewer than two nodes can hold them), a set count the volume does not have yet, or copies Kipper could not check because it could not read the node holding them. A copy counts as healthy when its data is current and its node exists, is ready and is not fenced.
 
+The Volume encryption section reports whether new Longhorn volumes are encrypted and counts encrypted Longhorn volumes using each volume's encryption setting rather than its storage class. It lists plaintext volumes by claim, or by Longhorn volume name if the volume has no claim or its claim was deleted. If `kip cluster volume-encryption enable` has not finished, the section reports this and shows the command to finish it.
+
+Encrypted volumes or storage classes without kip's key record are an error. The Secret holding the key must stay in place. The section checks that Secret against the recorded key and reports an error if it is missing, malformed or holds a different key, directing you to [`kip cluster volume-encryption key import`](#kip-cluster-volume-encryption-key-import). If the Secret is missing, no volume uses the key and the key was never exported, it directs you to `enable` to create a new key. During key replacement, the section describes the Secret's contents and how `enable` handles them.
+
+If the Secret lacks its backup exclusion label or has a copy of the key in a `kubectl.kubernetes.io/last-applied-configuration` annotation, the section warns you to rewrite it with `key import`, and its summary line shows a warning. Until the key is exported with [`key export`](#kip-cluster-volume-encryption-key-export), the section warns that volume data cannot be read from replica files or disks after the server is lost.
+
+Failed reads are reported with their reasons. If the volume list cannot be read, the section treats the key as in use. The key itself is never printed. On a cluster with local-path storage, the section explains that volume encryption covers Longhorn storage only.
+
 ## kip doctor {#kip-doctor}
 
 ```bash

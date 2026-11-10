@@ -1,0 +1,231 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/getkipper/kipper/controller/pkg/platform"
+	"github.com/getkipper/kipper/kip/internal/installer"
+	"github.com/getkipper/kipper/kip/internal/service"
+)
+
+// longhornEncryption summarizes spec.encrypted across Longhorn volumes.
+// Plaintext volume names are sorted and use the claim when it still exists.
+type longhornEncryption struct {
+	total, encrypted int
+	plaintext        []string
+}
+
+func readLonghornEncryption(ctx context.Context, dyn dynamic.Interface) (longhornEncryption, error) {
+	list, err := dyn.Resource(service.LonghornVolumeGVR).Namespace("longhorn-system").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return longhornEncryption{}, err
+	}
+	var e longhornEncryption
+	for _, v := range list.Items {
+		e.total++
+		if on, _, _ := unstructured.NestedBool(v.Object, "spec", "encrypted"); on {
+			e.encrypted++
+			continue
+		}
+		ns, _, _ := unstructured.NestedString(v.Object, "status", "kubernetesStatus", "namespace")
+		claim, _, _ := unstructured.NestedString(v.Object, "status", "kubernetesStatus", "pvcName")
+		// A retained claim name can refer to a deleted claim, so check lastPVCRefAt.
+		gone, _, _ := unstructured.NestedString(v.Object, "status", "kubernetesStatus", "lastPVCRefAt")
+		switch {
+		case claim == "":
+			e.plaintext = append(e.plaintext, v.GetName()+" (no claim)")
+		case gone != "":
+			e.plaintext = append(e.plaintext, fmt.Sprintf("%s (claim %s/%s deleted)", v.GetName(), ns, claim))
+		default:
+			e.plaintext = append(e.plaintext, ns+"/"+claim)
+		}
+	}
+	sort.Strings(e.plaintext)
+	return e, nil
+}
+
+// encryptedClasses returns the names of Kipper's Longhorn storage classes
+// that encrypt new volumes.
+func encryptedClasses(ctx context.Context, client kubernetes.Interface) ([]string, error) {
+	var names []string
+	for _, name := range []string{platform.LonghornSingleClass, platform.LonghornReplicatedClass} {
+		class, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			continue
+		case err != nil:
+			return nil, err
+		case class.Parameters["encrypted"] == "true":
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+// reportVolumeEncryption prints whether new Longhorn volumes are encrypted,
+// how many volumes are, which ones are plaintext, and whether the key is
+// exported and matches the cluster's record. The key itself is never printed.
+// On a local-path cluster it only says that encryption covers Longhorn.
+func reportVolumeEncryption(ctx context.Context, out io.Writer, client kubernetes.Interface, dyn dynamic.Interface, local bool) {
+	say(out, "  Volume encryption:\n")
+	defer say(out, "\n")
+	if local {
+		say(out, "    ·  Covers Longhorn storage only, so this cluster's local-path volumes are not encrypted\n")
+		return
+	}
+	record := installer.NodeRecordsNamespace + "/" + installer.VolumeEncryptionConfigMap
+
+	cm, err := client.CoreV1().ConfigMaps(installer.NodeRecordsNamespace).Get(ctx, installer.VolumeEncryptionConfigMap, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		say(out, "    ⚠  Could not read ConfigMap %s: %v\n", record, err)
+		return
+	}
+	volumes, volErr := readLonghornEncryption(ctx, dyn)
+	if err != nil {
+		reportNoVolumeEncryptionRecord(ctx, out, client, record, volumes, volErr)
+		return
+	}
+	rec := installer.ParseVolumeEncryptionRecord(cm.Data)
+	if rec.Fingerprint == "" || (rec.State != "on" && rec.State != "enabling") {
+		say(out, "    ⚠  ConfigMap %s is not in the form kip writes, so kip cannot check the volume encryption key\n", record)
+		return
+	}
+
+	counts := ""
+	if volErr == nil {
+		counts = fmt.Sprintf(", %d of %d Longhorn volumes encrypted", volumes.encrypted, volumes.total)
+	}
+	// Check the key before choosing the summary's success or warning indicator.
+	var key bytes.Buffer
+	keyBroken := reportVolumeKey(ctx, &key, client, rec, volumes.encrypted > 0, volErr != nil)
+	switch {
+	case rec.State == "enabling":
+		say(out, "    ⚠  Being turned on%s. Enabling encryption has not finished. Run 'kip cluster volume-encryption enable' to finish\n", counts)
+	case rec.ReplacingKey || keyBroken:
+		say(out, "    ⚠  On for new volumes%s\n", counts)
+	default:
+		say(out, "    ✔  On for new volumes%s\n", counts)
+	}
+	switch {
+	case volErr != nil:
+		say(out, "    ⚠  Could not read the Longhorn volumes, so the plaintext ones are not listed: %v\n", volErr)
+	case len(volumes.plaintext) > 0:
+		say(out, "    ·  Plaintext volumes:\n")
+		for _, name := range volumes.plaintext {
+			say(out, "         %s\n", name)
+		}
+	}
+	say(out, "%s", key.String())
+}
+
+// reportNoVolumeEncryptionRecord reports encryption as off only after checking
+// volumes and Kipper's storage classes. Encryption without a record is an error.
+func reportNoVolumeEncryptionRecord(ctx context.Context, out io.Writer, client kubernetes.Interface, record string, volumes longhornEncryption, volErr error) {
+	secret := installer.VolumeKeyNamespace + "/" + installer.VolumeKeySecret
+	classes, classErr := encryptedClasses(ctx, client)
+	switch {
+	case volErr == nil && volumes.encrypted > 0:
+		say(out, "    ✗  %d of %d Longhorn volumes are encrypted, but ConfigMap %s, the record of their key, is missing. Leave Secret %s in place: those volumes need the key it holds\n",
+			volumes.encrypted, volumes.total, record, secret)
+	case classErr == nil && len(classes) > 0:
+		say(out, "    ✗  Storage class %s encrypts new volumes, but ConfigMap %s, the record of their key, is missing. Leave Secret %s in place: new volumes use the key it holds\n",
+			strings.Join(classes, " and "), record, secret)
+	case volErr != nil:
+		say(out, "    ⚠  ConfigMap %s does not exist, and the Longhorn volumes could not be read: %v\n", record, volErr)
+	case classErr != nil:
+		say(out, "    ⚠  ConfigMap %s does not exist, and the storage classes could not be read: %v\n", record, classErr)
+	default:
+		say(out, "    ·  Off. Turn it on with 'kip cluster volume-encryption enable'\n")
+	}
+}
+
+// reportVolumeKey checks the key Secret against the record and reports
+// whether it found an error or could not read the Secret. For a missing Secret,
+// it suggests creating a key only when no volume uses it and it was never exported.
+// An unreadable volume list counts as in use to protect potentially encrypted data.
+func reportVolumeKey(ctx context.Context, out io.Writer, client kubernetes.Interface, rec installer.VolumeEncryptionRecord, encrypted, unknown bool) bool {
+	inUse := encrypted || unknown
+	name := installer.VolumeKeyNamespace + "/" + installer.VolumeKeySecret
+	var live installer.LiveVolumeKey
+	secret, err := client.CoreV1().Secrets(installer.VolumeKeyNamespace).Get(ctx, installer.VolumeKeySecret, metav1.GetOptions{})
+	switch {
+	case err == nil:
+		live = installer.VolumeKeyFromSecret(secret.Labels, secret.Annotations, secret.Data)
+	case !apierrors.IsNotFound(err):
+		say(out, "    ⚠  Could not read Secret %s: %v\n", name, err)
+		if !rec.ReplacingKey {
+			reportUnexportedKey(out, rec)
+		}
+		return true
+	}
+	if rec.ReplacingKey {
+		return reportKeyReplacement(out, name, rec, live, encrypted, unknown)
+	}
+
+	switch {
+	case !live.Exists && !inUse && !rec.Exported:
+		say(out, "    ✗  The Secret %s is missing. No volume uses the key and it was never exported, so 'kip cluster volume-encryption enable' creates a new one\n", name)
+		return true
+	case !live.Exists:
+		say(out, "    ✗  The Secret %s is missing. Encrypted volumes cannot attach without it. Restore it with 'kip cluster volume-encryption key import --from <file>'\n", name)
+		return true
+	case live.Key == nil:
+		say(out, "    ✗  The Secret %s is malformed. Encrypted volumes cannot attach until it is restored with 'kip cluster volume-encryption key import --from <file>'\n", name)
+		return true
+	case installer.VolumeKeyFingerprint(live.Key) != rec.Fingerprint:
+		say(out, "    ✗  The Secret %s does not hold the recorded key (fingerprint %s). Encrypted volumes cannot attach until it is restored with 'kip cluster volume-encryption key import --from <file>'\n", name, rec.Fingerprint)
+		return true
+	}
+	reportUnexportedKey(out, rec)
+	rewrite := "Rewrite it with 'kip cluster volume-encryption key import --from <file>'"
+	if !rec.Exported {
+		rewrite = "Save the key with 'kip cluster volume-encryption key export' first, then rewrite the Secret with 'kip cluster volume-encryption key import --from <file>'"
+	}
+	if !live.Labeled {
+		say(out, "    ⚠  The Secret %s lacks its backup exclusion label, so a backup can copy the key. %s\n", name, rewrite)
+	}
+	if live.LastApplied {
+		say(out, "    ⚠  The Secret %s keeps a second copy of the key in its last-applied annotation. %s to remove the annotation\n", name, rewrite)
+	}
+	return false
+}
+
+func reportUnexportedKey(out io.Writer, rec installer.VolumeEncryptionRecord) {
+	if !rec.Exported {
+		say(out, "    ⚠  The volume encryption key was never exported. Without it, volume data cannot be read from replica files or disks after the server is lost. Save it with 'kip cluster volume-encryption key export --to <file>'\n")
+	}
+}
+
+// reportKeyReplacement describes the Secret during key replacement and returns
+// whether its absence blocks enable because a volume may use it or it was exported.
+func reportKeyReplacement(out io.Writer, name string, rec installer.VolumeEncryptionRecord, live installer.LiveVolumeKey, encrypted, unknown bool) bool {
+	switch {
+	case live.Key != nil && installer.VolumeKeyFingerprint(live.Key) == rec.Fingerprint:
+		say(out, "    ⚠  kip is replacing the volume encryption key, and the Secret %s holds the recorded key. Run 'kip cluster volume-encryption enable' to finish\n", name)
+	case live.Exists:
+		say(out, "    ⚠  kip is replacing the volume encryption key: %s\n", installer.UnrecordedKeyAdvice(live))
+	case encrypted:
+		say(out, "    ✗  The Secret %s is missing while kip is replacing the volume encryption key. An encrypted volume created during the replacement used the missing key and cannot be unlocked without it. 'kip cluster volume-encryption enable' stops in this state\n", name)
+		return true
+	case unknown:
+		say(out, "    ✗  The Secret %s is missing while kip is replacing the volume encryption key, and kip could not read the Longhorn volumes to tell whether one used the missing key. 'kip cluster volume-encryption enable' stops until it can\n", name)
+		return true
+	case rec.Exported:
+		say(out, "    ✗  The Secret %s is missing while kip is replacing the volume encryption key. Restore it with 'kip cluster volume-encryption key import --from <file>'\n", name)
+		return true
+	default:
+		say(out, "    ⚠  The Secret %s is missing while kip is replacing the volume encryption key. No volume uses it, so 'kip cluster volume-encryption enable' creates a new one\n", name)
+	}
+	return false
+}
