@@ -53,6 +53,33 @@ type VolumeEncryptionRecord struct {
 	BackupsChecked bool
 }
 
+// WellFormed reports whether the fingerprint is nonempty and the state is
+// "enabling" or "on".
+func (r VolumeEncryptionRecord) WellFormed() bool {
+	return r.Fingerprint != "" && (r.State == "enabling" || r.State == "on")
+}
+
+// MissingKeyAdvice returns recovery instructions for a missing key Secret.
+// If the key was never exported, it may have no saved file to import, so the
+// instructions also explain how enable creates a new key when no encrypted
+// volume exists.
+func MissingKeyAdvice(rec VolumeEncryptionRecord) string {
+	if rec.Exported {
+		return "Restore it with 'kip cluster volume-encryption key import --from <file>'"
+	}
+	return "Restore it with 'kip cluster volume-encryption key import --from <file>' if the key was saved. If no encrypted volume exists, 'kip cluster volume-encryption enable' creates a new key instead"
+}
+
+// RewriteKeyAdvice returns instructions for restoring backup exclusion and
+// removing a last-applied copy from a Secret holding the recorded key. It
+// includes exporting the key first if the record shows it was never exported.
+func RewriteKeyAdvice(rec VolumeEncryptionRecord) string {
+	if rec.Exported {
+		return "Rewrite it with 'kip cluster volume-encryption key import --from <file>'"
+	}
+	return "Save the key with 'kip cluster volume-encryption key export --to <file>' first, then rewrite the Secret with 'kip cluster volume-encryption key import --from <file>'"
+}
+
 // VolumeKeyFingerprint returns the first 16 lowercase hexadecimal characters
 // of the SHA-256 hash of key, using its base64 text rather than its decoded bytes.
 func VolumeKeyFingerprint(key []byte) string {
@@ -73,7 +100,7 @@ func CheckVolumeKey(key []byte) error {
 // ReadVolumeEncryptionRecord returns the cluster's volume encryption record,
 // or nil when there is none. Errors never include the command's output.
 func ReadVolumeEncryptionRecord(client CommandRunner) (*VolumeEncryptionRecord, error) {
-	out, err := client.Run("kubectl -n " + NodeRecordsNamespace + " get configmap " + VolumeEncryptionConfigMap + " --ignore-not-found -o json 2>/dev/null")
+	out, err := client.Run("kubectl -n " + NodeRecordsNamespace + " get configmap " + VolumeEncryptionConfigMap + " --ignore-not-found --request-timeout=30s -o json 2>/dev/null")
 	if err != nil {
 		return nil, fmt.Errorf("reading ConfigMap %s/%s failed", NodeRecordsNamespace, VolumeEncryptionConfigMap)
 	}
@@ -121,14 +148,20 @@ type LiveVolumeKey struct {
 // holds reports whether the Secret holds key with kip's settings and backup
 // exclusion label, and without a last-applied annotation that could copy the key.
 func (l LiveVolumeKey) holds(key []byte) bool {
-	return l.Labeled && !l.LastApplied && l.Key != nil && subtle.ConstantTimeCompare(l.Key, key) == 1
+	return l.safe() && l.Key != nil && subtle.ConstantTimeCompare(l.Key, key) == 1
+}
+
+// safe reports whether the Secret carries its backup exclusion label and no
+// last-applied annotation that could copy the key.
+func (l LiveVolumeKey) safe() bool {
+	return l.Labeled && !l.LastApplied
 }
 
 // readVolumeKeySecret reads the key Secret. Errors name only the Secret, so
 // the key never reaches a diagnostic.
 func readVolumeKeySecret(client CommandRunner) (LiveVolumeKey, error) {
 	name := VolumeKeyNamespace + "/" + VolumeKeySecret
-	out, err := client.Run("kubectl -n " + VolumeKeyNamespace + " get secret " + VolumeKeySecret + " --ignore-not-found -o json 2>/dev/null")
+	out, err := client.Run("kubectl -n " + VolumeKeyNamespace + " get secret " + VolumeKeySecret + " --ignore-not-found --request-timeout=30s -o json 2>/dev/null")
 	if err != nil {
 		return LiveVolumeKey{}, fmt.Errorf("reading Secret %s failed", name)
 	}
@@ -257,6 +290,9 @@ func recordedVolumeKey(client CommandRunner) (*VolumeEncryptionRecord, error) {
 	if rec == nil || rec.Fingerprint == "" {
 		return nil, nil
 	}
+	if !rec.WellFormed() {
+		return nil, fmt.Errorf("ConfigMap %s/%s is not in the form kip writes, so kip leaves the volume encryption key as it is", NodeRecordsNamespace, VolumeEncryptionConfigMap)
+	}
 	return rec, nil
 }
 
@@ -285,7 +321,7 @@ func ExportVolumeKey(client CommandRunner, path string, confirm func() error) er
 	case rec.ReplacingKey && live.Exists && VolumeKeyFingerprint(live.Value) != rec.Fingerprint:
 		return errors.New(UnrecordedKeyAdvice(live) + ", then export the key")
 	case !live.Exists:
-		return fmt.Errorf("the Secret %s is missing. Restore it from an earlier export with 'kip cluster volume-encryption key import --from <file>'", name)
+		return fmt.Errorf("the Secret %s is missing. %s", name, MissingKeyAdvice(*rec))
 	case live.Key == nil:
 		return fmt.Errorf("the Secret %s is malformed. Restore it from an earlier export with 'kip cluster volume-encryption key import --from <file>'", name)
 	case VolumeKeyFingerprint(live.Key) != rec.Fingerprint:

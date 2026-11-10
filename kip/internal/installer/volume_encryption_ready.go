@@ -31,24 +31,11 @@ func VolumeEncryptionBlockers(client CommandRunner) ([]string, error) {
 		blockers = append(blockers, UnencryptedSecretsAdvice)
 	}
 
-	markers, err := ReadLonghornMarkers(client)
+	longhorn, err := longhornEncryptionBlockers(client)
 	if err != nil {
 		return nil, err
 	}
-	switch {
-	case markers.Record != nil:
-		blockers = append(blockers, "A Longhorn upgrade is unfinished. Finish it with 'kip upgrade --longhorn'")
-	case !atLeastEncryptionVersion(markers.Running):
-		blockers = append(blockers, fmt.Sprintf("Volume encryption needs Longhorn %s or later, and this cluster runs %s. Upgrade it with 'kip upgrade --longhorn'", minEncryptionLonghornVersion, describeVersion(markers.Running)))
-	}
-
-	csi, err := csiPluginBlocker(client)
-	if err != nil {
-		return nil, err
-	}
-	if csi != "" {
-		blockers = append(blockers, csi)
-	}
+	blockers = append(blockers, longhorn...)
 
 	out, err := client.Run(nodePrepQuery)
 	if err != nil {
@@ -66,6 +53,33 @@ func VolumeEncryptionBlockers(client CommandRunner) ([]string, error) {
 		if ok, reason := StorageRestartCoverage(f[1], f[2], f[3]); !ok {
 			blockers = append(blockers, fmt.Sprintf("Node %s is not prepared for encrypted volumes (%s). Run 'kip node repair-host'", f[0], reason))
 		}
+	}
+	return blockers, nil
+}
+
+// longhornEncryptionBlockers reports an unfinished upgrade or, if none is
+// recorded, a Longhorn version that is unknown or below the encryption minimum.
+// It then checks the CSI plugin's version and rollout. Blockers follow that order.
+// Read or parsing errors return nil blockers, so readiness remains unknown.
+func longhornEncryptionBlockers(client CommandRunner) ([]string, error) {
+	var blockers []string
+	markers, err := ReadLonghornMarkers(client)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case markers.Record != nil:
+		blockers = append(blockers, "A Longhorn upgrade is unfinished. Finish it with 'kip upgrade --longhorn'")
+	case !atLeastEncryptionVersion(markers.Running):
+		blockers = append(blockers, fmt.Sprintf("Volume encryption needs Longhorn %s or later, and this cluster runs %s. Upgrade it with 'kip upgrade --longhorn'", minEncryptionLonghornVersion, describeVersion(markers.Running)))
+	}
+
+	csi, err := csiPluginBlocker(client)
+	if err != nil {
+		return nil, err
+	}
+	if csi != "" {
+		blockers = append(blockers, csi)
 	}
 	return blockers, nil
 }
