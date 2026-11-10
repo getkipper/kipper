@@ -27,6 +27,7 @@ type pinCluster struct {
 	replaced                int
 	unpinnedOut             string
 	unpinnedAdmitted        bool
+	admitUnpinnedFor        int
 	pinnedRefused           string
 	probes                  []string
 	schedules               string
@@ -128,10 +129,21 @@ func (c *pinCluster) RunStdin(command string, stdin io.Reader) (string, error) {
 		}
 		return `pod/kipper-share-manager-pin-probe created (server dry run)`, nil
 	}
+	if c.admitUnpinnedFor > 0 {
+		c.admitUnpinnedFor--
+		return `pod/kipper-share-manager-pin-probe created (server dry run)`, nil
+	}
 	if c.unpinnedAdmitted {
 		return `pod/kipper-share-manager-pin-probe created (server dry run)`, nil
 	}
 	return c.unpinnedOut, errors.New("exit status 1")
+}
+
+func TestVerifyShareManagerPinWaitsForANewPolicyToTakeEffect(t *testing.T) {
+	c := pinFor(t)
+	c.admitUnpinnedFor = 2
+	require.NoError(t, verifyShareManagerPin(c), "the API server activates a policy shortly after it is written")
+	assert.Equal(t, 0, c.admitUnpinnedFor)
 }
 
 func TestVerifyShareManagerPinProvesThePolicyDeniesOnlyUnpinnedPods(t *testing.T) {
@@ -203,7 +215,7 @@ func TestVerifyShareManagerPinReportsAReadFailureWithoutReplacing(t *testing.T) 
 	c.drift = func(c *pinCluster) { c.livePolicy = nil }
 	err := verifyShareManagerPin(c)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "reading validatingadmissionpolicy "+shareManagerPinPolicyName)
+	assert.Contains(t, err.Error(), "reading ValidatingAdmissionPolicy "+shareManagerPinPolicyName)
 	assert.Zero(t, c.replaced)
 	assert.Empty(t, c.probes)
 }
@@ -284,7 +296,7 @@ func TestVerifyShareManagerPinRefusesAPolicyThatDoesNotWork(t *testing.T) {
 			c := pinFor(t)
 			c.drift, c.stubborn = func(c *pinCluster) { c.livePolicy = nil }, true
 			return c
-		}(), "reading validatingadmissionpolicy " + shareManagerPinPolicyName},
+		}(), "reading ValidatingAdmissionPolicy " + shareManagerPinPolicyName},
 	}
 	for _, c := range cases {
 		err := verifyShareManagerPin(c.cluster)
@@ -371,4 +383,54 @@ func TestBackupQueriesListEveryNamespace(t *testing.T) {
 	assert.Contains(t, backupSchedulesQuery, " -A ")
 	assert.Contains(t, unfinishedBackupsQuery, " -A ")
 	assert.Contains(t, unfinishedBackupsQuery, "{.metadata.namespace}/{.metadata.name}")
+}
+
+func TestCheckBackupsForEncryptionOnAClusterThatIsOnScansSchedulesButNotRunningBackups(t *testing.T) {
+	c := pinFor(t)
+	c.schedules = scheduleList(scheduleExcluding)
+	c.backups = "velero/daily-1\tInProgress\n"
+	rec := VolumeEncryptionRecord{State: "on", Fingerprint: testVolumeKeyFP}
+	require.NoError(t, checkBackupsForEncryption(c, &rec), "a scheduled backup on a cluster that is on is no reason to refuse")
+	assert.True(t, rec.BackupsChecked)
+	assert.Equal(t, "true", c.record["backupsChecked"])
+
+	c = pinFor(t)
+	c.schedules = scheduleList(scheduleBare)
+	rec = VolumeEncryptionRecord{State: "on", Fingerprint: testVolumeKeyFP}
+	err := checkBackupsForEncryption(c, &rec)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "velero/hand-made")
+	assert.Contains(t, err.Error(), "Encryption is on, but until enable has checked the backups, 'kip upgrade' stops at a Longhorn StorageClass that needs repair and may not reach the schedules. Add the label selector requirement")
+	assert.NotContains(t, err.Error(), "in progress")
+}
+
+func TestRefuseUnfinishedBackupsExplainsABackupVeleroHasNotStarted(t *testing.T) {
+	c := pinFor(t)
+	c.backups = "velero/manual-1\t\nvelero/nightly-2\tNew\n"
+	err := refuseUnfinishedBackups(c)
+	require.Error(t, err)
+	for _, want := range []string{
+		"velero/manual-1, velero/nightly-2",
+		"Velero has not started them",
+		"backup storage move or a repository key reset",
+		"'kip backup storage set'", "'kip backup repository-key reset'",
+		"console's Backups page",
+	} {
+		assert.Contains(t, err.Error(), want)
+	}
+	assert.NotContains(t, err.Error(), "Wait until", "waiting cannot finish a backup Velero never starts")
+
+	c = pinFor(t)
+	c.backups = "velero/manual-1\tNew\nvelero/daily-3\tInProgress\n"
+	err = refuseUnfinishedBackups(c)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Velero has not started velero/manual-1")
+	assert.Contains(t, err.Error(), "Wait until velero/daily-3 completes or fails")
+
+	c = pinFor(t)
+	c.backups = "velero/daily-3\tInProgress\n"
+	err = refuseUnfinishedBackups(c)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Wait until it completes or fails")
+	assert.NotContains(t, err.Error(), "not started")
 }

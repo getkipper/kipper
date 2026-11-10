@@ -382,7 +382,14 @@ func TestEstablishVolumeKeyChecksTheSecretAgainstAnExistingRecord(t *testing.T) 
 			s := keySecret(testVolumeKey)
 			delete(s["metadata"].(map[string]any), "labels")
 			return s
-		}(), "does not hold the recorded key"},
+		}(), "holds the recorded key, but not as kip writes it. Nothing was changed. Save the key with 'kip cluster volume-encryption key export --to <file>' first, then rewrite the Secret"},
+		{"other settings, exported", ParseVolumeEncryptionRecord(map[string]string{"state": "on", "fingerprint": testVolumeKeyFP, "exported": "true"}), func() map[string]any {
+			s := keySecret(testVolumeKey)
+			s["data"].(map[string]any)["CRYPTO_KEY_SIZE"] = b64("256")
+			return s
+		}(), "holds the recorded key, but not as kip writes it. Nothing was changed. Rewrite it with 'kip cluster volume-encryption key import --from <file>'"},
+		{"last-applied copy", on, withLastApplied(keySecret(testVolumeKey)), "holds the recorded key, but not as kip writes it"},
+		{"malformed other value", on, keySecret("hunter2"), "does not hold the recorded key (fingerprint " + testVolumeKeyFP + "). Save what it holds"},
 		{"unknown state", ParseVolumeEncryptionRecord(map[string]string{"state": "off", "fingerprint": testVolumeKeyFP}), keySecret(testVolumeKey), "not in the form kip writes"},
 	}
 	for _, c := range cases {

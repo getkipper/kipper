@@ -35,7 +35,7 @@ func TestImportVolumeKeyRefusesADisplacedPipeWithoutWaitingForAWriter(t *testing
 	s := &volumeKeyServer{record: onRecord(), secret: keySecret(otherVolumeKey)}
 	done := make(chan error, 1)
 	go func() {
-		_, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), path)
+		_, _, err := importKey(s, keyFile(t, testVolumeKey, 0o600), path)
 		done <- err
 	}()
 	select {
