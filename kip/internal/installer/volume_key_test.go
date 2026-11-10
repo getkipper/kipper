@@ -28,8 +28,12 @@ type volumeKeyServer struct {
 	failPatch  bool
 	failApply  bool
 	keepSecret bool
-	applied    []string
-	commands   []string
+	// race simulates a concurrent Secret edit between the read and write.
+	race        map[string]any
+	volumes     string
+	failVolumes bool
+	applied     []string
+	commands    []string
 }
 
 func (s *volumeKeyServer) Run(command string) (string, error) {
@@ -47,11 +51,11 @@ func (s *volumeKeyServer) Run(command string) (string, error) {
 		}
 		b, _ := json.Marshal(s.secret)
 		return string(b), nil
-	case strings.Contains(command, "annotate secret "+VolumeKeySecret+" kubectl.kubernetes.io/last-applied-configuration-"):
-		if s.secret != nil {
-			delete(s.secret["metadata"].(map[string]any), "annotations")
+	case strings.Contains(command, "get volumes.longhorn.io"):
+		if s.failVolumes {
+			return "", errors.New("connection refused")
 		}
-		return "", nil
+		return s.volumes, nil
 	case strings.Contains(command, "patch configmap "+VolumeEncryptionConfigMap):
 		if s.failPatch {
 			return "", errors.New("patch failed")
@@ -65,33 +69,51 @@ func (s *volumeKeyServer) Run(command string) (string, error) {
 func (s *volumeKeyServer) RunStdin(command string, stdin io.Reader) (string, error) {
 	s.commands = append(s.commands, command)
 	body, _ := io.ReadAll(stdin)
-	if !strings.Contains(command, "apply --server-side") {
-		return "", errors.New("unexpected command: " + command)
-	}
 	s.applied = append(s.applied, string(body))
 	if s.failApply {
-		return "", errors.New("apply failed")
+		return "", errors.New("write failed")
+	}
+	if s.race != nil {
+		s.secret, s.race = s.race, nil
+	}
+	var obj map[string]any
+	_ = json.Unmarshal(body, &obj)
+	switch {
+	case strings.Contains(command, "kubectl create -f -"):
+		if s.secret != nil {
+			return "", errors.New("AlreadyExists")
+		}
+	case strings.Contains(command, "kubectl replace -f -"):
+		if s.secret == nil {
+			return "", errors.New("NotFound")
+		}
+		if resourceVersion(obj) == "" || resourceVersion(obj) != resourceVersion(s.secret) {
+			return "", errors.New("Conflict")
+		}
+	default:
+		return "", errors.New("unexpected command: " + command)
 	}
 	if !s.keepSecret {
-		var obj map[string]any
-		_ = json.Unmarshal(body, &obj)
-		// Preserve unmanaged annotations to model server-side apply.
-		if s.secret != nil {
-			if old, ok := s.secret["metadata"].(map[string]any)["annotations"]; ok {
-				obj["metadata"].(map[string]any)["annotations"] = old
-			}
-		}
+		obj["metadata"].(map[string]any)["resourceVersion"] = resourceVersion(s.secret) + "1"
 		s.secret = obj
 	}
 	return "", nil
 }
 
+func resourceVersion(obj map[string]any) string {
+	if obj == nil {
+		return ""
+	}
+	rv, _ := obj["metadata"].(map[string]any)["resourceVersion"].(string)
+	return rv
+}
+
 func b64(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
 
-// keySecret returns a well-formed Secret holding key, as kubectl prints it.
+// keySecret returns kubectl-style JSON data with kip's settings and the supplied key.
 func keySecret(key string) map[string]any {
 	return map[string]any{
-		"metadata": map[string]any{"labels": map[string]any{"velero.io/exclude-from-backup": "true"}},
+		"metadata": map[string]any{"resourceVersion": "1", "labels": map[string]any{"velero.io/exclude-from-backup": "true"}},
 		"data": map[string]any{
 			"CRYPTO_KEY_VALUE":    b64(key),
 			"CRYPTO_KEY_PROVIDER": b64("secret"),
@@ -103,8 +125,8 @@ func keySecret(key string) map[string]any {
 	}
 }
 
-// withLastApplied adds the annotation that client-side kubectl apply leaves,
-// which holds a copy of the Secret's data.
+// withLastApplied adds a client-side kubectl apply annotation containing a copy
+// of testVolumeKey.
 func withLastApplied(secret map[string]any) map[string]any {
 	secret["metadata"].(map[string]any)["annotations"] = map[string]any{
 		"kubectl.kubernetes.io/last-applied-configuration": `{"data":{"CRYPTO_KEY_VALUE":"` + b64(testVolumeKey) + `"}}`,
@@ -145,8 +167,10 @@ func TestExportVolumeKeyWritesTheKeyValueAloneAndRecordsTheExport(t *testing.T) 
 	s := &volumeKeyServer{record: onRecord(), secret: keySecret(testVolumeKey)}
 	path := filepath.Join(t.TempDir(), "volume.key")
 	confirmed := false
-	require.NoError(t, ExportVolumeKey(s, path, func() error { confirmed = true; return nil }))
+	recorded, err := ExportVolumeKey(s, path, func(note string) error { confirmed = true; assert.Empty(t, note); return nil })
+	require.NoError(t, err)
 	assert.True(t, confirmed)
+	assert.True(t, recorded)
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, testVolumeKey, string(got), "cryptsetup --key-file reads the whole file, so no newline")
@@ -159,8 +183,8 @@ func TestExportVolumeKeyWritesTheKeyValueAloneAndRecordsTheExport(t *testing.T) 
 }
 
 func TestExportVolumeKeyRefusesWithoutWritingAnything(t *testing.T) {
-	malformed := keySecret(testVolumeKey)
-	malformed["data"].(map[string]any)["CRYPTO_KEY_CIPHER"] = b64("aes-cbc-essiv:sha256")
+	empty := keySecret(testVolumeKey)
+	delete(empty["data"].(map[string]any), "CRYPTO_KEY_VALUE")
 	existing := keyFile(t, "", 0o600)
 	cases := []struct {
 		name    string
@@ -173,8 +197,7 @@ func TestExportVolumeKeyRefusesWithoutWritingAnything(t *testing.T) {
 		{"no fingerprint", &volumeKeyServer{record: map[string]string{"state": "enabling"}, secret: keySecret(testVolumeKey)}, "", nil, "no volume encryption key"},
 		{"secret missing", &volumeKeyServer{record: onRecord()}, "", nil, "is missing"},
 		{"record in an unknown state", &volumeKeyServer{record: map[string]string{"state": "off", "fingerprint": testVolumeKeyFP}, secret: keySecret(testVolumeKey)}, "", nil, "is not in the form kip writes"},
-		{"secret malformed", &volumeKeyServer{record: onRecord(), secret: malformed}, "", nil, "malformed"},
-		{"secret differs", &volumeKeyServer{record: onRecord(), secret: keySecret(otherVolumeKey)}, "", nil, "does not match"},
+		{"no key value", &volumeKeyServer{record: onRecord(), secret: empty}, "", nil, "holds no key value"},
 		{"not confirmed", &volumeKeyServer{record: onRecord(), secret: keySecret(testVolumeKey)}, "", errors.New("export canceled"), "export canceled"},
 		{"file exists", &volumeKeyServer{record: onRecord(), secret: keySecret(testVolumeKey)}, existing, nil, "exists"},
 	}
@@ -184,7 +207,7 @@ func TestExportVolumeKeyRefusesWithoutWritingAnything(t *testing.T) {
 			if path == "" {
 				path = filepath.Join(t.TempDir(), "volume.key")
 			}
-			err := ExportVolumeKey(c.server, path, func() error { return c.confirm })
+			_, err := ExportVolumeKey(c.server, path, func(string) error { return c.confirm })
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), c.want)
 			assert.NotContains(t, err.Error(), testVolumeKey)
@@ -203,7 +226,7 @@ func TestExportVolumeKeyRefusesWithoutWritingAnything(t *testing.T) {
 func TestExportVolumeKeySaysTheFileWasWrittenWhenRecordingFails(t *testing.T) {
 	s := &volumeKeyServer{record: onRecord(), secret: keySecret(testVolumeKey), failPatch: true}
 	path := filepath.Join(t.TempDir(), "volume.key")
-	err := ExportVolumeKey(s, path, func() error { return nil })
+	_, err := ExportVolumeKey(s, path, func(string) error { return nil })
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "saved to "+path)
 	_, statErr := os.Stat(path)
@@ -212,7 +235,7 @@ func TestExportVolumeKeySaysTheFileWasWrittenWhenRecordingFails(t *testing.T) {
 
 func TestImportVolumeKeyRestoresAMissingSecretWithItsLabelAndSettings(t *testing.T) {
 	s := &volumeKeyServer{record: onRecord()}
-	changed, err := ImportVolumeKey(s, keyFile(t, testVolumeKey+"\n", 0o600))
+	changed, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey+"\n", 0o600), "")
 	require.NoError(t, err)
 	assert.True(t, changed)
 	require.Len(t, s.applied, 1)
@@ -225,6 +248,7 @@ func TestImportVolumeKeyRestoresAMissingSecretWithItsLabelAndSettings(t *testing
 		Data map[string]string `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(s.applied[0]), &obj))
+	assert.Contains(t, s.commands[len(s.commands)-2], "kubectl create -f -", "a missing Secret is created, never applied over one created meanwhile")
 	assert.Equal(t, VolumeKeySecret, obj.Metadata.Name)
 	assert.Equal(t, "longhorn-system", obj.Metadata.Namespace)
 	assert.Equal(t, "true", obj.Metadata.Labels["velero.io/exclude-from-backup"])
@@ -239,15 +263,14 @@ func TestImportVolumeKeyRestoresAMissingSecretWithItsLabelAndSettings(t *testing
 }
 
 func TestImportVolumeKeyRewritesAMalformedOrUnlabeledSecret(t *testing.T) {
-	wrongKey := keySecret(otherVolumeKey)
 	unlabeled := keySecret(testVolumeKey)
-	unlabeled["metadata"] = map[string]any{}
+	unlabeled["metadata"] = map[string]any{"resourceVersion": "1"}
 	short := keySecret(testVolumeKey)
 	short["data"].(map[string]any)["CRYPTO_KEY_SIZE"] = b64("256")
-	for name, secret := range map[string]map[string]any{"other key": wrongKey, "unlabeled": unlabeled, "short key size": short} {
+	for name, secret := range map[string]map[string]any{"unlabeled": unlabeled, "short key size": short} {
 		t.Run(name, func(t *testing.T) {
 			s := &volumeKeyServer{record: onRecord(), secret: secret}
-			changed, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
+			changed, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
 			require.NoError(t, err)
 			assert.True(t, changed)
 			assert.Len(t, s.applied, 1)
@@ -257,7 +280,7 @@ func TestImportVolumeKeyRewritesAMalformedOrUnlabeledSecret(t *testing.T) {
 
 func TestImportVolumeKeyChangesNothingWhenTheSecretAlreadyMatches(t *testing.T) {
 	s := &volumeKeyServer{record: onRecord(), secret: keySecret(testVolumeKey)}
-	changed, err := ImportVolumeKey(s, keyFile(t, testVolumeKey+"\r\n", 0o600))
+	changed, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey+"\r\n", 0o600), "")
 	require.NoError(t, err)
 	assert.False(t, changed)
 	assert.Empty(t, s.applied)
@@ -282,7 +305,7 @@ func TestImportVolumeKeyRefusesAFileThatDoesNotMatchTheRecord(t *testing.T) {
 			if runtime.GOOS == "windows" && c.mode != 0o600 {
 				t.Skip("Windows has no group permissions")
 			}
-			_, err := ImportVolumeKey(c.server, keyFile(t, c.file, c.mode))
+			_, _, err := ImportVolumeKey(c.server, keyFile(t, c.file, c.mode), "")
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), c.want)
 			assert.NotContains(t, err.Error(), testVolumeKey)
@@ -294,12 +317,12 @@ func TestImportVolumeKeyRefusesAFileThatDoesNotMatchTheRecord(t *testing.T) {
 
 func TestImportVolumeKeyChecksTheSecretAfterWritingIt(t *testing.T) {
 	s := &volumeKeyServer{record: onRecord(), keepSecret: true}
-	_, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
+	_, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "after writing it")
 
 	s = &volumeKeyServer{record: onRecord(), failApply: true}
-	_, err = ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
+	_, _, err = ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), testVolumeKey)
 }
@@ -307,11 +330,15 @@ func TestImportVolumeKeyChecksTheSecretAfterWritingIt(t *testing.T) {
 func TestImportVolumeKeyRemovesAKeyCopyLeftInTheLastAppliedAnnotation(t *testing.T) {
 	for name, secret := range map[string]map[string]any{
 		"matching key": withLastApplied(keySecret(testVolumeKey)),
-		"other key":    withLastApplied(keySecret(otherVolumeKey)),
+		"short key size": withLastApplied(func() map[string]any {
+			secret := keySecret(testVolumeKey)
+			secret["data"].(map[string]any)["CRYPTO_KEY_SIZE"] = b64("256")
+			return secret
+		}()),
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := &volumeKeyServer{record: onRecord(), secret: secret}
-			changed, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
+			changed, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
 			require.NoError(t, err)
 			assert.True(t, changed)
 			_, still := s.secret["metadata"].(map[string]any)["annotations"]
@@ -323,47 +350,114 @@ func TestImportVolumeKeyRemovesAKeyCopyLeftInTheLastAppliedAnnotation(t *testing
 	}
 }
 
-func TestImportVolumeKeyNeverOverwritesAReplacementKeyWhileOneIsBeingRecorded(t *testing.T) {
-	// Key replacement stopped before recording the new fingerprint, so
-	// the record still names the old key that the file holds.
-	replacing := map[string]string{"state": "enabling", "fingerprint": testVolumeKeyFP, "replacingKey": "true"}
-	s := &volumeKeyServer{record: replacing, secret: keySecret(otherVolumeKey)}
-	_, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
+func replacingRecord() map[string]string {
+	// Key replacement stopped before recording the new fingerprint, so the
+	// record still names the old key that the import file holds.
+	return map[string]string{"state": "enabling", "fingerprint": testVolumeKeyFP, "replacingKey": "true"}
+}
+
+func TestImportVolumeKeyReplacesAnotherValueOnlyWithItsSavedCopy(t *testing.T) {
+	settingRemoved := keySecret(otherVolumeKey)
+	delete(settingRemoved["data"].(map[string]any), "CRYPTO_KEY_SIZE")
+	large := strings.Repeat("x", 2048)
+	otherFP := "fingerprint " + VolumeKeyFingerprint([]byte(otherVolumeKey))
+	cases := map[string]struct {
+		record map[string]string
+		secret map[string]any
+		value  string
+		want   string
+		held   string
+	}{
+		"another key":                    {onRecord(), keySecret(otherVolumeKey), otherVolumeKey, "Save it first with 'kip cluster volume-encryption key export --to <file>', then run this command again with --displaced <file>", "a key kip did not record (" + otherFP + ")"},
+		"not a kip key":                  {onRecord(), keySecret("hunter2"), "hunter2", "holds a value that is not a key kip writes", "a value that is not a key kip writes"},
+		"a value larger than a key file": {onRecord(), keySecret(large), large, "Save it first", "a value that is not a key kip writes"},
+		"replacement key":                {replacingRecord(), keySecret(otherVolumeKey), otherVolumeKey, "Run 'kip cluster volume-encryption enable' to finish recording it. Nothing was changed. To put the recorded key back instead", "a key kip did not record (" + otherFP + ")"},
+		"replacement key, setting gone":  {replacingRecord(), settingRemoved, otherVolumeKey, "restores the settings around that key and records it. Nothing was changed. To put the recorded key back instead", "a key kip did not record (" + otherFP + ")"},
+		"replacement value not a key":    {replacingRecord(), keySecret("broken-value"), "broken-value", "Save it first", "a value that is not a key kip writes"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := &volumeKeyServer{record: c.record, secret: c.secret}
+			_, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), c.want)
+			assert.Contains(t, err.Error(), "--displaced <file>")
+			assert.NotContains(t, err.Error(), c.value)
+			if CheckVolumeKey([]byte(c.value)) != nil {
+				assert.NotContains(t, err.Error(), VolumeKeyFingerprint([]byte(c.value)), "a value set by hand gets no fingerprint")
+			}
+			assert.Empty(t, s.applied, "nothing is written without a saved copy")
+
+			_, _, err = ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), keyFile(t, c.value+"\n", 0o600))
+			require.Error(t, err, "a copy with a trailing newline is not the same value")
+			assert.Contains(t, err.Error(), "does not hold what the Secret")
+			assert.NotContains(t, err.Error(), c.value)
+			assert.Empty(t, s.applied)
+
+			changed, replaced, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), keyFile(t, c.value, 0o600))
+			require.NoError(t, err)
+			assert.True(t, changed)
+			assert.Equal(t, c.held, replaced)
+			assert.Equal(t, b64(testVolumeKey), s.secret["data"].(map[string]any)["CRYPTO_KEY_VALUE"])
+		})
+	}
+}
+
+func TestImportVolumeKeyRefusesASecretReadWithoutAResourceVersion(t *testing.T) {
+	secret := keySecret(testVolumeKey)
+	secret["metadata"] = map[string]any{}
+	s := &volumeKeyServer{record: onRecord(), secret: secret}
+	_, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "kip cluster volume-encryption enable")
+	assert.Contains(t, err.Error(), "without a resource version")
+	assert.Empty(t, s.applied)
+}
+
+func TestImportVolumeKeyChecksTheDisplacedFileLikeAKeyFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no group permissions")
+	}
+	s := &volumeKeyServer{record: onRecord(), secret: keySecret(otherVolumeKey)}
+	_, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), keyFile(t, otherVolumeKey, 0o640))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--displaced")
+	assert.Contains(t, err.Error(), "chmod 600")
+	_, _, err = ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), keyFile(t, strings.Repeat("x", 1<<20+1), 0o600))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "larger than a Secret can hold")
+	assert.Empty(t, s.applied)
+}
+
+func TestImportVolumeKeyNeedsNoSavedCopyOfAnEmptyValue(t *testing.T) {
+	secret := keySecret(testVolumeKey)
+	delete(secret["data"].(map[string]any), "CRYPTO_KEY_VALUE")
+	s := &volumeKeyServer{record: onRecord(), secret: secret}
+	changed, replaced, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Empty(t, replaced)
+}
+
+func TestImportVolumeKeyRefusesWhileTheReplacementKeyIsMissing(t *testing.T) {
+	s := &volumeKeyServer{record: replacingRecord(), volumes: "pvc-1\ttrue\tshop\tdata-db-0\t\tattached\npvc-2\ttrue\t\t\t\tdetached\n"}
+	_, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "encrypted volumes exist: pvc-2 (no claim), shop/data-db-0")
+	assert.Contains(t, err.Error(), "k3s etcd snapshot")
+	assert.Contains(t, err.Error(), "nothing was changed")
+	assert.NotContains(t, err.Error(), "elete")
+	assert.Nil(t, s.secret)
 	assert.Empty(t, s.applied)
 
-	err = ExportVolumeKey(&volumeKeyServer{record: replacing, secret: keySecret(otherVolumeKey)}, filepath.Join(t.TempDir(), "k"), func() error { return nil })
+	s = &volumeKeyServer{record: replacingRecord(), failVolumes: true}
+	_, _, err = ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "kip cluster volume-encryption enable")
-	assert.NotContains(t, err.Error(), "key import")
+	assert.Contains(t, err.Error(), "could not read the Longhorn volumes")
+	assert.Empty(t, s.applied)
 
-	// Volumes may depend on the unrecorded key even if a setting is broken
-	// or kip cannot parse the stored key value.
-	for name, c := range map[string]struct {
-		edit func(map[string]any)
-		want string
-	}{
-		"setting removed":  {func(data map[string]any) { delete(data, "CRYPTO_KEY_SIZE") }, "restores the settings around that key"},
-		"key value broken": {func(data map[string]any) { data[volumeKeyField] = b64("not a key") }, "replaces it only when no encrypted volume exists"},
-	} {
-		secret := keySecret(otherVolumeKey)
-		c.edit(secret["data"].(map[string]any))
-		s = &volumeKeyServer{record: replacing, secret: secret}
-		_, err = ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
-		require.Error(t, err, name)
-		assert.Contains(t, err.Error(), c.want, name)
-		assert.Empty(t, s.applied, name)
-
-		err = ExportVolumeKey(&volumeKeyServer{record: replacing, secret: secret}, filepath.Join(t.TempDir(), "k"), func() error { return nil })
-		require.Error(t, err, name)
-		assert.Contains(t, err.Error(), c.want, name)
-		assert.NotContains(t, err.Error(), "key import", name)
-	}
-
-	// Without a Secret there is nothing to protect, so import restores it.
-	s = &volumeKeyServer{record: replacing}
-	changed, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
+	// No encrypted volume can need the missing key, so import restores it.
+	s = &volumeKeyServer{record: replacingRecord(), volumes: "pvc-1\tfalse\tshop\tcache-0\t\tattached\n"}
+	changed, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
 	require.NoError(t, err)
 	assert.True(t, changed)
 }
@@ -372,20 +466,20 @@ func TestImportVolumeKeyRewritesASecretWhoseDataIsNotBase64(t *testing.T) {
 	secret := keySecret(testVolumeKey)
 	secret["data"].(map[string]any)["CRYPTO_KEY_CIPHER"] = "!"
 	s := &volumeKeyServer{record: onRecord(), secret: secret}
-	changed, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600))
+	changed, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
 	require.NoError(t, err)
 	assert.True(t, changed)
 	assert.Len(t, s.applied, 1)
 }
 
 func TestExportVolumeKeyNamesEnableForAMissingKeyThatWasNeverExported(t *testing.T) {
-	err := ExportVolumeKey(&volumeKeyServer{record: onRecord()}, filepath.Join(t.TempDir(), "volume.key"), func() error { return nil })
+	_, err := ExportVolumeKey(&volumeKeyServer{record: onRecord()}, filepath.Join(t.TempDir(), "volume.key"), func(string) error { return nil })
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "if the key was saved. If no encrypted volume exists, 'kip cluster volume-encryption enable' creates a new key instead")
 
 	exported := onRecord()
 	exported["exported"] = "true"
-	err = ExportVolumeKey(&volumeKeyServer{record: exported}, filepath.Join(t.TempDir(), "volume.key"), func() error { return nil })
+	_, err = ExportVolumeKey(&volumeKeyServer{record: exported}, filepath.Join(t.TempDir(), "volume.key"), func(string) error { return nil })
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Restore it with 'kip cluster volume-encryption key import --from <file>'")
 	assert.NotContains(t, err.Error(), "creates a new key")
@@ -393,8 +487,80 @@ func TestExportVolumeKeyNamesEnableForAMissingKeyThatWasNeverExported(t *testing
 
 func TestImportVolumeKeyRefusesARecordInAnUnknownState(t *testing.T) {
 	server := &volumeKeyServer{record: map[string]string{"state": "off", "fingerprint": testVolumeKeyFP}}
-	_, err := ImportVolumeKey(server, keyFile(t, testVolumeKey, 0o600))
+	_, _, err := ImportVolumeKey(server, keyFile(t, testVolumeKey, 0o600), "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "is not in the form kip writes")
 	assert.Nil(t, server.secret, "nothing was written")
+}
+
+func TestImportVolumeKeyNeverOverwritesASecretCreatedAfterItsRead(t *testing.T) {
+	s := &volumeKeyServer{record: onRecord(), race: keySecret(otherVolumeKey)}
+	_, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Run the command again")
+	assert.NotContains(t, err.Error(), testVolumeKey)
+	assert.Equal(t, b64(otherVolumeKey), s.secret["data"].(map[string]any)["CRYPTO_KEY_VALUE"], "the Secret created meanwhile is kept")
+}
+
+func TestImportVolumeKeyNeverOverwritesASecretThatChangedAfterItsRead(t *testing.T) {
+	unlabeled := keySecret(testVolumeKey)
+	unlabeled["metadata"] = map[string]any{"resourceVersion": "1"}
+	changed := keySecret(otherVolumeKey)
+	changed["metadata"].(map[string]any)["resourceVersion"] = "2"
+	s := &volumeKeyServer{record: onRecord(), secret: unlabeled, race: changed}
+	_, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Run the command again")
+	assert.Equal(t, b64(otherVolumeKey), s.secret["data"].(map[string]any)["CRYPTO_KEY_VALUE"], "the changed Secret is kept")
+	require.Len(t, s.applied, 1)
+	assert.Contains(t, s.applied[0], `"resourceVersion":"1"`, "the write is conditional on the version kip read")
+}
+
+func TestExportVolumeKeySavesWhatTheSecretHoldsAndRecordsOnlyTheRecordedKey(t *testing.T) {
+	recordedKeyOddSettings := keySecret(testVolumeKey)
+	recordedKeyOddSettings["data"].(map[string]any)["CRYPTO_KEY_CIPHER"] = b64("aes-cbc-essiv:sha256")
+	notAKey := keySecret("hunter2")
+	replacing := map[string]string{"state": "enabling", "fingerprint": testVolumeKeyFP, "replacingKey": "true"}
+	cases := map[string]struct {
+		record   map[string]string
+		secret   map[string]any
+		saved    string
+		recorded bool
+		note     string
+	}{
+		"recorded key, other settings":       {onRecord(), recordedKeyOddSettings, testVolumeKey, true, ""},
+		"another key":                        {onRecord(), keySecret(otherVolumeKey), otherVolumeKey, false, "a key kip did not record (fingerprint " + VolumeKeyFingerprint([]byte(otherVolumeKey)) + ")"},
+		"not a kip key":                      {onRecord(), notAKey, "hunter2", false, "a value that is not a key kip writes, not the key"},
+		"replacement key":                    {replacing, keySecret(otherVolumeKey), otherVolumeKey, false, "'kip cluster volume-encryption enable' records this one, and --displaced puts the recorded key back instead"},
+		"another key, recorded key exported": {map[string]string{"state": "on", "fingerprint": testVolumeKeyFP, "exported": "true"}, keySecret(otherVolumeKey), otherVolumeKey, false, "Saving it does not change whether the recorded key counts as exported"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := &volumeKeyServer{record: c.record, secret: c.secret}
+			exportedBefore, flagSet := c.record["exported"]
+			path := filepath.Join(t.TempDir(), "volume.key")
+			var note string
+			recorded, err := ExportVolumeKey(s, path, func(n string) error { note = n; return nil })
+			require.NoError(t, err)
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.Equal(t, c.saved, string(got), "the file holds exactly what the Secret holds")
+			assert.Equal(t, c.recorded, recorded)
+			if c.recorded {
+				assert.Equal(t, "true", s.record["exported"])
+				assert.Empty(t, note)
+				return
+			}
+			exportedAfter, stillSet := s.record["exported"]
+			assert.Equal(t, flagSet, stillSet, "saving another value leaves the record's export flag as it was")
+			assert.Equal(t, exportedBefore, exportedAfter, "saving another value leaves the record's export flag as it was")
+			for _, command := range s.commands {
+				assert.NotContains(t, command, "patch configmap", "nothing is recorded for another value")
+			}
+			assert.NotContains(t, note, "not exported")
+			assert.Contains(t, note, c.note)
+			assert.Contains(t, note, "fingerprint "+testVolumeKeyFP)
+			assert.NotContains(t, note, c.saved)
+		})
+	}
 }

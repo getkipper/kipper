@@ -100,7 +100,7 @@ func TestClassesAreNotRenderedWhileAnEncryptionGateFails(t *testing.T) {
 		"Secret malformed": {func(r map[string]string) {
 			b, _ := json.Marshal(keySecret("not-a-key"))
 			r["get secret "+VolumeKeySecret] = string(b)
-		}, "does not hold the recorded key"},
+		}, "does not hold the recorded key. Save what it holds with 'kip cluster volume-encryption key export --to <saved>', then restore the recorded key with 'kip cluster volume-encryption key import --from <file> --displaced <saved>'"},
 		"unfinished Longhorn upgrade": {func(r map[string]string) {
 			r["get configmap "+LonghornHopRecordName] = "v1.12.2\tv1.13.0\t2026-11-09T10:00:00Z\t\t"
 		}, "A Longhorn upgrade is unfinished"},
@@ -124,7 +124,13 @@ func TestClassesAreNotRenderedWhileAnEncryptionGateFails(t *testing.T) {
 		"Secret holds another key": {func(r map[string]string) {
 			b, _ := json.Marshal(keySecret(otherVolumeKey))
 			r["get secret "+VolumeKeySecret] = string(b)
-		}, "does not hold the recorded key"},
+		}, "--displaced <saved>'"},
+		"Secret holds the recorded key with other settings": {func(r map[string]string) {
+			secret := keySecret(testVolumeKey)
+			secret["data"].(map[string]any)["CRYPTO_KEY_SIZE"] = b64("256")
+			b, _ := json.Marshal(secret)
+			r["get secret "+VolumeKeySecret] = string(b)
+		}, "does not hold the recorded key. Restore it with 'kip cluster volume-encryption key import --from <file>', then run this command again"},
 		"old Longhorn": {func(r map[string]string) {
 			r["current-longhorn-version"] = "v1.12.1"
 			r["get daemonset longhorn-manager"] = "longhornio/longhorn-manager:v1.12.1"
@@ -344,4 +350,76 @@ func TestAMissingClassIsNotCreatedWhileAGateFails(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "kipper-longhorn-share-manager-pin")
 	assert.Empty(t, h.ranWith("kind: StorageClass"))
+}
+
+func TestEncryptedLonghornVolumesNameEachEncryptedVolumeByItsClaim(t *testing.T) {
+	h := pinHost(map[string]string{"get volumes.longhorn.io": "Warning: a deprecated field\n" +
+		"pvc-1\ttrue\tshop\tdata-db-0\t\tattached\n" +
+		"pvc-2\tfalse\tshop\tcache\t\tattached\n" +
+		"pvc-3\ttrue\t\t\t\tdetached\n" +
+		"pvc-4\ttrue\tshop\told-0\t2026-11-01T00:00:00Z\tdetached\n"})
+	volumes, err := encryptedLonghornVolumes(h)
+	require.NoError(t, err)
+	assert.Equal(t, []EncryptedVolume{
+		{Name: "pvc-3"},
+		{Name: "pvc-4", Namespace: "shop", Claim: "old-0", ClaimDeleted: true},
+		{Name: "pvc-1", Namespace: "shop", Claim: "data-db-0", Attached: true},
+	}, volumes)
+	assert.Equal(t, "pvc-3 (no claim)", volumes[0].String())
+	assert.Equal(t, "pvc-4 (claim shop/old-0 deleted)", volumes[1].String())
+	assert.Equal(t, "shop/data-db-0", volumes[2].String())
+	require.Len(t, h.ranWith("get volumes.longhorn.io"), 1)
+	assert.Contains(t, h.ranWith("get volumes.longhorn.io")[0], "--request-timeout=30s")
+}
+
+func TestEncryptedLonghornVolumesReportAFailedRead(t *testing.T) {
+	h := pinHost(nil)
+	h.failures = map[string]string{"get volumes.longhorn.io": "the server is unavailable"}
+	volumes, err := encryptedLonghornVolumes(h)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reading the Longhorn volumes")
+	assert.Nil(t, volumes)
+}
+
+func TestTheSettingOnWithoutARecordStopsTheRender(t *testing.T) {
+	h := pinHost(map[string]string{"get platformconfig platform": "Warning: a deprecated field\nsetting=on"})
+	_, err := PinSingleCopiesToServer(h)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "spec.volumeEncryption is on, but ConfigMap kipper-system/volume-encryption")
+	assert.Contains(t, err.Error(), "kip cluster volume-encryption enable")
+	assert.Empty(t, h.ranWith("kind: StorageClass"), "no class is rendered")
+	assert.Empty(t, h.ranWith("delete storageclass"), "no class is removed")
+	require.NotEmpty(t, h.ranWith("get platformconfig platform"))
+	assert.Contains(t, h.ranWith("get platformconfig platform")[0], "--request-timeout=30s")
+}
+
+func TestASettingThatIsNotOnLeavesThePlaintextRenderAlone(t *testing.T) {
+	for name, reply := range map[string]string{
+		"off":               "setting=off",
+		"unset":             "setting=",
+		"no PlatformConfig": "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := pinHost(map[string]string{"get platformconfig platform": reply})
+			_, err := PinSingleCopiesToServer(h)
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestAnUnservedPlatformConfigCountsAsUnset(t *testing.T) {
+	h := pinHost(nil)
+	h.failures = map[string]string{"get platformconfig platform": `error: the server doesn't have a resource type "platformconfig"`}
+	_, err := PinSingleCopiesToServer(h)
+	require.NoError(t, err)
+}
+
+func TestAFailedSettingReadStopsTheRender(t *testing.T) {
+	h := pinHost(nil)
+	h.failures = map[string]string{"get platformconfig platform": "the server is unavailable"}
+	_, err := PinSingleCopiesToServer(h)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "reading spec.volumeEncryption")
+	assert.Empty(t, h.ranWith("kind: StorageClass"))
+	assert.Empty(t, h.ranWith("delete storageclass"))
 }
