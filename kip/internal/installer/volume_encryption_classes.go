@@ -92,20 +92,30 @@ func classEncrypts(raw string) (bool, error) {
 // class, because a provisioning request may already hold its old parameters.
 // Read failures also return an error.
 func refuseWhileClaimsPending(client CommandRunner, class string) error {
-	out, err := client.Run(pendingClaimsQuery)
+	pending, err := pendingClaimsOn(client, class)
 	if err != nil {
-		return fmt.Errorf("reading the Pending volume claims before replacing the %s StorageClass: %w", class, err)
-	}
-	var pending []string
-	for _, f := range encryptionRows(out) {
-		if f[1] == class {
-			pending = append(pending, f[0])
-		}
+		return fmt.Errorf("before replacing the %s StorageClass, %w", class, err)
 	}
 	if len(pending) > 0 {
 		return fmt.Errorf("kip can replace the %s StorageClass with an encrypted one only when no claim on it is Pending. %s %s. Wait until %s bound, or delete %s, then run this command again", class, strings.Join(pending, ", "), plural(len(pending), "is Pending", "are Pending"), plural(len(pending), "it is", "they are"), plural(len(pending), "it", "them"))
 	}
 	return nil
+}
+
+// pendingClaimsOn returns the Pending claims, as namespace/name, whose
+// StorageClass is one of classes.
+func pendingClaimsOn(client CommandRunner, classes ...string) ([]string, error) {
+	out, err := client.Run(pendingClaimsQuery)
+	if err != nil {
+		return nil, failedRead("reading the Pending volume claims", out, err)
+	}
+	var pending []string
+	for _, f := range encryptionRows(out) {
+		if slices.Contains(classes, f[1]) {
+			pending = append(pending, f[0])
+		}
+	}
+	return pending, nil
 }
 
 // storageClassEncryption reads the record for encryption in progress or enabled.

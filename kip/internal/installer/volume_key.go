@@ -313,28 +313,26 @@ func recordedVolumeKey(client CommandRunner) (*VolumeEncryptionRecord, error) {
 	return rec, nil
 }
 
-// ExportVolumeKey saves the value the cluster's key Secret holds to a new file
-// at path, exactly as stored, without adding a newline. Its mode is 0600 on Unix, and
-// it inherits its folder's permissions on Windows. An existing file or symlink
-// causes an error. It returns true when the saved value is the recorded key, and
-// only then records the export in the cluster's ConfigMap. Other values, such as
-// an unrecorded key or a value outside kip's key format, are saved for import or
-// enable to verify that a copy exists before replacement,
-// leaving the record's export flag unchanged. A missing record or a missing or
-// empty key value is an error.
+// ExportVolumeKey saves the value in the cluster's key Secret to a new file at
+// path, exactly as stored, without adding a newline. Its mode is 0600 on Unix,
+// and it inherits its folder's permissions on Windows. An existing file or
+// symlink causes an error. It returns true when the saved value is the recorded
+// key and only then records the export in the cluster's ConfigMap. Other values,
+// including unrecorded keys and values outside kip's key format, are saved so
+// import or enable can verify that a copy exists before replacement. The
+// record's export flag stays unchanged. Values are saved the same way when no
+// key is recorded. A missing or empty key value is an error.
 //
 // Before writing, ExportVolumeKey calls confirm with an empty note for the
-// recorded key. For another value, the note includes the recorded fingerprint
-// and describes the stored value, including its fingerprint only if it passes
-// CheckVolumeKey. The callback must be non-nil, and its error cancels the export.
-// If recording the export fails, the saved file remains and an error is returned.
+// recorded key. For another value, the note gives the recorded fingerprint or
+// says that no key is recorded. It describes the stored value and includes its
+// fingerprint only if it passes CheckVolumeKey. The callback must be non-nil,
+// and its error cancels the export. If recording the export fails, the saved
+// file remains, and the function returns true and an error.
 func ExportVolumeKey(client CommandRunner, path string, confirm func(note string) error) (bool, error) {
 	rec, err := recordedVolumeKey(client)
 	if err != nil {
 		return false, err
-	}
-	if rec == nil {
-		return false, errors.New("this cluster has no volume encryption key, so there is nothing to export")
 	}
 	live, err := readVolumeKeySecret(client)
 	if err != nil {
@@ -342,14 +340,19 @@ func ExportVolumeKey(client CommandRunner, path string, confirm func(note string
 	}
 	name := VolumeKeyNamespace + "/" + VolumeKeySecret
 	switch {
+	case rec == nil && len(live.Value) == 0:
+		return false, errors.New("this cluster has no volume encryption key, so there is nothing to export")
 	case !live.Exists:
 		return false, fmt.Errorf("the Secret %s is missing. %s", name, MissingKeyAdvice(*rec))
 	case len(live.Value) == 0:
 		return false, fmt.Errorf("the Secret %s holds no key value, so there is nothing to export. %s", name, MissingKeyAdvice(*rec))
 	}
-	recorded := CheckVolumeKey(live.Value) == nil && VolumeKeyFingerprint(live.Value) == rec.Fingerprint
+	recorded := rec != nil && CheckVolumeKey(live.Value) == nil && VolumeKeyFingerprint(live.Value) == rec.Fingerprint
 	note := ""
-	if !recorded {
+	switch {
+	case rec == nil:
+		note = fmt.Sprintf("kip has no record of a volume encryption key, and the Secret %s holds %s. kip saves a copy so a later replacement can verify that the value was preserved.", name, describeVolumeKeyValue(live.Value))
+	case !recorded:
 		note = fmt.Sprintf("The Secret %s holds %s, not the key kip recorded (fingerprint %s). kip saves a copy so a later replacement can verify that the value was preserved. Saving it does not change whether the recorded key counts as exported.", name, describeVolumeKeyValue(live.Value), rec.Fingerprint)
 		if rec.ReplacingKey && CheckVolumeKey(live.Value) == nil {
 			note += " kip is replacing the key: 'kip cluster volume-encryption enable' records this one, and --displaced puts the recorded key back instead."
@@ -364,7 +367,7 @@ func ExportVolumeKey(client CommandRunner, path string, confirm func(note string
 	if !recorded {
 		return false, nil
 	}
-	if _, err := client.Run("kubectl -n " + NodeRecordsNamespace + " patch configmap " + VolumeEncryptionConfigMap + ` --type merge -p '{"data":{"exported":"true"}}' >/dev/null`); err != nil {
+	if err := patchVolumeEncryptionRecord(client, map[string]string{"exported": "true"}); err != nil {
 		return true, fmt.Errorf("the key was saved to %s, but recording the export failed: %w. Export it again to a new file so the cluster records it", path, err)
 	}
 	return true, nil
