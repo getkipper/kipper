@@ -259,7 +259,7 @@ Two storage copies sections appear when they have something to list. The first n
 
 The Volume encryption section reports whether new Longhorn volumes are encrypted and counts encrypted Longhorn volumes using each volume's encryption setting rather than its storage class. It lists plaintext volumes by claim, or by Longhorn volume name if the volume has no claim or its claim was deleted. If `kip cluster volume-encryption enable` has not finished, the section reports this and shows the command to finish it. If `spec.volumeEncryption` in the PlatformConfig is on while kip's key record is missing, the section reports an error. If the record says on while the setting is not yet on, the section warns and shows the command to finish. Once encryption is on, it also checks that both Kipper Longhorn storage classes exist, use the Longhorn provisioner and have the expected encryption settings. It also checks that kip has checked the backup schedules. If a check finds a problem, the section shows a warning and the command to fix it.
 
-Encrypted volumes or storage classes without kip's key record are an error. The Secret holding the key must stay in place. The section checks that Secret against the recorded key and reports an error if it is missing, malformed or holds a different key, directing you to [`kip cluster volume-encryption key import`](#kip-cluster-volume-encryption-key-import). If the Secret holds another value, save that value before importing the recorded key. If the Secret is missing, no volume uses the key and the key was never exported, it directs you to `enable` to create a new key. During key replacement, the section describes the Secret's contents and how `enable` handles them.
+Encrypted volumes or storage classes without kip's key record are an error. The Secret holding the key must stay in place. The section checks that Secret against the recorded key and reports an error if it is missing, holds no key, is malformed or holds a different key, directing you to [`kip cluster volume-encryption key import`](#kip-cluster-volume-encryption-key-import). If the Secret holds another value, save that value before importing the recorded key. If the Secret holds the recorded key but the key was never exported, export it before importing it again. If the Secret is missing or holds no key, no volume uses the key and the key was never exported, it directs you to `enable` to create a new key. During key replacement, the section describes the Secret's contents and how `enable` handles them.
 
 If the Secret lacks its backup exclusion label or has a copy of the key in a `kubectl.kubernetes.io/last-applied-configuration` annotation, the section warns you to rewrite it with `key import`, and its summary line shows a warning. Until the key is exported with [`key export`](#kip-cluster-volume-encryption-key-export), the section warns that volume data cannot be read from replica files or disks after the server is lost.
 
@@ -359,6 +359,24 @@ It lists each kept copy with its service, size, age and the reason it is kept, a
 | `--delete-unproven` | Deletes the named copy before its service passes the health check, for example a service you stopped or one that has been Ready on Longhorn for less than an hour. Requires `<service>` and waives only the health check. The wait for a backup or a day still applies unless `--now` is also passed. |
 | `--yes` | Skips the question. |
 
+## kip cluster volume-encryption enable {#kip-cluster-volume-encryption-enable}
+
+Turns on encryption for new volumes on kip's two Longhorn StorageClasses.
+
+```bash
+kip cluster volume-encryption enable [--displaced <file>] [--claim-timeout <duration>] [--yes] [--ssh-key <path>]
+```
+
+The command holds the node lifecycle lease and needs SSH access to the server. It first checks, without changing anything, that k3s secrets encryption is on ([`kip cluster encrypt-secrets`](#kip-cluster-encrypt-secrets)), that Longhorn runs v1.12.2 or later and has finished rolling out, that every node is prepared for encrypted volumes, that no claim on kip's Longhorn classes is Pending, that the PlatformConfig definition has `spec.volumeEncryption`, that every Velero schedule excludes Longhorn share-manager pods, and that no backup is unfinished. A backup that Velero has not started counts as unfinished. This can happen while kip keeps Velero stopped for a backup storage move or a repository key reset. Finish the move or reset by rerunning the same `kip backup storage set` command or `kip backup repository-key reset`, or delete the backup on the console's Backups page. Each refusal names the command or change that fixes it.
+
+It then applies kip's admission policies, replacing a share-manager pin policy that differs from the one kip ships, and proves with two server-side dry runs that the pin keeps encrypted share-manager pods on the server. It creates the key in Secret `longhorn-system/longhorn-crypto` or records the key that Secret already holds, replaces both StorageClasses with encrypted ones, waits up to `--claim-timeout` (5 minutes by default) for Pending claims on them to bind, and sets `spec.volumeEncryption` to `on`. Once kip has recorded the key, encryption cannot be turned off again. Existing volumes stay as they are, and the command lists the ones that are not encrypted. [`kip status`](#kip-status) keeps listing them.
+
+If the command stops partway, run it again to continue where it stopped. Until it has checked the backup schedules, `kip upgrade` stops at the Longhorn StorageClasses. On a cluster where encryption is already on, it repeats the readiness, policy, key, schedule, StorageClass, and setting checks. Running backups are allowed, and it skips the wait for claims.
+
+The command asks for confirmation before it starts unless you pass `--yes`. When encrypted volumes exist, recording a key that kip did not create requires confirmation in a terminal because kip cannot tell whether those volumes use it. This confirmation is required even with `--yes`. When the Secret holds a value that is not a key kip writes and no encrypted volume exists, save the value with [`key export`](#kip-cluster-volume-encryption-key-export) and pass that file with `--displaced`. This also applies while kip is replacing the key.
+
+Afterward, save the key with [`key export`](#kip-cluster-volume-encryption-key-export). Until you do, the command and `kip status` warn that volume data cannot be read from replica files or disks after the server is lost.
+
 ## kip cluster volume-encryption key {#kip-cluster-volume-encryption-key}
 
 Saves or restores the key that encrypts this cluster's Longhorn volumes. Both commands hold the node lifecycle lease and need SSH access to the server, so they take `--ssh-key <path>`.
@@ -383,7 +401,9 @@ Restores the Secret that holds the key from an exported file. kip accepts only a
 
 When the Secret holds a value other than the recorded key, kip cannot tell whether a volume was created with it. kip replaces it only when `--displaced` names a file saved first with `key export` that holds exactly that value. As with `--from`, the file must be regular and, on Linux and macOS, grant no permissions to other users. kip verifies its contents before writing the Secret. You are responsible for keeping the file safe afterward. kip replaces only the version of the Secret it read, so a concurrent change stops the import. Running the command again reads the Secret again.
 
-While `kip cluster volume-encryption enable` is replacing the key and the Secret is missing, kip refuses when an encrypted volume exists or the volumes cannot be read, because such a volume may need the replacement key. When encrypted volumes are found, the message lists them. kip leaves the volumes unchanged. When the Secret holds the replacement key that `enable` has not recorded yet, import directs you to `enable` to finish.
+When the cluster has no record of a key and encrypted volumes exist, kip imports the key without a recorded fingerprint to compare it with, prints the key's fingerprint, and leaves recording it to `enable`. A malformed key record stops the import. If both the key record and encrypted volumes are absent, kip also stops the import and directs you to `enable` to create a new key instead.
+
+While `kip cluster volume-encryption enable` is replacing the key and the Secret is missing or holds no key, kip has no record of the replacement key. When an encrypted volume exists, kip lists the encrypted volumes and writes the file's key only after you confirm in a terminal, because a volume created during the replacement may need a different key. kip refuses when the volumes cannot be read. Run `enable` afterward to finish the replacement. kip leaves the volumes unchanged. When the Secret holds the replacement key that `enable` has not recorded yet, import directs you to `enable` to finish.
 
 ## kip node add {#kip-node-add}
 

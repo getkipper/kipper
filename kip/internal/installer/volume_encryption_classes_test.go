@@ -2,6 +2,7 @@ package installer
 
 import (
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
@@ -11,9 +12,31 @@ import (
 
 const encryptionRecordOn = `{"data":{"state":"on","fingerprint":"` + testVolumeKeyFP + `","exported":"true","backupsChecked":"true"}}`
 
+// pinnedHost answers the share-manager pin's spec reads and dry runs from pin,
+// and every other command from the embedded drainHost.
+type pinnedHost struct {
+	*drainHost
+	pin *pinCluster
+}
+
+func (h *pinnedHost) Run(command string) (string, error) {
+	if strings.HasSuffix(command, " "+shareManagerPinPolicyName+" --request-timeout=30s -o json") {
+		return h.pin.Run(command)
+	}
+	return h.drainHost.Run(command)
+}
+
+func (h *pinnedHost) RunStdin(command string, stdin io.Reader) (string, error) {
+	if command == shareManagerPinProbeCmd {
+		return h.pin.RunStdin(command, stdin)
+	}
+	return h.drainHost.RunStdin(command, stdin)
+}
+
 // encryptedHost simulates a cluster with encryption enabled and all storage
-// class readiness checks passing. edit customizes the replies before the run.
-func encryptedHost(t *testing.T, edit func(map[string]string)) *drainHost {
+// class readiness checks passing, including the shipped pin policy. The edit
+// callback customizes the replies before the run.
+func encryptedHost(t *testing.T, edit func(map[string]string)) *pinnedHost {
 	t.Helper()
 	secret, err := json.Marshal(keySecret(testVolumeKey))
 	require.NoError(t, err)
@@ -30,7 +53,9 @@ func encryptedHost(t *testing.T, edit func(map[string]string)) *drainHost {
 	if edit != nil {
 		edit(replies)
 	}
-	return pinHost(replies)
+	pin := pinFor(t)
+	pin.livePolicy, pin.liveBinding = shippedPinSpecs(t)
+	return &pinnedHost{drainHost: pinHost(replies), pin: pin}
 }
 
 func TestAnEncryptionRecordRendersBothClassesEncrypted(t *testing.T) {
@@ -130,7 +155,18 @@ func TestClassesAreNotRenderedWhileAnEncryptionGateFails(t *testing.T) {
 			secret["data"].(map[string]any)["CRYPTO_KEY_SIZE"] = b64("256")
 			b, _ := json.Marshal(secret)
 			r["get secret "+VolumeKeySecret] = string(b)
-		}, "does not hold the recorded key. Restore it with 'kip cluster volume-encryption key import --from <file>', then run this command again"},
+		}, "holds the recorded key with settings other than kip writes. Rewrite it with 'kip cluster volume-encryption key import --from <file>', then run this command again"},
+		"Secret holds no key": {func(r map[string]string) {
+			b, _ := json.Marshal(keySecret(""))
+			r["get secret "+VolumeKeySecret] = string(b)
+		}, "the key Secret longhorn-system/longhorn-crypto holds no key. Restore it with 'kip cluster volume-encryption key import --from <file>'. Then run this command again"},
+		"Secret holds the recorded key with other settings, never exported": {func(r map[string]string) {
+			r["get configmap "+VolumeEncryptionConfigMap] = `{"data":{"state":"on","fingerprint":"` + testVolumeKeyFP + `","backupsChecked":"true"}}`
+			secret := keySecret(testVolumeKey)
+			secret["data"].(map[string]any)["CRYPTO_KEY_SIZE"] = b64("256")
+			b, _ := json.Marshal(secret)
+			r["get secret "+VolumeKeySecret] = string(b)
+		}, "Save the key with 'kip cluster volume-encryption key export --to <file>' first, then rewrite the Secret"},
 		"old Longhorn": {func(r map[string]string) {
 			r["current-longhorn-version"] = "v1.12.1"
 			r["get daemonset longhorn-manager"] = "longhornio/longhorn-manager:v1.12.1"
@@ -162,6 +198,41 @@ func TestClassesAreNotRenderedWhileAnEncryptionGateFails(t *testing.T) {
 	}
 }
 
+func TestClassesAreNotRenderedUnlessThePinIsEnforced(t *testing.T) {
+	cases := map[string]struct {
+		edit func(c *pinCluster)
+		want string
+	}{
+		"policy gained a match condition": {func(c *pinCluster) {
+			c.livePolicy["matchConditions"] = append(c.livePolicy["matchConditions"].([]any), map[string]any{"name": "skip", "expression": "false"})
+		}, "ValidatingAdmissionPolicy kipper-longhorn-share-manager-pin differs from the one kip ships"},
+		"binding gained a selector": {func(c *pinCluster) {
+			c.liveBinding["matchResources"] = map[string]any{"objectSelector": map[string]any{"matchLabels": map[string]any{"never": "true"}}}
+		}, "ValidatingAdmissionPolicyBinding kipper-longhorn-share-manager-pin differs from the one kip ships"},
+		"unpinned pod admitted": {func(c *pinCluster) { c.unpinnedAdmitted = true }, "is not enforcing the server node requirement"},
+		"pinned pod refused":    {func(c *pinCluster) { c.pinnedRefused = "denied" }, "refused a share-manager pod that selects a server node"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			h := encryptedHost(t, nil)
+			c.edit(h.pin)
+			_, err := PinSingleCopiesToServer(h)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), c.want)
+			assert.Empty(t, h.ranWith("kind: StorageClass"), "no class is rendered")
+			assert.Empty(t, h.ranWith("delete storageclass"), "no class is removed")
+		})
+	}
+}
+
+func TestADriftedPinPointsAtEnable(t *testing.T) {
+	h := encryptedHost(t, nil)
+	h.pin.livePolicy["failurePolicy"] = "Ignore"
+	_, err := PinSingleCopiesToServer(h)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Run 'kip cluster volume-encryption enable' to restore it")
+}
+
 func TestEncryptedStorageWithoutARecordStopsTheRender(t *testing.T) {
 	for name, reply := range map[string][2]string{
 		"encrypted class":             {"get storageclasses", "longhorn-single\ttrue\nlonghorn\t\n"},
@@ -176,6 +247,7 @@ func TestEncryptedStorageWithoutARecordStopsTheRender(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "ConfigMap kipper-system/volume-encryption")
 			assert.Contains(t, err.Error(), "Leave Secret longhorn-system/longhorn-crypto in place")
+			assert.Contains(t, err.Error(), "run 'kip cluster volume-encryption enable' to record the key it holds")
 			assert.Empty(t, h.ranWith("kind: StorageClass"))
 			assert.Empty(t, h.ranWith("delete storageclass"))
 		})

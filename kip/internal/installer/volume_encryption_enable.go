@@ -32,12 +32,8 @@ type enableKeyOptions struct {
 // in Velero schedules, and unfinished backups. Failed checks and read failures
 // return errors. Missing Velero resources pass their checks.
 func enablePreconditions(client CommandRunner) error {
-	blockers, err := VolumeEncryptionBlockers(client)
-	if err != nil {
+	if err := refuseEncryptionBlockers(client); err != nil {
 		return err
-	}
-	if len(blockers) > 0 {
-		return fmt.Errorf("this cluster is not ready for volume encryption:\n  - %s", strings.Join(blockers, "\n  - "))
 	}
 	pending, err := pendingClaimsOn(client, singleCopyClass, platform.LonghornReplicatedClass)
 	if err != nil {
@@ -57,6 +53,19 @@ func enablePreconditions(client CommandRunner) error {
 		return fmt.Errorf("the Velero %s %s not exclude Longhorn share-manager pods: %s. Run 'kip upgrade', which rewrites the schedules kip installed, and add the label selector requirement longhorn.io/component NotIn (share-manager) to the template of any schedule kip did not create. Then run this command again. Nothing was changed", plural(len(missing), "schedule", "schedules"), plural(len(missing), "does", "do"), strings.Join(missing, ", "))
 	}
 	return refuseUnfinishedBackups(client)
+}
+
+// refuseEncryptionBlockers returns nil when the cluster is ready for encryption.
+// Otherwise, it returns all readiness blockers or the error from reading them.
+func refuseEncryptionBlockers(client CommandRunner) error {
+	blockers, err := VolumeEncryptionBlockers(client)
+	if err != nil {
+		return err
+	}
+	if len(blockers) > 0 {
+		return fmt.Errorf("this cluster is not ready for volume encryption:\n  - %s", strings.Join(blockers, "\n  - "))
+	}
+	return nil
 }
 
 // refuseOutdatedPlatformConfig uses a server-side dry run to verify that
@@ -94,16 +103,34 @@ func refuseUnfinishedBackups(client CommandRunner) error {
 		}
 		return failedRead("reading the Velero backups", out, err)
 	}
-	var unfinished []string
+	var unfinished, running, unstarted []string
 	for _, f := range encryptionRows(out) {
-		if backupscope.Unfinished(f[1]) {
-			unfinished = append(unfinished, f[0])
+		if !backupscope.Unfinished(f[1]) {
+			continue
+		}
+		unfinished = append(unfinished, f[0])
+		if f[1] == "" || f[1] == "New" {
+			unstarted = append(unstarted, f[0])
+		} else {
+			running = append(running, f[0])
 		}
 	}
-	if len(unfinished) > 0 {
-		return fmt.Errorf("%s not finished: %s. A backup taken while kip turns on encryption may copy a volume before its class changes. Wait until %s, then run this command again", plural(len(unfinished), "a Velero backup has", "Velero backups have"), strings.Join(unfinished, ", "), plural(len(unfinished), "it completes or fails", "they complete or fail"))
+	if len(unfinished) == 0 {
+		return nil
 	}
-	return nil
+	msg := fmt.Sprintf("%s not finished: %s. A backup taken while kip turns on encryption may copy a volume before its class changes.", plural(len(unfinished), "a Velero backup has", "Velero backups have"), strings.Join(unfinished, ", "))
+	if len(unstarted) == 0 {
+		return fmt.Errorf("%s Wait until %s, then run this command again", msg, plural(len(unfinished), "it completes or fails", "they complete or fail"))
+	}
+	which := plural(len(unstarted), "it", "them")
+	if len(running) > 0 {
+		which = strings.Join(unstarted, ", ")
+	}
+	msg += fmt.Sprintf(" Velero has not started %s, which can happen while kip keeps Velero stopped for a backup storage move or a repository key reset. Finish the move or reset by running the same 'kip backup storage set' command or 'kip backup repository-key reset' again, or delete the backup on the console's Backups page.", which)
+	if len(running) > 0 {
+		return fmt.Errorf("%s Wait until %s %s, then run this command again", msg, strings.Join(running, ", "), plural(len(running), "completes or fails", "complete or fail"))
+	}
+	return fmt.Errorf("%s Then run this command again", msg)
 }
 
 // generateVolumeKeyCmd builds a command to create the key Secret from 64 random
@@ -338,8 +365,10 @@ func checkRecordedVolumeKey(client CommandRunner, rec VolumeEncryptionRecord, op
 		return resumeKeyReplacement(client, rec, live, opts)
 	case !live.Exists || len(live.Value) == 0:
 		return replaceLostVolumeKey(client, rec, live)
-	case live.Key == nil || !live.safe() || VolumeKeyFingerprint(live.Key) != rec.Fingerprint:
-		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s does not hold the recorded key (fingerprint %s) as kip writes it. %s", name, rec.Fingerprint, RestoreKeyAdvice(rec, live))
+	case !holdsRecordedValue(rec, live):
+		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s does not hold the recorded key (fingerprint %s). %s", name, rec.Fingerprint, RestoreKeyAdvice(rec, live))
+	case live.Key == nil || !live.safe():
+		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds the recorded key, but not as kip writes it. Nothing was changed. %s", name, RewriteKeyAdvice(rec))
 	}
 	return rec, nil
 }
@@ -476,10 +505,8 @@ func shareManagerPinProbe(pinned bool) []byte {
 // verifyShareManagerPin applies kip's admission policies and checks the live
 // share-manager pin policy and binding against the shipped manifest. Apply can
 // preserve added fields, such as a match condition, so a mismatch triggers
-// replacement of both resources and another check. Two server-side dry runs
-// then check enforcement: the pin must deny an encrypted share manager without
-// a server node selector and admit one with it. Requiring admission of the
-// pinned pod also catches policies that deny every pod.
+// replacement of both resources and another check. probeShareManagerPin then
+// checks enforcement.
 func verifyShareManagerPin(client CommandRunner) error {
 	if err := InstallAdmissionPolicies(client); err != nil {
 		return err
@@ -503,7 +530,41 @@ func verifyShareManagerPin(client CommandRunner) error {
 			return fmt.Errorf("the live %s %s differs from the one kip ships, so it may allow encrypted share managers to run outside the server nodes. Check whether something is changing it before running this command again", drifted, shareManagerPinPolicyName)
 		}
 	}
-	out, err := client.RunStdin(shareManagerPinProbeCmd, bytes.NewReader(shareManagerPinProbe(false)))
+	return probeShareManagerPin(client)
+}
+
+// shareManagerPinEnforced checks that the policy and its Deny binding exist,
+// match the shipped manifest, and pass enforcement probes. It reads cluster
+// state and runs server-side dry runs without changing the policy or binding.
+func shareManagerPinEnforced(client CommandRunner) error {
+	if err := shareManagerPinBound(client); err != nil {
+		return err
+	}
+	drifted, err := shareManagerPinDrift(client)
+	if err != nil {
+		return err
+	}
+	if drifted != "" {
+		return fmt.Errorf("%s %s differs from the one kip ships, so it may allow encrypted share managers to run outside the server nodes. Run 'kip cluster volume-encryption enable' to restore it, then run this command again", drifted, shareManagerPinPolicyName)
+	}
+	return probeShareManagerPin(client)
+}
+
+// pinProbeWait bounds how long an admitted unpinned probe is retried, since the
+// API server enforces a new or replaced policy shortly after it is written.
+var pinProbeWait = joinTimeouts{ready: 15 * time.Second, interval: time.Second}
+
+// probeShareManagerPin runs two server-side dry runs: the pin must deny an
+// encrypted share manager without a server node selector and admit one with
+// it. Requiring admission of the pinned pod also catches policies that deny
+// every pod. An admitted unpinned probe is retried for up to pinProbeWait.ready.
+func probeShareManagerPin(client CommandRunner) error {
+	var out string
+	var err error
+	_ = pollUntil(pinProbeWait.ready, pinProbeWait.interval, func() (bool, error) {
+		out, err = client.RunStdin(shareManagerPinProbeCmd, bytes.NewReader(shareManagerPinProbe(false)))
+		return err != nil, nil
+	})
 	switch {
 	case err == nil:
 		return fmt.Errorf("the API server admitted an encrypted share-manager pod that selects no server node, so ValidatingAdmissionPolicy %s is not enforcing the server node requirement. The policy matches the one kip ships. Check that the API server serves ValidatingAdmissionPolicy and that the policy and its binding remain unchanged, then run this command again", shareManagerPinPolicyName)
@@ -520,9 +581,10 @@ func verifyShareManagerPin(client CommandRunner) error {
 // to exclude share-manager pods through the NotIn requirement recognized by
 // backupscope.ExcludesShareManagers, in every branch of a nonempty
 // orLabelSelectors or otherwise in labelSelector. It also requires all Backups
-// to be finished.
-// It repeats these checks on every call, then persists backupsChecked and sets
-// rec.BackupsChecked if it was false. Missing Velero resources pass the checks.
+// to be finished while encryption is being enabled. Once the record is on,
+// running backups are allowed. It repeats these checks on every call, then
+// persists backupsChecked and sets rec.BackupsChecked if it was false. Missing
+// Velero resources pass the checks.
 func checkBackupsForEncryption(client CommandRunner, rec *VolumeEncryptionRecord) error {
 	missing, err := schedulesWithoutShareManagerExclusion(client)
 	if err != nil {
@@ -533,10 +595,16 @@ func checkBackupsForEncryption(client CommandRunner, rec *VolumeEncryptionRecord
 		if rec.BackupsChecked {
 			return fmt.Errorf("%s. Run 'kip upgrade', which rewrites the schedules kip installed, and add the label selector requirement longhorn.io/component NotIn (share-manager) to the template of any schedule kip did not create. Then run this command again", schedules)
 		}
-		return fmt.Errorf("%s. Encryption is in progress. 'kip upgrade' stops at the Longhorn StorageClasses until enable has checked the backups, so the upgrade cannot update the schedules yet. Add the label selector requirement longhorn.io/component NotIn (share-manager) to each listed schedule's template, then run this command again", schedules)
+		blocked := "Encryption is in progress. 'kip upgrade' stops at the Longhorn StorageClasses until enable has checked the backups, so the upgrade cannot update the schedules yet"
+		if rec.State == "on" {
+			blocked = "Encryption is on, but until enable has checked the backups, 'kip upgrade' stops at a Longhorn StorageClass that needs repair and may not reach the schedules"
+		}
+		return fmt.Errorf("%s. %s. Add the label selector requirement longhorn.io/component NotIn (share-manager) to each listed schedule's template, then run this command again", schedules, blocked)
 	}
-	if err := refuseUnfinishedBackups(client); err != nil {
-		return err
+	if rec.State != "on" {
+		if err := refuseUnfinishedBackups(client); err != nil {
+			return err
+		}
 	}
 	if !rec.BackupsChecked {
 		if err := patchVolumeEncryptionRecord(client, map[string]string{"backupsChecked": "true"}); err != nil {
@@ -601,12 +669,37 @@ func scheduleExcludesShareManagers(template map[string]any) bool {
 }
 
 // shareManagerPinDrift reads the live share-manager pin policy and binding and
-// returns the kind of the first one whose spec differs from the shipped
-// manifest after addServerDefaults fills in omitted defaults, or "" when both
-// match. The policy is checked before the binding. Every other spec difference,
-// including excluded resources or a narrower selector, counts as drift.
-// Read or decoding failures return an error.
+// returns ShareManagerPinDrift's result for them. Read or decoding failures,
+// including a missing policy or binding, return an error.
 func shareManagerPinDrift(client CommandRunner) (string, error) {
+	live := map[string]map[string]any{}
+	for _, kind := range pinKinds {
+		out, err := client.Run("kubectl get " + strings.ToLower(kind) + " " + shareManagerPinPolicyName + " --request-timeout=30s -o json")
+		if err != nil {
+			return "", failedRead("reading "+kind+" "+shareManagerPinPolicyName, out, err)
+		}
+		var obj struct {
+			Spec map[string]any `json:"spec"`
+		}
+		if json.Unmarshal([]byte(kubectlPayload(out)), &obj) != nil {
+			return "", fmt.Errorf("reading %s %s: kip could not compare it with the policy it ships", kind, shareManagerPinPolicyName)
+		}
+		live[kind] = obj.Spec
+	}
+	return ShareManagerPinDrift(live["ValidatingAdmissionPolicy"], live["ValidatingAdmissionPolicyBinding"])
+}
+
+var pinKinds = []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"}
+
+// ShareManagerPinDrift compares the live specs of the share-manager pin policy
+// and binding with the shipped manifest after filling in the manifest's omitted
+// matchPolicy and resource scope with the API server defaults, Equivalent and *.
+// It returns the kind of the first one that differs, policy before binding, or
+// "" when both match. Every other
+// difference, including a nil spec, excluded resources or a narrower selector,
+// counts as drift. It returns an error only when the shipped manifest cannot
+// be read or decoded.
+func ShareManagerPinDrift(policy, binding map[string]any) (string, error) {
 	data, err := admissionPolicies.ReadFile("policies/" + shareManagerPinPolicyName + ".yaml")
 	if err != nil {
 		return "", fmt.Errorf("reading the embedded share-manager pin policy: %w", err)
@@ -622,25 +715,30 @@ func shareManagerPinDrift(client CommandRunner) (string, error) {
 		if kind == "ValidatingAdmissionPolicy" && spec != nil {
 			addServerDefaults(spec)
 		}
-		expected[strings.ToLower(kind)] = spec
+		expected[kind] = spec
 	}
-	for _, kind := range []string{"validatingadmissionpolicy", "validatingadmissionpolicybinding"} {
-		want := expected[kind]
-		out, err := client.Run("kubectl get " + kind + " " + shareManagerPinPolicyName + " --request-timeout=30s -o json")
-		if err != nil {
-			return "", fmt.Errorf("reading %s %s: %w", kind, shareManagerPinPolicyName, err)
-		}
-		var live struct {
-			Spec map[string]any `json:"spec"`
-		}
-		if want == nil || json.Unmarshal([]byte(kubectlPayload(out)), &live) != nil {
-			return "", fmt.Errorf("reading %s %s: kip could not compare it with the policy it ships", kind, shareManagerPinPolicyName)
-		}
-		if !reflect.DeepEqual(live.Spec, want) {
+	for i, live := range []map[string]any{policy, binding} {
+		kind := pinKinds[i]
+		if expected[kind] == nil || live == nil || !reflect.DeepEqual(asJSONValue(live), expected[kind]) {
 			return kind, nil
 		}
 	}
 	return "", nil
+}
+
+// asJSONValue returns v as encoding/json decodes it, so numbers from any
+// decoder compare equal to the manifest's float64 values. It returns nil if
+// v cannot be encoded or decoded.
+func asJSONValue(v map[string]any) map[string]any {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	var out map[string]any
+	if json.Unmarshal(b, &out) != nil {
+		return nil
+	}
+	return out
 }
 
 // addServerDefaults fills in omitted matchConstraints.matchPolicy and resource

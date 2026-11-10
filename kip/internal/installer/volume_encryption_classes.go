@@ -12,7 +12,11 @@ import (
 	"github.com/getkipper/kipper/controller/pkg/platform"
 )
 
-const shareManagerPinPolicyName = "kipper-longhorn-share-manager-pin"
+// ShareManagerPinPolicyName names the ValidatingAdmissionPolicy and binding
+// that require encrypted share managers to select server nodes.
+const ShareManagerPinPolicyName = "kipper-longhorn-share-manager-pin"
+
+const shareManagerPinPolicyName = ShareManagerPinPolicyName
 
 const (
 	kipperClassEncryptionQuery    = `kubectl get storageclasses --request-timeout=30s -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.parameters.encrypted}{"\n"}{end}'`
@@ -27,7 +31,7 @@ const (
 var encryptedClassParameters = func() map[string]string {
 	params := map[string]string{
 		"encrypted":                "true",
-		"shareManagerNodeSelector": "node-role.kubernetes.io/control-plane:true",
+		"shareManagerNodeSelector": ServerShareManagerSelector,
 	}
 	for _, op := range []string{"provisioner", "node-publish", "node-stage", "node-expand"} {
 		params["csi.storage.k8s.io/"+op+"-secret-name"] = VolumeKeySecret
@@ -151,8 +155,8 @@ func storageClassEncryption(client CommandRunner) (*VolumeEncryptionRecord, erro
 // encryptedRenderGates checks readiness before creating or replacing an encrypted
 // class. It requires completed key replacement and backup checks, the recorded key
 // in a backup-excluded Secret without a last-applied annotation, Longhorn readiness,
-// and the share-manager pin policy with its Deny binding. It only reads cluster
-// state and returns errors without exposing the key.
+// and an enforced share-manager pin. It only reads cluster state and runs
+// server-side dry runs, and returns errors without exposing the key.
 func encryptedRenderGates(client CommandRunner, rec *VolumeEncryptionRecord) error {
 	switch {
 	case rec.ReplacingKey:
@@ -167,10 +171,12 @@ func encryptedRenderGates(client CommandRunner, rec *VolumeEncryptionRecord) err
 	}
 	secret := VolumeKeyNamespace + "/" + VolumeKeySecret
 	switch {
-	case !live.Exists:
-		return fmt.Errorf("the key Secret %s is missing. %s. Then run this command again", secret, MissingKeyAdvice(*rec))
-	case live.Key == nil || VolumeKeyFingerprint(live.Key) != rec.Fingerprint:
+	case len(live.Value) == 0:
+		return fmt.Errorf("the key Secret %s %s. %s. Then run this command again", secret, live.MissingKey(), MissingKeyAdvice(*rec))
+	case !holdsRecordedValue(*rec, live):
 		return fmt.Errorf("the key Secret %s does not hold the recorded key. %s, then run this command again", secret, RestoreKeyAdvice(*rec, live))
+	case live.Key == nil:
+		return fmt.Errorf("the key Secret %s holds the recorded key with settings other than kip writes. %s, then run this command again", secret, RewriteKeyAdvice(*rec))
 	case !live.safe():
 		return fmt.Errorf("the key Secret %s lacks its backup exclusion label or keeps a copy of the key in its last-applied annotation, so a backup could copy the key. %s, then run this command again", secret, RewriteKeyAdvice(*rec))
 	}
@@ -183,7 +189,7 @@ func encryptedRenderGates(client CommandRunner, rec *VolumeEncryptionRecord) err
 		return fmt.Errorf("creating or updating the encrypted Longhorn storage classes is blocked. %s", strings.Join(blockers, ". "))
 	}
 
-	return shareManagerPinBound(client)
+	return shareManagerPinEnforced(client)
 }
 
 // shareManagerPinBound returns an error unless the share-manager pin policy
@@ -256,7 +262,7 @@ func encryptedStorageWithoutRecord(client CommandRunner) error {
 	if len(found) == 0 {
 		return nil
 	}
-	return fmt.Errorf("kip found encrypted storage (%s). ConfigMap %s/%s, its volume encryption record, is missing, so kip leaves the Longhorn storage classes unchanged. Leave Secret %s/%s in place", strings.Join(found, ", "), NodeRecordsNamespace, VolumeEncryptionConfigMap, VolumeKeyNamespace, VolumeKeySecret)
+	return fmt.Errorf("kip found encrypted storage (%s). ConfigMap %s/%s, its volume encryption record, is missing, so kip leaves the Longhorn storage classes unchanged. Leave Secret %s/%s in place, and run 'kip cluster volume-encryption enable' to record the key it holds", strings.Join(found, ", "), NodeRecordsNamespace, VolumeEncryptionConfigMap, VolumeKeyNamespace, VolumeKeySecret)
 }
 
 // settingPrefix marks the value line in volumeEncryptionSetting's output, which

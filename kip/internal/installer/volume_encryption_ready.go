@@ -1,11 +1,14 @@
 package installer
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
 	"golang.org/x/mod/semver"
+
+	"github.com/getkipper/kipper/controller/pkg/platform"
 )
 
 const minEncryptionLonghornVersion = "v1.12.2"
@@ -121,7 +124,7 @@ func csiPluginBlocker(client CommandRunner) (string, error) {
 	case desired == 0:
 		return "The longhorn-csi-plugin DaemonSet has no pods scheduled yet. Wait until Longhorn has started, then run the command again", nil
 	case observed < generation || updated != desired || available != desired:
-		return fmt.Sprintf("The longhorn-csi-plugin DaemonSet has not finished rolling out (%d of %d pods updated, %d available). Wait for the rollout to finish, then run the command again", updated, desired, available), nil
+		return fmt.Sprintf("The longhorn-csi-plugin DaemonSet has not finished rolling out (%d of %d pods updated, %d available). Wait for the rollout to finish, then run the command again. A node that is down holds the rollout until it is back or removed with 'kip node remove'", updated, desired, available), nil
 	}
 	return "", nil
 }
@@ -135,4 +138,18 @@ func describeVersion(version string) string {
 		return "an unknown version"
 	}
 	return version
+}
+
+// RefuseLocalStorageEncryption returns an error directing local-storage clusters
+// to switch to Longhorn, which supports volume encryption. It propagates storage
+// mode read errors and returns nil for other modes.
+func RefuseLocalStorageEncryption(client CommandRunner) error {
+	mode, err := ReadStorageMode(client)
+	if err != nil {
+		return err
+	}
+	if platform.StorageMode(mode) == platform.StorageLocal {
+		return errors.New("volume encryption covers Longhorn storage only, and this cluster uses local storage. Switch it to Longhorn with 'kip cluster storage longhorn', which turns encryption on for new volumes when k3s encrypts the cluster's Secrets")
+	}
+	return nil
 }

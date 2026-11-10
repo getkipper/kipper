@@ -13,6 +13,7 @@ import (
 func init() {
 	serverStorageWait = joinTimeouts{ready: time.Millisecond, interval: time.Millisecond}
 	pinWait = joinTimeouts{ready: time.Millisecond, interval: time.Millisecond}
+	pinProbeWait = joinTimeouts{ready: 5 * time.Millisecond, interval: time.Millisecond}
 }
 
 const (

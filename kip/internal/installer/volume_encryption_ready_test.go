@@ -103,7 +103,7 @@ func TestVolumeEncryptionBlockersNameEachUnmetCondition(t *testing.T) {
 		}, "The longhorn-csi-plugin DaemonSet has no pods scheduled yet"},
 		"rollout pending": {func(c *readyCluster) {
 			c.csi = "8\t7\t2\t1\t1\tlonghornio/longhorn-manager:v1.12.2"
-		}, "The longhorn-csi-plugin DaemonSet has not finished rolling out (1 of 2 pods updated, 1 available)"},
+		}, "The longhorn-csi-plugin DaemonSet has not finished rolling out (1 of 2 pods updated, 1 available). Wait for the rollout to finish, then run the command again. A node that is down holds the rollout until it is back or removed with 'kip node remove'"},
 		"new generation not observed": {func(c *readyCluster) {
 			c.csi = "8\t7\t2\t2\t2\tlonghornio/longhorn-manager:v1.12.2"
 		}, "has not finished rolling out (2 of 2 pods updated, 2 available)"},
@@ -159,4 +159,14 @@ func TestVolumeEncryptionBlockersReturnAnErrorWhenAReadFails(t *testing.T) {
 	c.csi = "7\t7\t2\t2\t2\tsomewhere/else:latest"
 	_, err := VolumeEncryptionBlockers(c)
 	assert.Error(t, err, "an image kip cannot read a version from")
+}
+
+func TestEnableRefusesALocalStorageClusterWithOneRemedy(t *testing.T) {
+	h := &drainHost{replies: map[string]string{"get platformconfig platform": "local"}}
+	err := RefuseLocalStorageEncryption(h)
+	require.Error(t, err)
+	assert.Equal(t, "volume encryption covers Longhorn storage only, and this cluster uses local storage. Switch it to Longhorn with 'kip cluster storage longhorn', which turns encryption on for new volumes when k3s encrypts the cluster's Secrets", err.Error())
+
+	h = &drainHost{replies: map[string]string{"get platformconfig platform": "longhorn"}}
+	require.NoError(t, RefuseLocalStorageEncryption(h))
 }

@@ -5,13 +5,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -121,6 +124,9 @@ func reportVolumeEncryption(ctx context.Context, out io.Writer, client kubernete
 	keyBroken := reportVolumeKey(ctx, &key, client, rec, volumes.encrypted > 0, volErr != nil)
 	var classes bytes.Buffer
 	classesBroken := rec.State == "on" && reportOnRecordClasses(ctx, &classes, client, rec)
+	if rec.State == "on" && reportShareManagerPin(ctx, &classes, client, dyn) {
+		classesBroken = true
+	}
 	if rec.State == "on" {
 		switch {
 		case settingErr != nil:
@@ -148,11 +154,128 @@ func reportVolumeEncryption(ctx context.Context, out io.Writer, client kubernete
 			say(out, "         %s\n", name)
 		}
 	}
+	reportUnencryptedLocalVolumes(ctx, out, client)
 	say(out, "%s", classes.String())
 	say(out, "%s", key.String())
 }
 
+// reportUnencryptedLocalVolumes reports bound local and host-path volumes,
+// which are outside the scope of volume encryption. It prints nothing when
+// none exist and reports an error if the volumes cannot be read.
+func reportUnencryptedLocalVolumes(ctx context.Context, out io.Writer, client kubernetes.Interface) {
+	pvs, err := client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		say(out, "    ⚠  Could not read the persistent volumes, so kip cannot count the volumes on local storage: %v\n", err)
+		return
+	}
+	n := 0
+	for _, pv := range pvs.Items {
+		if pv.Status.Phase == corev1.VolumeBound && (pv.Spec.Local != nil || pv.Spec.HostPath != nil) {
+			n++
+		}
+	}
+	if n > 0 {
+		say(out, "    ·  %d %s on local storage %s not encrypted, because volume encryption covers Longhorn volumes only\n", n, plural(n, "volume", "volumes"), plural(n, "is", "are"))
+	}
+}
+
 const longhornProvisioner = "driver.longhorn.io"
+
+// shareManagerClassEffect says what a missing class or share-manager selector
+// does to the encrypted shared volumes of that class.
+const shareManagerClassEffect = "the share-manager pin refuses new share managers for its encrypted shared volumes. Apps that mount those volumes cannot restart once their share manager stops"
+
+var (
+	admissionPolicyGVR        = schema.GroupVersionResource{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingadmissionpolicies"}
+	admissionPolicyBindingGVR = schema.GroupVersionResource{Group: "admissionregistration.k8s.io", Version: "v1", Resource: "validatingadmissionpolicybindings"}
+)
+
+// shareManagerClasses maps each Longhorn volume to its persistent volume's class and
+// names the classes that select server nodes for share managers.
+func shareManagerClasses(ctx context.Context, client kubernetes.Interface) (installer.ShareManagerClasses, error) {
+	c := installer.NewShareManagerClasses()
+	pvs, err := client.CoreV1().PersistentVolumes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return c, err
+	}
+	for _, pv := range pvs.Items {
+		if pv.Spec.CSI != nil {
+			c.AddVolume(pv.Spec.CSI.Driver, pv.Spec.CSI.VolumeHandle, pv.Spec.StorageClassName)
+		}
+	}
+	classes, err := client.StorageV1().StorageClasses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return c, err
+	}
+	for _, sc := range classes.Items {
+		if sc.Parameters["shareManagerNodeSelector"] == installer.ServerShareManagerSelector {
+			c.Pinned[sc.Name] = true
+		}
+	}
+	return c, nil
+}
+
+// reportShareManagerPin checks that kip's share-manager pin policy and its
+// binding match the shipped manifest and that every scheduled, nonterminating
+// encrypted share manager is on a server node. It reports each problem, including read
+// failures, and returns true if any occur. It only reads cluster state.
+func reportShareManagerPin(ctx context.Context, out io.Writer, client kubernetes.Interface, dyn dynamic.Interface) bool {
+	broken := false
+	specs := map[string]map[string]any{}
+	for _, pin := range []struct {
+		kind string
+		gvr  schema.GroupVersionResource
+	}{{"ValidatingAdmissionPolicy", admissionPolicyGVR}, {"ValidatingAdmissionPolicyBinding", admissionPolicyBindingGVR}} {
+		kind := pin.kind
+		obj, err := dyn.Resource(pin.gvr).Get(ctx, installer.ShareManagerPinPolicyName, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			say(out, "    ✗  %s %s is missing, so encrypted share managers could run outside the server nodes. Run 'kip cluster volume-encryption enable' to restore it\n", kind, installer.ShareManagerPinPolicyName)
+			broken = true
+		case err != nil:
+			say(out, "    ⚠  Could not read %s %s, so kip cannot say whether encrypted share managers stay on the server nodes: %v\n", kind, installer.ShareManagerPinPolicyName, err)
+			broken = true
+		default:
+			specs[kind], _, _ = unstructured.NestedMap(obj.Object, "spec")
+		}
+	}
+	if len(specs) == 2 {
+		drifted, err := installer.ShareManagerPinDrift(specs["ValidatingAdmissionPolicy"], specs["ValidatingAdmissionPolicyBinding"])
+		switch {
+		case err != nil:
+			say(out, "    ⚠  Could not compare the share-manager pin with the one kip ships: %v\n", err)
+			broken = true
+		case drifted != "":
+			say(out, "    ✗  %s %s differs from the one kip ships, so encrypted share managers could run outside the server nodes. Run 'kip cluster volume-encryption enable' to restore it\n", drifted, installer.ShareManagerPinPolicyName)
+			broken = true
+		}
+	}
+
+	pods, err := client.CoreV1().Pods("longhorn-system").List(ctx, metav1.ListOptions{LabelSelector: "longhorn.io/component=share-manager"})
+	if err != nil {
+		say(out, "    ⚠  Could not read the Longhorn share-manager pods, so kip cannot say where encrypted shared volumes run: %v\n", err)
+		return true
+	}
+	nodes, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{LabelSelector: installer.ServerNodeLabel})
+	if err != nil {
+		say(out, "    ⚠  Could not read the server nodes, so kip cannot say where encrypted shared volumes run: %v\n", err)
+		return true
+	}
+	servers := make([]string, 0, len(nodes.Items))
+	for _, n := range nodes.Items {
+		servers = append(servers, n.Name)
+	}
+	classes, err := shareManagerClasses(ctx, client)
+	if err != nil {
+		say(out, "    ⚠  Could not read the storage classes of the volumes, so kip cannot say how to move encrypted share managers: %v\n", err)
+		return true
+	}
+	for _, off := range installer.OffServerShareManagers(pods.Items, servers, classes) {
+		say(out, "    ✗  %s\n", off)
+		broken = true
+	}
+	return broken
+}
 
 // reportOnRecordClasses checks that both Kipper storage classes use Longhorn
 // with the expected encryption parameters and that the record marks backup
@@ -168,17 +291,21 @@ func reportOnRecordClasses(ctx context.Context, out io.Writer, client kubernetes
 		class, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
-			say(out, "    ✗  Storage class %s is missing, so new volumes using it stay Pending. Run 'kip upgrade' to create it again\n", name)
+			say(out, "    ✗  Storage class %s is missing, so new volumes using it stay Pending, and %s. Run 'kip cluster volume-encryption enable' to create it again\n", name, shareManagerClassEffect)
 			broken = true
 		case err != nil:
 			say(out, "    ⚠  Could not read storage class %s, so kip cannot say whether it encrypts new volumes: %v\n", name, err)
 			broken = true
 		case class.Provisioner != longhornProvisioner:
-			say(out, "    ✗  Storage class %s uses the provisioner %q, so Longhorn does not create its volumes. Delete it, then run 'kip upgrade' to create it again\n", name, class.Provisioner)
+			say(out, "    ✗  Storage class %s uses the provisioner %q, so Longhorn does not create its volumes. Delete it, then run 'kip cluster volume-encryption enable' to create it again\n", name, class.Provisioner)
 			broken = true
 		default:
 			if drift := installer.EncryptedClassDrift(class.Parameters); len(drift) > 0 {
-				say(out, "    ✗  Storage class %s has missing or mismatched encryption parameters (%s). Run 'kip upgrade' to restore the expected settings\n", name, strings.Join(drift, ", "))
+				effect := ""
+				if slices.Contains(drift, "shareManagerNodeSelector") {
+					effect = ", so " + shareManagerClassEffect
+				}
+				say(out, "    ✗  Storage class %s has missing or mismatched encryption parameters (%s)%s. Run 'kip cluster volume-encryption enable' to restore the expected settings\n", name, strings.Join(drift, ", "), effect)
 				broken = true
 			}
 		}
@@ -193,11 +320,14 @@ func reportNoVolumeEncryptionRecord(ctx context.Context, out io.Writer, client k
 	secret := installer.VolumeKeyNamespace + "/" + installer.VolumeKeySecret
 	classes, classErr := encryptedClasses(ctx, client)
 	switch {
+	case volErr == nil && volumes.encrypted > 0 && keySecretEmpty(ctx, client):
+		say(out, "    ✗  %d of %d Longhorn volumes are encrypted, but ConfigMap %s, the record of their key, is missing, and Secret %s holds no key. Restore the key with 'kip cluster volume-encryption key import --from <file>', then run 'kip cluster volume-encryption enable' to record it\n",
+			volumes.encrypted, volumes.total, record, secret)
 	case volErr == nil && volumes.encrypted > 0:
-		say(out, "    ✗  %d of %d Longhorn volumes are encrypted, but ConfigMap %s, the record of their key, is missing. Leave Secret %s in place: those volumes need the key it holds\n",
+		say(out, "    ✗  %d of %d Longhorn volumes are encrypted, but ConfigMap %s, the record of their key, is missing. Leave Secret %s in place: those volumes need the key it holds. Run 'kip cluster volume-encryption enable' to record the key it holds\n",
 			volumes.encrypted, volumes.total, record, secret)
 	case classErr == nil && len(classes) > 0:
-		say(out, "    ✗  Storage class %s encrypts new volumes, but ConfigMap %s, the record of their key, is missing. Leave Secret %s in place: new volumes use the key it holds\n",
+		say(out, "    ✗  Storage class %s encrypts new volumes, but ConfigMap %s, the record of their key, is missing. Leave Secret %s in place: new volumes use the key it holds. Run 'kip cluster volume-encryption enable' to record the key it holds\n",
 			strings.Join(classes, " and "), record, secret)
 	case volErr != nil:
 		say(out, "    ⚠  ConfigMap %s does not exist, and the Longhorn volumes could not be read: %v\n", record, volErr)
@@ -212,9 +342,23 @@ func reportNoVolumeEncryptionRecord(ctx context.Context, out io.Writer, client k
 	}
 }
 
-// reportVolumeKey checks the key Secret against the record and reports
-// whether it found an error or could not read the Secret. For a missing Secret,
-// it suggests creating a key only when no volume uses it and it was never exported.
+// keySecretEmpty reports whether the key Secret is missing or holds no key
+// value. A failed read reports false.
+func keySecretEmpty(ctx context.Context, client kubernetes.Interface) bool {
+	secret, err := client.CoreV1().Secrets(installer.VolumeKeyNamespace).Get(ctx, installer.VolumeKeySecret, metav1.GetOptions{})
+	switch {
+	case apierrors.IsNotFound(err):
+		return true
+	case err != nil:
+		return false
+	}
+	return len(installer.VolumeKeyFromSecret(secret.Labels, secret.Annotations, secret.Data).Value) == 0
+}
+
+// reportVolumeKey checks the key Secret against the record and reports problems,
+// including backup exposure and read failures. It returns whether key checks
+// fail. For a missing Secret, it suggests creating a key only when
+// no volume uses it and it was never exported.
 // An unreadable volume list counts as in use to protect potentially encrypted data.
 func reportVolumeKey(ctx context.Context, out io.Writer, client kubernetes.Interface, rec installer.VolumeEncryptionRecord, encrypted, unknown bool) bool {
 	inUse := encrypted || unknown
@@ -236,11 +380,15 @@ func reportVolumeKey(ctx context.Context, out io.Writer, client kubernetes.Inter
 	}
 
 	switch {
-	case !live.Exists && !inUse && !rec.Exported:
-		say(out, "    ✗  The Secret %s is missing. No volume uses the key and it was never exported, so 'kip cluster volume-encryption enable' creates a new one\n", name)
+	case len(live.Value) == 0 && !inUse && !rec.Exported:
+		say(out, "    ✗  The Secret %s %s. No volume uses the key and it was never exported, so 'kip cluster volume-encryption enable' creates a new one\n", name, live.MissingKey())
 		return true
-	case !live.Exists:
-		say(out, "    ✗  The Secret %s is missing. Encrypted volumes cannot attach without it. Restore it with 'kip cluster volume-encryption key import --from <file>'\n", name)
+	case len(live.Value) == 0:
+		saved := ""
+		if !rec.Exported {
+			saved = " if the key was saved"
+		}
+		say(out, "    ✗  The Secret %s %s. Encrypted volumes cannot attach without it. Restore it with 'kip cluster volume-encryption key import --from <file>'%s\n", name, live.MissingKey(), saved)
 		return true
 	case live.Key == nil:
 		say(out, "    ✗  The Secret %s is malformed. Encrypted volumes cannot attach until it is restored. %s\n", name, installer.RestoreKeyAdvice(rec, live))
@@ -257,12 +405,12 @@ func reportVolumeKey(ctx context.Context, out io.Writer, client kubernetes.Inter
 	if live.LastApplied {
 		say(out, "    ⚠  The Secret %s keeps a second copy of the key in its last-applied annotation. %s to remove the annotation\n", name, rewrite)
 	}
-	return false
+	return !live.Labeled || live.LastApplied
 }
 
 func reportUnexportedKey(out io.Writer, rec installer.VolumeEncryptionRecord) {
 	if !rec.Exported {
-		say(out, "    ⚠  The volume encryption key was never exported. Without it, volume data cannot be read from replica files or disks after the server is lost. Save it with 'kip cluster volume-encryption key export --to <file>'\n")
+		say(out, "    ⚠  %s\n", installer.UnexportedKeyWarning)
 	}
 }
 
