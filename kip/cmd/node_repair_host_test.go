@@ -60,6 +60,7 @@ type repairHost struct {
 	names      map[string]string
 	stale      string
 	restartErr error
+	installErr error
 	osRelease  string
 }
 
@@ -81,6 +82,13 @@ func (h *repairHost) Run(command string) (string, error) {
 		return "", h.restartErr
 	case strings.HasPrefix(command, "mkdir -p /etc/needrestart"):
 		*h.log = append(*h.log, "configure "+h.name)
+	case strings.Contains(command, "apt-get install") || strings.Contains(command, "dnf install"):
+		if strings.Contains(command, "cryptsetup") {
+			*h.log = append(*h.log, "packages "+h.name)
+			return "", h.installErr
+		}
+	case strings.Contains(command, "/etc/modules-load.d/kipper-storage.conf"):
+		*h.log = append(*h.log, "boot-modules "+h.name)
 	case strings.HasPrefix(command, "kubectl get nodes"):
 		for id, name := range h.names {
 			if strings.Contains(command, id) {
@@ -105,9 +113,9 @@ func TestRepairHostOnEveryNodeConfiguresEachAndRecordsItFromTheServer(t *testing
 	require.NoError(t, repairHostOnNodes(eachRecords(), server, dial))
 
 	assert.Equal(t, []string{
-		"nfs server", "image-gc server", "configure server", "server records 'server'",
-		"nfs worker-a", "image-gc worker-a", "configure worker-a", "server records 'worker-a'",
-		"nfs worker-b", "image-gc worker-b", "configure worker-b", "server records 'worker-b'",
+		"nfs server", "image-gc server", "configure server", "packages server", "boot-modules server", "server records 'server'",
+		"nfs worker-a", "image-gc worker-a", "configure worker-a", "packages worker-a", "boot-modules worker-a", "server records 'worker-a'",
+		"nfs worker-b", "image-gc worker-b", "configure worker-b", "packages worker-b", "boot-modules worker-b", "server records 'worker-b'",
 	}, log)
 }
 
@@ -125,9 +133,9 @@ func TestRepairHostRestartsK3sOnlyWhereTheKubeletPredatesTheDropIn(t *testing.T)
 	out := captureStdout(t, func() { require.NoError(t, repairHostOnNodes(eachRecords(), server, dial)) })
 
 	assert.Equal(t, []string{
-		"nfs server", "image-gc server", "configure server", "server records 'server'",
-		"nfs worker-a", "image-gc worker-a", "restart worker-a", "configure worker-a", "server records 'worker-a'",
-		"nfs worker-b", "image-gc worker-b", "configure worker-b", "server records 'worker-b'",
+		"nfs server", "image-gc server", "configure server", "packages server", "boot-modules server", "server records 'server'",
+		"nfs worker-a", "image-gc worker-a", "restart worker-a", "configure worker-a", "packages worker-a", "boot-modules worker-a", "server records 'worker-a'",
+		"nfs worker-b", "image-gc worker-b", "configure worker-b", "packages worker-b", "boot-modules worker-b", "server records 'worker-b'",
 	}, log)
 	assert.Equal(t, 1, strings.Count(out, "Restarting k3s-agent"), out)
 	assert.Contains(t, out, "✔  k3s-agent restarted with the new kubelet settings", "a worker runs k3s-agent, and the message names the unit that restarted")
@@ -150,9 +158,9 @@ func TestRepairHostRecordsARHELNodeWithoutConfiguringNeedrestart(t *testing.T) {
 	out := captureStdout(t, func() { require.NoError(t, repairHostOnNodes(eachRecords(), server, dial)) })
 
 	assert.Equal(t, []string{
-		"nfs server", "image-gc server", "server records 'server'",
-		"nfs worker-a", "image-gc worker-a", "server records 'worker-a'",
-		"nfs worker-b", "image-gc worker-b", "server records 'worker-b'",
+		"nfs server", "image-gc server", "packages server", "boot-modules server", "server records 'server'",
+		"nfs worker-a", "image-gc worker-a", "packages worker-a", "boot-modules worker-a", "server records 'worker-a'",
+		"nfs worker-b", "image-gc worker-b", "packages worker-b", "boot-modules worker-b", "server records 'worker-b'",
 	}, log)
 	assert.Contains(t, out, "Kipper skips needrestart configuration on 203.0.113.11")
 }
@@ -206,4 +214,18 @@ func mustNodeSSH(t *testing.T, flagValue string, cluster *config.Cluster) ssh.Co
 	cfg, err := nodeSSH("203.0.113.11", flagValue, cluster)
 	require.NoError(t, err)
 	return cfg
+}
+
+func TestRepairHostRecordsNothingWhenThePackagesFailToInstall(t *testing.T) {
+	var log []string
+	names := map[string]string{eachServerID: "server"}
+	server := &repairHost{eachHost: eachHost{id: eachServerID}, name: "server", log: &log, names: names, installErr: errors.New("mirror unreachable")}
+
+	err := repairNodeHost(server, server, "203.0.113.10", eachServerID)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "mirror unreachable")
+	for _, entry := range log {
+		assert.NotContains(t, entry, "records")
+	}
 }

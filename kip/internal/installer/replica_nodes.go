@@ -137,6 +137,19 @@ func EnsureStoragePackages(client CommandRunner, out io.Writer) error {
 	return installStoragePackages(client, host, out)
 }
 
+// PrepareStorageHost ensures Longhorn's host packages are installed, loads
+// required kernel modules, and configures dm_crypt to load at boot. It tolerates
+// missing WireGuard support because the node is already running. It reports
+// storage package installation to out. Package checks, installation, required
+// module loading, and boot configuration writes can return errors. Completed
+// changes remain in place if a later step fails.
+func PrepareStorageHost(client CommandRunner, host HostOS, out io.Writer) error {
+	if err := installStoragePackages(client, host, out); err != nil {
+		return err
+	}
+	return ensureKernelModules(client, host, true, true)
+}
+
 // CopiesInventory reports existing storage for an upgrade. UntaggedHolders
 // contains sorted names of Longhorn nodes with healthy replicas and without
 // platform.ReplicaStorageTag. Unmanaged counts Services and Volumes with copies unset.

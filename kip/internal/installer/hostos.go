@@ -109,32 +109,39 @@ func (h HostOS) InstallPackagesCommand(refresh bool, pkgs ...string) string {
 	return ""
 }
 
-// PackagesInstalledCommand returns a command that prints "present" when every
-// package is installed. The command exits successfully even if packages are missing.
-// It returns an empty string for unsupported families. Package names must be safe
-// as unquoted shell arguments.
-func (h HostOS) PackagesInstalledCommand(pkgs ...string) string {
+// MissingPackagesCommand returns a command that prints "present" when every
+// package is installed, or one "MISSING:<package>" line per missing package
+// in argument order. The command exits successfully either way. It returns
+// an empty string for unsupported families. Package names must be safe as
+// unquoted shell arguments.
+func (h HostOS) MissingPackagesCommand(pkgs ...string) string {
+	var installed string
 	switch h.Family {
 	case FamilyDebian:
-		return "(for p in " + strings.Join(pkgs, " ") + "; do [ \"$(dpkg-query -W -f '${db:Status-Status}' \"$p\" 2>/dev/null)\" = installed ] || exit 1; done) && echo present || true"
+		installed = `[ "$(dpkg-query -W -f '${db:Status-Status}' "$p" 2>/dev/null)" = installed ]`
 	case FamilyRHEL:
-		return "rpm -q --quiet " + strings.Join(pkgs, " ") + " && echo present || true"
+		installed = `rpm -q --quiet "$p"`
+	default:
+		return ""
 	}
-	return ""
+	return "missing=; for p in " + strings.Join(pkgs, " ") + "; do " + installed + ` || { echo "MISSING:$p"; missing=1; }; done; [ -n "$missing" ] || echo present`
 }
 
 func packageInstallNotice(pkgs []string) string {
 	return fmt.Sprintf("  ·  Installing %s from the server's package mirrors. This may take a few minutes.\n", strings.Join(pkgs, " "))
 }
 
-// StoragePackages returns Longhorn's iSCSI and NFS client packages and fio for
-// the storage-copies disk gate, or nil for unsupported families.
+// StoragePackages returns Longhorn's iSCSI and NFS client packages, fio for
+// the storage-copies disk performance check, and cryptsetup for encrypted
+// volumes. Debian and Ubuntu use cryptsetup-bin and dmsetup, dependencies of
+// cryptsetup that provide the tools without its initramfs integration.
+// It returns nil for unsupported families.
 func (h HostOS) StoragePackages() []string {
 	switch h.Family {
 	case FamilyDebian:
-		return []string{"open-iscsi", "nfs-common", "fio"}
+		return []string{"open-iscsi", "nfs-common", "fio", "cryptsetup-bin", "dmsetup"}
 	case FamilyRHEL:
-		return []string{"iscsi-initiator-utils", "nfs-utils", "fio"}
+		return []string{"iscsi-initiator-utils", "nfs-utils", "fio", "cryptsetup"}
 	}
 	return nil
 }
@@ -158,16 +165,21 @@ func (h HostOS) K3sSELinux() bool {
 }
 
 // KernelModules returns the modules required by host preparation.
-// All families include WireGuard. RHEL hosts also include bridge filtering and
-// overlay modules, plus iSCSI when longhorn is true.
+// All families include WireGuard, plus dm_crypt for encrypted volumes when
+// longhorn is true. RHEL hosts also include bridge filtering and overlay
+// modules, plus iSCSI when longhorn is true.
 func (h HostOS) KernelModules(longhorn bool) []string {
+	var modules []string
 	if h.Family == FamilyRHEL {
+		modules = append(modules, "br_netfilter", "overlay")
 		if longhorn {
-			return []string{"br_netfilter", "overlay", "iscsi_tcp", "wireguard"}
+			modules = append(modules, "iscsi_tcp")
 		}
-		return []string{"br_netfilter", "overlay", "wireguard"}
 	}
-	return []string{"wireguard"}
+	if longhorn {
+		modules = append(modules, storageBootModules...)
+	}
+	return append(modules, "wireguard")
 }
 
 // KernelModulePackages returns extra packages to install when required modules

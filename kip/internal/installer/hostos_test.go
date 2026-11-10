@@ -43,8 +43,18 @@ func TestDebianPackageCommands(t *testing.T) {
 	h := HostOS{ID: "debian", VersionID: "13", Family: FamilyDebian}
 
 	assert.Equal(t, "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ufw", h.InstallPackagesCommand(false, "ufw"))
-	assert.Equal(t, "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq open-iscsi nfs-common fio",
+	assert.Equal(t, "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq open-iscsi nfs-common fio cryptsetup-bin dmsetup",
 		h.InstallPackagesCommand(true, h.StoragePackages()...))
+}
+
+// On Ubuntu, cryptsetup recommends cryptsetup-initramfs, which rebuilds the
+// initramfs. Longhorn only needs cryptsetup-bin and dmsetup for encryption.
+func TestDebianStoragePackagesLeaveTheInitramfsAlone(t *testing.T) {
+	for _, h := range []HostOS{{ID: "ubuntu", VersionID: "24.04", Family: FamilyDebian}, {ID: "debian", VersionID: "12", Family: FamilyDebian}} {
+		pkgs := h.StoragePackages()
+		assert.NotContains(t, pkgs, "cryptsetup", h.ID)
+		assert.Subset(t, pkgs, []string{"cryptsetup-bin", "dmsetup"}, h.ID)
+	}
 }
 
 func TestUnknownFamilyHasNoPackageCommand(t *testing.T) {
@@ -104,7 +114,7 @@ type packageHost struct {
 
 func (h *packageHost) Run(cmd string) (string, error) {
 	h.cmds = append(h.cmds, cmd)
-	if (strings.HasPrefix(cmd, "command -v ") || strings.HasPrefix(cmd, "rpm -q ")) && h.present {
+	if (strings.HasPrefix(cmd, "command -v ") || strings.Contains(cmd, "rpm -q ")) && h.present {
 		return "present\n", nil
 	}
 	return "", nil
@@ -190,7 +200,7 @@ func TestStoragePackagesAreInstalledOnlyWhenOneIsMissing(t *testing.T) {
 	missing := &packageHost{}
 	var out bytes.Buffer
 	require.NoError(t, installStoragePackages(missing, rocky, &out))
-	assert.Contains(t, out.String(), "Installing iscsi-initiator-utils nfs-utils fio")
+	assert.Contains(t, out.String(), "Installing iscsi-initiator-utils nfs-utils fio cryptsetup")
 	assert.Contains(t, strings.Join(missing.cmds, "\n"), "dnf install")
 
 	present := &packageHost{present: true}
@@ -200,21 +210,57 @@ func TestStoragePackagesAreInstalledOnlyWhenOneIsMissing(t *testing.T) {
 	assert.NotContains(t, strings.Join(present.cmds, "\n"), "dnf install")
 }
 
-func TestPackagesInstalledCommandChecksEveryPackage(t *testing.T) {
-	assert.Equal(t, "rpm -q --quiet iscsi-initiator-utils nfs-utils && echo present || true",
-		HostOS{Family: FamilyRHEL}.PackagesInstalledCommand("iscsi-initiator-utils", "nfs-utils"))
-	debian := HostOS{Family: FamilyDebian}.PackagesInstalledCommand("open-iscsi", "nfs-common")
+func TestMissingPackagesCommandChecksEveryPackage(t *testing.T) {
+	rhel := HostOS{Family: FamilyRHEL}.MissingPackagesCommand("iscsi-initiator-utils", "nfs-utils")
+	assert.Contains(t, rhel, `for p in iscsi-initiator-utils nfs-utils; do rpm -q --quiet "$p"`)
+	debian := HostOS{Family: FamilyDebian}.MissingPackagesCommand("open-iscsi", "nfs-common")
 	assert.Contains(t, debian, "dpkg-query")
 	assert.Contains(t, debian, "open-iscsi nfs-common")
-	assert.Empty(t, HostOS{}.PackagesInstalledCommand("x"))
+	assert.Empty(t, HostOS{}.MissingPackagesCommand("x"))
 }
 
-func TestDebianPackagesInstalledCommandNeedsEveryPackageInstalled(t *testing.T) {
+// Restricting installation to missing packages avoids upgrading installed ones.
+func TestStoragePackagesInstallOnlyWhatIsMissing(t *testing.T) {
+	h := &missingPackagesHost{missing: "MISSING:cryptsetup-bin\n"}
+	var out bytes.Buffer
+
+	require.NoError(t, installStoragePackages(h, debianHost, &out))
+
+	var install string
+	for _, c := range h.cmds {
+		if strings.Contains(c, "apt-get install") {
+			install = c
+		}
+	}
+	require.NotEmpty(t, install)
+	assert.Contains(t, install, "cryptsetup-bin")
+	for _, pkg := range []string{"open-iscsi", "nfs-common", "fio", "dmsetup"} {
+		assert.NotContains(t, install, pkg)
+	}
+	assert.Contains(t, out.String(), "Installing cryptsetup-bin from")
+}
+
+type missingPackagesHost struct {
+	missing string
+	cmds    []string
+}
+
+func (h *missingPackagesHost) Run(cmd string) (string, error) {
+	h.cmds = append(h.cmds, cmd)
+	if strings.Contains(cmd, "dpkg-query") {
+		return h.missing, nil
+	}
+	return "", nil
+}
+
+func (h *missingPackagesHost) RunStdin(cmd string, _ io.Reader) (string, error) { return h.Run(cmd) }
+
+func TestDebianMissingPackagesCommandNamesEachMissingPackage(t *testing.T) {
 	bin := t.TempDir()
 	run := func(states string) string {
 		//nolint:gosec // The test command needs execute permission.
 		require.NoError(t, os.WriteFile(filepath.Join(bin, "dpkg-query"), []byte("#!/bin/sh\ncase \"$4\" in\n"+states+"\n*) exit 1 ;;\nesac\n"), 0o755))
-		c := exec.Command("sh", "-c", HostOS{Family: FamilyDebian}.PackagesInstalledCommand("open-iscsi", "nfs-common"))
+		c := exec.Command("sh", "-c", HostOS{Family: FamilyDebian}.MissingPackagesCommand("open-iscsi", "nfs-common"))
 		c.Env = []string{"PATH=" + bin + ":/usr/bin:/bin"}
 		out, err := c.CombinedOutput()
 		require.NoError(t, err, string(out))
@@ -222,6 +268,7 @@ func TestDebianPackagesInstalledCommandNeedsEveryPackageInstalled(t *testing.T) 
 	}
 
 	assert.Equal(t, "present", run("open-iscsi|nfs-common) printf installed ;;"))
-	assert.Empty(t, run("open-iscsi) printf installed ;;\nnfs-common) printf config-files ;;"), "a removed package with leftover config is missing")
-	assert.Empty(t, run("open-iscsi) printf installed ;;"), "an unknown package is missing")
+	assert.Equal(t, "MISSING:nfs-common", run("open-iscsi) printf installed ;;\nnfs-common) printf config-files ;;"), "a removed package with leftover config is missing")
+	assert.Equal(t, "MISSING:nfs-common", run("open-iscsi) printf installed ;;"), "an unknown package is missing")
+	assert.Equal(t, "MISSING:open-iscsi\nMISSING:nfs-common", run(""))
 }

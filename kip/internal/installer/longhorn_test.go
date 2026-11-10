@@ -92,7 +92,7 @@ func TestInstallLonghorn_AppliesTheFilteredManifest(t *testing.T) {
 	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil))
 
 	all := strings.Join(r.commands, "\n")
-	install := slices.Index(r.commands, "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq open-iscsi nfs-common fio")
+	install := slices.Index(r.commands, "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq open-iscsi nfs-common fio cryptsetup-bin dmsetup")
 	require.Positive(t, install, "storage packages are installed")
 	assert.Contains(t, r.commands[install-1], "open-iscsi", "storage package installation follows the package check")
 	assert.Contains(t, all, longhornSettingsFuncName+` "$dir/stock.yaml" "$dir/longhorn.yaml"`)

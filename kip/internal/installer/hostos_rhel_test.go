@@ -34,7 +34,7 @@ func TestParseOSReleaseRHELFamily(t *testing.T) {
 }
 
 func TestRHELPackageCommands(t *testing.T) {
-	assert.Contains(t, rhel10Host.InstallPackagesCommand(true, rhel10Host.StoragePackages()...), "dnf install -y -q --setopt=exit_on_lock=True --refresh iscsi-initiator-utils nfs-utils fio 2>")
+	assert.Contains(t, rhel10Host.InstallPackagesCommand(true, rhel10Host.StoragePackages()...), "dnf install -y -q --setopt=exit_on_lock=True --refresh iscsi-initiator-utils nfs-utils fio cryptsetup 2>")
 	assert.Contains(t, rhel10Host.InstallPackagesCommand(false, "firewalld"), "dnf install -y -q --setopt=exit_on_lock=True firewalld 2>")
 	assert.Equal(t, []string{"iscsid"}, rhel10Host.StorageServices())
 	assert.Empty(t, debianHost.StorageServices(), "open-iscsi starts iscsid itself on Debian")
@@ -47,8 +47,10 @@ func TestHostTraits(t *testing.T) {
 	assert.False(t, debianHost.K3sSELinux())
 	assert.Equal(t, []string{"kernel-modules-extra"}, rhel10Host.KernelModulePackages())
 	assert.Empty(t, rhel9Host.KernelModulePackages())
-	assert.Equal(t, []string{"br_netfilter", "overlay", "iscsi_tcp", "wireguard"}, rhel10Host.KernelModules(true))
-	assert.Equal(t, []string{"wireguard"}, debianHost.KernelModules(true), "host preparation requires WireGuard on Debian too")
+	assert.Equal(t, []string{"br_netfilter", "overlay", "iscsi_tcp", "dm_crypt", "wireguard"}, rhel10Host.KernelModules(true))
+	assert.Equal(t, []string{"br_netfilter", "overlay", "wireguard"}, rhel10Host.KernelModules(false))
+	assert.Equal(t, []string{"dm_crypt", "wireguard"}, debianHost.KernelModules(true), "Longhorn's encrypted volumes need dm_crypt on every family")
+	assert.Equal(t, []string{"wireguard"}, debianHost.KernelModules(false), "host preparation requires WireGuard on Debian too")
 }
 
 // moduleHost simulates module availability before and after package installation.
@@ -85,7 +87,7 @@ func (h *moduleHost) Run(cmd string) (string, error) {
 }
 
 func TestEnsureKernelModulesInstallsWhatEL10Lacks(t *testing.T) {
-	h := &moduleHost{available: map[string]bool{"overlay": true, "iscsi_tcp": true, "wireguard": true}, providing: map[string][]string{"kernel-modules-extra": {"br_netfilter"}}}
+	h := &moduleHost{available: map[string]bool{"overlay": true, "iscsi_tcp": true, "dm_crypt": true, "wireguard": true}, providing: map[string][]string{"kernel-modules-extra": {"br_netfilter"}}}
 
 	require.NoError(t, ensureKernelModules(h, rhel10Host, false, true))
 
@@ -94,7 +96,7 @@ func TestEnsureKernelModulesInstallsWhatEL10Lacks(t *testing.T) {
 }
 
 func TestEnsureKernelModulesStopsWhenTheRunningKernelLacksOne(t *testing.T) {
-	h := &moduleHost{available: map[string]bool{"overlay": true, "iscsi_tcp": true, "wireguard": true}, providing: map[string][]string{}}
+	h := &moduleHost{available: map[string]bool{"overlay": true, "iscsi_tcp": true, "dm_crypt": true, "wireguard": true}, providing: map[string][]string{}}
 
 	err := ensureKernelModules(h, rhel10Host, false, true)
 
@@ -104,7 +106,7 @@ func TestEnsureKernelModulesStopsWhenTheRunningKernelLacksOne(t *testing.T) {
 }
 
 func TestEnsureKernelModulesReportsAFailedInstall(t *testing.T) {
-	h := &failingInstallHost{moduleHost{available: map[string]bool{"overlay": true, "iscsi_tcp": true, "wireguard": true}}}
+	h := &failingInstallHost{moduleHost{available: map[string]bool{"overlay": true, "iscsi_tcp": true, "dm_crypt": true, "wireguard": true}}}
 
 	err := ensureKernelModules(h, rhel10Host, false, true)
 
@@ -123,7 +125,7 @@ func (h *failingInstallHost) Run(cmd string) (string, error) {
 }
 
 func TestEnsureKernelModulesLoadsWireGuardOnDebian(t *testing.T) {
-	h := &moduleHost{available: map[string]bool{"wireguard": true}}
+	h := &moduleHost{available: map[string]bool{"dm_crypt": true, "wireguard": true}}
 	require.NoError(t, ensureKernelModules(h, debianHost, false, true))
 	assert.Contains(t, h.commands[0], `modprobe -q "$m"`, "loading verifies compatibility with the running kernel")
 	assert.NotContains(t, h.commands[0], "modprobe -n")
@@ -153,8 +155,8 @@ func TestK3sSELinuxConfigOnlyOnRHEL(t *testing.T) {
 func TestLonghornEnablesIscsidOnRHEL(t *testing.T) {
 	r := pinHost(nil)
 	require.NoError(t, installLonghorn(r, rhel10Host, nil))
-	assert.Contains(t, r.commands[0], "rpm -q --quiet iscsi-initiator-utils nfs-utils fio")
-	assert.Contains(t, r.commands[1], "dnf install -y -q --setopt=exit_on_lock=True --refresh iscsi-initiator-utils nfs-utils fio")
+	assert.Contains(t, r.commands[0], "for p in iscsi-initiator-utils nfs-utils fio cryptsetup; do rpm -q --quiet")
+	assert.Contains(t, r.commands[1], "dnf install -y -q --setopt=exit_on_lock=True --refresh iscsi-initiator-utils nfs-utils fio cryptsetup")
 	assert.Equal(t, "systemctl enable --now iscsid", r.commands[2])
 }
 
@@ -237,10 +239,10 @@ func TestDNFNeedsRestartingShell(t *testing.T) {
 }
 
 func TestEnsureKernelModulesToleratesOnlyAnOptionalWireGuard(t *testing.T) {
-	h := &failingInstallHost{moduleHost{available: map[string]bool{"br_netfilter": true, "overlay": true, "iscsi_tcp": true}}}
+	h := &failingInstallHost{moduleHost{available: map[string]bool{"br_netfilter": true, "overlay": true, "iscsi_tcp": true, "dm_crypt": true}}}
 	require.NoError(t, ensureKernelModules(h, rhel10Host, true, true), "a failed install that only concerned wireguard must not stop a VXLAN server")
 
-	h = &failingInstallHost{moduleHost{available: map[string]bool{"overlay": true, "iscsi_tcp": true}}}
+	h = &failingInstallHost{moduleHost{available: map[string]bool{"overlay": true, "iscsi_tcp": true, "dm_crypt": true}}}
 	err := ensureKernelModules(h, rhel10Host, true, true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "br_netfilter")
@@ -257,4 +259,33 @@ func TestEnsureKernelModulesLeavesISCSIToLonghorn(t *testing.T) {
 	assert.ErrorContains(t, ensureKernelModules(h, rhel10Host, false, true), "iscsi_tcp", "Longhorn still needs it")
 
 	assert.Equal(t, []string{"br_netfilter", "overlay", "wireguard"}, rhel10Host.KernelModules(false))
+}
+
+func TestEnsureKernelModulesRefusesAHostWithoutDmCrypt(t *testing.T) {
+	h := &moduleHost{available: map[string]bool{"wireguard": true}}
+
+	err := ensureKernelModules(h, debianHost, false, true)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "dm_crypt")
+	assert.NotContains(t, strings.Join(h.commands, "\n"), "modules-load.d", "nothing is recorded for boot until every module loads")
+}
+
+// modprobe also succeeds for a module built into the kernel, so loading it
+// is the whole capability check. The module is listed for boot as well,
+// because host preparation does not run again after a reboot.
+func TestEnsureKernelModulesLoadsDmCryptAtBootForLonghorn(t *testing.T) {
+	h := &moduleHost{available: map[string]bool{"dm_crypt": true, "wireguard": true}}
+
+	require.NoError(t, ensureKernelModules(h, debianHost, false, true))
+
+	assert.Contains(t, h.commands, `printf '%s\n' dm_crypt > /etc/modules-load.d/kipper-storage.conf`)
+}
+
+func TestEnsureKernelModulesLeavesBootModulesAloneWithoutLonghorn(t *testing.T) {
+	h := &moduleHost{available: map[string]bool{"wireguard": true}}
+
+	require.NoError(t, ensureKernelModules(h, debianHost, false, false))
+
+	assert.NotContains(t, strings.Join(h.commands, "\n"), "modules-load.d")
 }

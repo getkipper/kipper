@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -97,19 +98,32 @@ func installStorageDependencies(client CommandRunner, host HostOS, afterPackages
 	return nil
 }
 
+// installStoragePackages installs missing storage packages. Restricting the
+// install command to missing packages avoids upgrading installed ones. If the
+// check reports neither "present" nor a recognized missing package, it falls
+// back to installing the full list.
 func installStoragePackages(client CommandRunner, host HostOS, out io.Writer) error {
 	pkgs := host.StoragePackages()
-	install := host.InstallPackagesCommand(true, pkgs...)
-	if install == "" {
+	if host.InstallPackagesCommand(true, pkgs...) == "" {
 		return fmt.Errorf("installing longhorn dependencies: kip cannot install packages on %s", host.ID)
 	}
-	present, err := client.Run(host.PackagesInstalledCommand(pkgs...))
+	check, err := client.Run(host.MissingPackagesCommand(pkgs...))
 	if err != nil {
 		return fmt.Errorf("checking longhorn dependencies: %w", err)
 	}
-	if strings.TrimSpace(present) == "present" {
+	if strings.TrimSpace(check) == "present" {
 		return nil
 	}
+	var missing []string
+	for _, line := range strings.Split(check, "\n") {
+		if p, ok := strings.CutPrefix(strings.TrimSpace(line), "MISSING:"); ok && slices.Contains(pkgs, p) {
+			missing = append(missing, p)
+		}
+	}
+	if len(missing) > 0 {
+		pkgs = missing
+	}
+	install := host.InstallPackagesCommand(true, pkgs...)
 	_, _ = fmt.Fprint(out, packageInstallNotice(pkgs))
 	if _, err := client.Run(install); err != nil {
 		return fmt.Errorf("installing longhorn dependencies: %w", err)

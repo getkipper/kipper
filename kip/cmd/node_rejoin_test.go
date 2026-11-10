@@ -59,10 +59,11 @@ func (h *fakeRejoinHost) StartAgent() error {
 }
 
 type rejoinTest struct {
-	ft     *fenceTest
-	boot   string
-	rejoin *nodeRejoin
-	host   *fakeRejoinHost
+	ft         *fenceTest
+	boot       string
+	rejoin     *nodeRejoin
+	host       *fakeRejoinHost
+	prepareErr error
 }
 
 func newRejoinTest(fence *config.NodeFence, bootNow string) *rejoinTest {
@@ -80,6 +81,10 @@ func newRejoinTest(fence *config.NodeFence, bootNow string) *rejoinTest {
 		Checks: func(string, installer.CommandRunner) error {
 			rt.ft.cluster.add("checks")
 			return nil
+		},
+		Prepare: func(installer.CommandRunner) error {
+			rt.ft.cluster.add("prepare")
+			return rt.prepareErr
 		},
 		Confirm: func(p string) (bool, error) {
 			rt.ft.asked = append(rt.ft.asked, p)
@@ -176,6 +181,38 @@ type stuckAgentHost struct{ *fakeRejoinHost }
 func (h *stuckAgentHost) StartAgent() error {
 	*h.log = append(*h.log, "start-agent")
 	return nil
+}
+
+func TestRejoinPreparesStorageBeforeLiftingTheFence(t *testing.T) {
+	rt := newRejoinTest(killallFence(), newBootID)
+	require.NoError(t, rt.run(rt.ft.record()))
+	prepare := index(rt.ft.log, "prepare")
+	require.True(t, prepare >= 0, "%q", rt.ft.log)
+	assert.True(t, index(rt.ft.log, "quiescent") < prepare, "%q", rt.ft.log)
+	assert.True(t, prepare < index(rt.ft.log, "remove-interlock"), "%q", rt.ft.log)
+
+	rt = newRejoinTest(killallFence(), newBootID)
+	rt.prepareErr = errors.New("cryptsetup is not installable")
+	require.ErrorContains(t, rt.run(rt.ft.record()), "cryptsetup is not installable")
+	assert.Equal(t, -1, index(rt.ft.log, "remove-interlock"), "a host that cannot be prepared stays fenced: %q", rt.ft.log)
+	assert.Equal(t, installer.NodeStateFenced, rt.ft.record().State)
+
+	rt = newRejoinTest(killallFence(), newBootID)
+	rt.ft.cluster.node.OutOfService = false
+	require.NoError(t, rt.run(rt.ft.record()))
+	prepare = index(rt.ft.log, "prepare")
+	assert.True(t, index(rt.ft.log, "cordon") < prepare && prepare < index(rt.ft.log, "checks"), "a resumed rejoin prepares the cordoned node: %q", rt.ft.log)
+
+	// A preparation failure must allow the rejoin to finish because fencing
+	// rejects a released worker and forced removal requires a reachable host
+	// to be held stopped.
+	rt = newRejoinTest(killallFence(), newBootID)
+	rt.ft.cluster.node.OutOfService = false
+	rt.prepareErr = errors.New("dm_crypt does not load")
+	require.NoError(t, rt.run(rt.ft.record()))
+	assert.Contains(t, rt.ft.out.String(), "dm_crypt does not load")
+	assert.Contains(t, rt.ft.out.String(), "kip node repair-host")
+	assert.Equal(t, installer.NodeStateReady, rt.ft.record().State)
 }
 
 func TestRejoinResumeAfterTheReleaseCordonsBeforeTheChecks(t *testing.T) {

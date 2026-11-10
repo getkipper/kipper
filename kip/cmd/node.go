@@ -51,7 +51,8 @@ whose agent certificates are missing or expired.
 
 For a worker fenced with 'kip node fence', kip rejoins it in a guarded order.
 It makes sure k3s is stopped and cannot start, reboots the host unless it
-has booted since the fence, then lifts the fence, runs the checks above and
+has booted since the fence, installs Longhorn's required storage packages and
+loads its kernel modules, then lifts the fence, runs the checks above and
 starts the services the fence stopped. A service whose copies are not known
 to be current starts only after you accept the older data, interactively
 or with --accept-stale-data. When a stopped service has a copy on another
