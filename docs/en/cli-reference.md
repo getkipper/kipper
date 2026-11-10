@@ -351,6 +351,26 @@ It lists each kept copy with its service, size, age and the reason it is kept, a
 | `--delete-unproven` | Deletes the named copy before its service passes the health check, for example a service you stopped or one that has been Ready on Longhorn for less than an hour. Requires `<service>` and waives only the health check. The wait for a backup or a day still applies unless `--now` is also passed. |
 | `--yes` | Skips the question. |
 
+## kip cluster volume-encryption key {#kip-cluster-volume-encryption-key}
+
+Saves or restores the key that encrypts this cluster's Longhorn volumes. Both commands hold the node lifecycle lease and need SSH access to the server, so they take `--ssh-key <path>`.
+
+### kip cluster volume-encryption key export {#kip-cluster-volume-encryption-key-export}
+
+```bash
+kip cluster volume-encryption key export --to <file> [--yes]
+```
+
+Saves the key to a new file with mode 0600, or with its folder's permissions on Windows, and records on the cluster that it was exported. The file holds the key alone, with no line break, so `cryptsetup --key-file <file>` reads it unchanged. You need it to recover volume data from replica files or disk images after the server is lost, and to restore the key if it is deleted from the cluster. Restoring a backup onto another cluster does not need it. Keep the file off the cluster, separate from copies of the server's disk, and protect it with the same care as the cluster's admin credentials. The command asks before it exports, or takes `--yes`. It refuses when the cluster has no volume encryption key, when the key's Secret is missing, malformed or does not match the key kip recorded, and while `kip cluster volume-encryption enable` has written a new key without recording it yet. It never overwrites an existing file.
+
+### kip cluster volume-encryption key import {#kip-cluster-volume-encryption-key-import}
+
+```bash
+kip cluster volume-encryption key import --from <file>
+```
+
+Restores the Secret that holds the key from an exported file. kip accepts only a file whose key matches the key it recorded for this cluster. On Linux and macOS it also rejects a file that grants any permissions to other users. On Windows, you are responsible for the file's permissions. kip writes the Secret when it is missing, malformed, lacks its backup exclusion label, holds another key or carries a copy of the key in a `kubectl.kubernetes.io/last-applied-configuration` annotation, which it removes. It leaves the Secret unchanged when its key, settings, backup exclusion label and annotations already meet these requirements. While `kip cluster volume-encryption enable` is replacing the key and has not recorded the new one yet, kip refuses to overwrite a Secret that holds anything else, even a malformed one.
+
 ## kip node add {#kip-node-add}
 
 A cluster starts with one server. `kip node add` joins workers that add CPU and memory for apps, functions, jobs and services. The server remains the only control plane and ingress node, so the cluster still depends on it for availability.
