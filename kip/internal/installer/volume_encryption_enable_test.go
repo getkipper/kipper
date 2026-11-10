@@ -3,6 +3,7 @@ package installer
 import (
 	"encoding/base64"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -332,14 +333,13 @@ func TestEstablishVolumeKeyChecksTheSecretAgainstAnExistingRecord(t *testing.T) 
 		secret map[string]any
 		want   string
 	}{
-		{"missing", enabling, nil, "kip cluster volume-encryption key import"},
+		{"missing after an export", ParseVolumeEncryptionRecord(map[string]string{"state": "on", "fingerprint": testVolumeKeyFP, "exported": "true"}), nil, "kip cluster volume-encryption key import"},
 		{"other key", enabling, keySecret(otherVolumeKey), "key export --to <saved>"},
 		{"unlabeled", on, func() map[string]any {
 			s := keySecret(testVolumeKey)
 			delete(s["metadata"].(map[string]any), "labels")
 			return s
 		}(), "does not hold the recorded key"},
-		{"replacing", ParseVolumeEncryptionRecord(map[string]string{"state": "enabling", "fingerprint": testVolumeKeyFP, "replacingKey": "true"}), keySecret(testVolumeKey), "replacing the volume encryption key"},
 		{"unknown state", ParseVolumeEncryptionRecord(map[string]string{"state": "off", "fingerprint": testVolumeKeyFP}), keySecret(testVolumeKey), "not in the form kip writes"},
 	}
 	for _, c := range cases {
@@ -373,4 +373,243 @@ func TestGenerateVolumeKeyCmdWritesTheKeyWithKipsSettings(t *testing.T) {
 	assert.Equal(t, create, again, "the command is the same on every call")
 	_, err = generateVolumeKeyCmd("42; reboot")
 	assert.Error(t, err)
+}
+
+func replacementServer(record map[string]string, secret map[string]any) *volumeKeyServer {
+	return &volumeKeyServer{record: record, secret: secret, generate: freshVolumeKey}
+}
+
+func replacementRecord(extra map[string]string) map[string]string {
+	rec := map[string]string{"state": "enabling", "fingerprint": testVolumeKeyFP, "startedAt": "2026-11-09T22:00:00Z", "exported": "false", "replacingKey": "false", "backupsChecked": "false"}
+	maps.Copy(rec, extra)
+	return rec
+}
+
+func establishFromRecord(t *testing.T, s *volumeKeyServer, opts enableKeyOptions) (VolumeEncryptionRecord, error) {
+	t.Helper()
+	rec := ParseVolumeEncryptionRecord(maps.Clone(s.record))
+	return establishVolumeKey(s, &rec, opts)
+}
+
+func TestEstablishVolumeKeyReplacesALostKeyNoVolumeUsesInThreeRecordedWrites(t *testing.T) {
+	empty := keySecret(testVolumeKey)
+	empty["data"].(map[string]any)["CRYPTO_KEY_VALUE"] = ""
+	for name, secret := range map[string]map[string]any{"missing": nil, "empty value": empty} {
+		for _, state := range []string{"enabling", "on"} {
+			s := replacementServer(replacementRecord(map[string]string{"state": state}), secret)
+			got, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+			require.NoError(t, err, name)
+			want := replacementRecord(map[string]string{"state": state, "fingerprint": freshVolumeKeyFP})
+			assert.Equal(t, want, s.record, name)
+			assert.Equal(t, ParseVolumeEncryptionRecord(want), got, name)
+
+			var order []string
+			for _, command := range s.commands {
+				switch {
+				case strings.Contains(command, `"replacingKey":"true"`):
+					order = append(order, "flag")
+				case strings.Contains(command, "/dev/urandom"):
+					order = append(order, "generate")
+				case strings.Contains(command, `"fingerprint":"`+freshVolumeKeyFP+`"`) && strings.Contains(command, `"replacingKey":"false"`):
+					order = append(order, "record")
+				}
+			}
+			assert.Equal(t, []string{"flag", "generate", "record"}, order, name)
+		}
+	}
+}
+
+func TestEstablishVolumeKeyKeepsALostKeyWhileItMayStillBeNeeded(t *testing.T) {
+	cases := []struct {
+		name   string
+		server *volumeKeyServer
+		want   string
+	}{
+		{"exported", replacementServer(replacementRecord(map[string]string{"exported": "true"}), nil), "key import --from <file>"},
+		{"encrypted volumes", func() *volumeKeyServer {
+			s := replacementServer(replacementRecord(nil), nil)
+			s.volumes = encryptedVolumes
+			return s
+		}(), "pvc-2 (no claim), shop/data-db-0"},
+		{"volumes unreadable", func() *volumeKeyServer {
+			s := replacementServer(replacementRecord(nil), nil)
+			s.failVolumes = true
+			return s
+		}(), "could not read the Longhorn volumes"},
+	}
+	for _, c := range cases {
+		before := maps.Clone(c.server.record)
+		_, err := establishFromRecord(t, c.server, enableKeyOptions{Now: enableNow})
+		require.Error(t, err, c.name)
+		assert.Contains(t, err.Error(), c.want, c.name)
+		assert.Equal(t, before, c.server.record, "%s: the record is unchanged", c.name)
+		assert.Nil(t, c.server.secret, c.name)
+	}
+}
+
+func TestEstablishVolumeKeyLeavesTheReplacementFlaggedWhenGenerationFails(t *testing.T) {
+	s := replacementServer(replacementRecord(nil), nil)
+	s.race = keySecret(otherVolumeKey)
+	_, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+	require.ErrorContains(t, err, "nothing was overwritten")
+	assert.Equal(t, replacementRecord(map[string]string{"replacingKey": "true"}), s.record)
+	live, err := readVolumeKeySecret(s)
+	require.NoError(t, err)
+	assert.Equal(t, otherVolumeKey, string(live.Value))
+}
+
+func TestEstablishVolumeKeyResumesAReplacementFromWhatTheSecretHolds(t *testing.T) {
+	flagged := map[string]string{"replacingKey": "true"}
+	wrongCipher := keySecret(freshVolumeKey)
+	wrongCipher["data"].(map[string]any)["CRYPTO_KEY_CIPHER"] = b64("aes-cbc")
+	cases := []struct {
+		name     string
+		secret   map[string]any
+		volumes  string
+		generate bool
+		want     string
+	}{
+		{"the new key", keySecret(freshVolumeKey), encryptedVolumes, false, freshVolumeKeyFP},
+		{"the new key with other settings", wrongCipher, encryptedVolumes, false, freshVolumeKeyFP},
+		{"the new key with a last-applied copy", withLastApplied(keySecret(freshVolumeKey)), "", false, freshVolumeKeyFP},
+		{"the recorded key back", keySecret(testVolumeKey), "", false, testVolumeKeyFP},
+		{"still missing", nil, "", true, freshVolumeKeyFP},
+	}
+	for _, c := range cases {
+		s := replacementServer(replacementRecord(flagged), c.secret)
+		s.volumes = c.volumes
+		got, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+		require.NoError(t, err, c.name)
+		want := replacementRecord(map[string]string{"fingerprint": c.want})
+		assert.Equal(t, want, s.record, c.name)
+		assert.Equal(t, ParseVolumeEncryptionRecord(want), got, c.name)
+		assert.Equal(t, c.generate, strings.Contains(strings.Join(s.commands, "\n"), "/dev/urandom"), c.name)
+		live, err := readVolumeKeySecret(s)
+		require.NoError(t, err, c.name)
+		assert.True(t, live.holds(live.Value), "%s: the Secret is as kip writes it", c.name)
+	}
+}
+
+func TestEstablishVolumeKeyForgetsAnExportOfTheKeyItReplaced(t *testing.T) {
+	s := replacementServer(replacementRecord(map[string]string{"replacingKey": "true", "exported": "true"}), keySecret(freshVolumeKey))
+	got, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+	require.NoError(t, err)
+	assert.False(t, got.Exported)
+	assert.Equal(t, "false", s.record["exported"])
+
+	s = replacementServer(replacementRecord(map[string]string{"replacingKey": "true", "exported": "true"}), keySecret(testVolumeKey))
+	got, err = establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+	require.NoError(t, err)
+	assert.True(t, got.Exported, "the recorded key back keeps its export")
+	assert.Equal(t, "true", s.record["exported"])
+}
+
+func TestEstablishVolumeKeyResumesAReplacementOnlyWhereNothingCanBeLost(t *testing.T) {
+	flagged := map[string]string{"replacingKey": "true"}
+	cases := []struct {
+		name      string
+		server    *volumeKeyServer
+		displaced string
+		want      string
+	}{
+		{"missing with encrypted volumes", func() *volumeKeyServer {
+			s := replacementServer(replacementRecord(flagged), nil)
+			s.volumes = encryptedVolumes
+			return s
+		}(), "", "encrypted volumes exist"},
+		{"missing after an export", replacementServer(replacementRecord(map[string]string{"replacingKey": "true", "exported": "true"}), nil), "", "key import --from <file>"},
+		{"another value without a saved copy", replacementServer(replacementRecord(flagged), keySecret("hunter2")), "", "'kip cluster volume-encryption enable --displaced <file>'"},
+		{"another value with a wrong copy", replacementServer(replacementRecord(flagged), keySecret("hunter2")), "hunter3", "does not hold what the Secret"},
+	}
+	for _, c := range cases {
+		opts := enableKeyOptions{Now: enableNow}
+		if c.displaced != "" {
+			opts.Displaced = keyFile(t, c.displaced, 0o600)
+		}
+		before := maps.Clone(c.server.record)
+		secret := c.server.secret
+		_, err := establishFromRecord(t, c.server, opts)
+		require.Error(t, err, c.name)
+		assert.Contains(t, err.Error(), c.want, c.name)
+		assert.Equal(t, before, c.server.record, c.name)
+		assert.Equal(t, secret, c.server.secret, c.name)
+	}
+
+	s := replacementServer(replacementRecord(flagged), keySecret("hunter2"))
+	s.volumes = encryptedVolumes
+	before, secret := maps.Clone(s.record), s.secret
+	_, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow, Displaced: keyFile(t, "hunter2", 0o600)})
+	require.Error(t, err, "a volume created during the replacement may need that value")
+	assert.Contains(t, err.Error(), "encrypted volumes exist")
+	assert.Equal(t, before, s.record)
+	assert.Equal(t, secret, s.secret)
+	assert.NotContains(t, strings.Join(s.commands, "\n"), "/dev/urandom")
+
+	s = replacementServer(replacementRecord(flagged), keySecret("hunter2"))
+	got, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow, Displaced: keyFile(t, "hunter2", 0o600)})
+	require.NoError(t, err, "with no encrypted volume, a saved copy lets kip replace another value")
+	assert.Equal(t, freshVolumeKeyFP, got.Fingerprint)
+	assert.False(t, got.ReplacingKey)
+}
+
+func TestEstablishVolumeKeyGeneratesNothingWhenTheReplacementCannotBeRecorded(t *testing.T) {
+	s := replacementServer(replacementRecord(nil), nil)
+	s.failPatchWith = `"replacingKey":"true"`
+	_, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+	require.ErrorContains(t, err, "Nothing else was changed")
+	assert.Equal(t, replacementRecord(nil), s.record)
+	assert.Nil(t, s.secret)
+	assert.NotContains(t, strings.Join(s.commands, "\n"), "/dev/urandom")
+}
+
+func TestEstablishVolumeKeyFinishesAReplacementInterruptedAfterTheKeyWasWritten(t *testing.T) {
+	s := replacementServer(replacementRecord(nil), nil)
+	s.failPatchWith = `"fingerprint":"` + freshVolumeKeyFP + `"`
+	_, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+	require.ErrorContains(t, err, "Run the command again to record it")
+	assert.Equal(t, replacementRecord(map[string]string{"replacingKey": "true"}), s.record, "the old fingerprint stays flagged")
+	live, err := readVolumeKeySecret(s)
+	require.NoError(t, err)
+	assert.Equal(t, freshVolumeKey, string(live.Value))
+
+	lost := &volumeKeyServer{record: maps.Clone(s.record), volumes: encryptedVolumes, generate: otherVolumeKey}
+	_, err = establishFromRecord(t, lost, enableKeyOptions{Now: enableNow})
+	require.ErrorContains(t, err, "encrypted volumes exist", "a volume may need the lost replacement key")
+	assert.Equal(t, s.record, lost.record)
+	assert.NotContains(t, strings.Join(lost.commands, "\n"), "/dev/urandom")
+
+	s.failPatchWith = ""
+	s.volumes = encryptedVolumes
+	s.commands = nil
+	got, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow, Confirm: refuseConfirm(t)})
+	require.NoError(t, err)
+	assert.Equal(t, freshVolumeKeyFP, got.Fingerprint)
+	assert.Equal(t, replacementRecord(map[string]string{"fingerprint": freshVolumeKeyFP}), s.record)
+	assert.NotContains(t, strings.Join(s.commands, "\n"), "/dev/urandom", "the written key is adopted")
+
+	s.commands, s.applied = nil, nil
+	again, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+	require.NoError(t, err)
+	assert.Equal(t, got, again)
+	assert.NotContains(t, strings.Join(s.commands, "\n"), "patch configmap", "a finished replacement writes nothing")
+	assert.Empty(t, s.applied)
+}
+
+func TestEstablishVolumeKeyResumesOverAnEmptyValueAtTheVersionItRead(t *testing.T) {
+	empty := keySecret(testVolumeKey)
+	empty["data"].(map[string]any)["CRYPTO_KEY_VALUE"] = ""
+	s := replacementServer(replacementRecord(map[string]string{"replacingKey": "true"}), empty)
+	got, err := establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+	require.NoError(t, err)
+	assert.Equal(t, freshVolumeKeyFP, got.Fingerprint)
+	assert.Contains(t, strings.Join(s.commands, "\n"), "awk -v rv=1 ")
+
+	s = replacementServer(replacementRecord(map[string]string{"replacingKey": "true"}), nil)
+	s.race = keySecret(otherVolumeKey)
+	_, err = establishFromRecord(t, s, enableKeyOptions{Now: enableNow})
+	require.ErrorContains(t, err, "nothing was overwritten")
+	assert.Equal(t, replacementRecord(map[string]string{"replacingKey": "true"}), s.record)
+	live, err := readVolumeKeySecret(s)
+	require.NoError(t, err)
+	assert.Equal(t, otherVolumeKey, string(live.Value))
 }

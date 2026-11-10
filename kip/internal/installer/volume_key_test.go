@@ -36,6 +36,8 @@ type volumeKeyServer struct {
 	failVolumes bool
 	generate    string
 	failRecord  bool
+
+	failPatchWith string
 	// overwrite replaces the Secret right after a successful write.
 	overwrite    map[string]any
 	recordLabels any
@@ -96,7 +98,7 @@ func (s *volumeKeyServer) Run(command string) (string, error) {
 	case strings.Contains(command, "/dev/urandom"):
 		return s.generateKey(command)
 	case strings.Contains(command, "patch configmap "+VolumeEncryptionConfigMap):
-		if s.failPatch {
+		if s.failPatch || (s.failPatchWith != "" && strings.Contains(command, s.failPatchWith)) {
 			return "", errors.New("patch failed")
 		}
 		var patch struct {
@@ -543,6 +545,33 @@ func TestImportVolumeKeyRefusesWhileTheReplacementKeyIsMissing(t *testing.T) {
 	changed, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
 	require.NoError(t, err)
 	assert.True(t, changed)
+}
+
+func TestImportVolumeKeyRefusesWhileTheReplacementSecretHoldsNoKey(t *testing.T) {
+	emptySecret := func() map[string]any { return keySecret("") }
+	noField := func() map[string]any {
+		secret := keySecret(testVolumeKey)
+		delete(secret["data"].(map[string]any), "CRYPTO_KEY_VALUE")
+		return secret
+	}
+	for name, secret := range map[string]func() map[string]any{"empty value": emptySecret, "no value field": noField} {
+		s := &volumeKeyServer{record: replacingRecord(), secret: secret(), volumes: "pvc-1\ttrue\tshop\tdata-db-0\t\tattached\n"}
+		_, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "encrypted volumes exist: shop/data-db-0", name)
+		assert.Empty(t, s.applied, name)
+
+		s = &volumeKeyServer{record: replacingRecord(), secret: secret(), failVolumes: true}
+		_, _, err = ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
+		require.Error(t, err, name)
+		assert.Contains(t, err.Error(), "could not read the Longhorn volumes", name)
+		assert.Empty(t, s.applied, name)
+
+		s = &volumeKeyServer{record: replacingRecord(), secret: secret(), volumes: "pvc-1\tfalse\tshop\tcache-0\t\tattached\n"}
+		changed, _, err := ImportVolumeKey(s, keyFile(t, testVolumeKey, 0o600), "")
+		require.NoError(t, err, name)
+		assert.True(t, changed, name)
+	}
 }
 
 func TestImportVolumeKeyRewritesASecretWhoseDataIsNotBase64(t *testing.T) {

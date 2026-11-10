@@ -267,24 +267,26 @@ func reportUnexportedKey(out io.Writer, rec installer.VolumeEncryptionRecord) {
 }
 
 // reportKeyReplacement describes the Secret during key replacement and returns
-// whether its absence blocks enable because a volume may use it or it was exported.
+// whether a missing key blocks enable because a volume may need it or the
+// recorded key was exported. A missing Secret or an absent or empty key value
+// counts as a missing key.
 func reportKeyReplacement(out io.Writer, name string, rec installer.VolumeEncryptionRecord, live installer.LiveVolumeKey, encrypted, unknown bool) bool {
 	switch {
 	case installer.CheckVolumeKey(live.Value) == nil && installer.VolumeKeyFingerprint(live.Value) == rec.Fingerprint:
 		say(out, "    ⚠  kip is replacing the volume encryption key, and the Secret %s holds the recorded key. Run 'kip cluster volume-encryption enable' to finish\n", name)
-	case live.Exists:
+	case len(live.Value) > 0:
 		say(out, "    ⚠  kip is replacing the volume encryption key: %s\n", installer.UnrecordedKeyAdvice(live))
 	case encrypted:
-		say(out, "    ✗  The Secret %s is missing while kip is replacing the volume encryption key, and encrypted volumes exist. kip cannot tell which key they need, and one created during the replacement may need the replacement key, which only that Secret held. kip leaves them alone. A copy of the replacement key, for example in a k3s etcd snapshot taken while it was live, can restore them: put it back in the Secret and run 'kip cluster volume-encryption enable', which records it. Until then enable stops in this state\n", name)
+		say(out, "    ✗  The Secret %s holds no key while kip is replacing the volume encryption key, and encrypted volumes exist. kip cannot tell which key they need. A volume created during replacement may need the replacement key, which was stored only in that Secret. kip leaves the volumes unchanged. To restore them, put a copy of the replacement key back in the Secret, for example from a k3s etcd snapshot taken while the key was live. Then run 'kip cluster volume-encryption enable' to record it. Until the key is restored, enable stops in this state\n", name)
 		return true
 	case unknown:
-		say(out, "    ✗  The Secret %s is missing while kip is replacing the volume encryption key, and kip could not read the Longhorn volumes to tell whether one used the missing key. 'kip cluster volume-encryption enable' stops until it can\n", name)
+		say(out, "    ✗  The Secret %s holds no key while kip is replacing the volume encryption key, and kip could not read the Longhorn volumes to tell whether one used the missing key. 'kip cluster volume-encryption enable' stops until kip can read the volumes\n", name)
 		return true
 	case rec.Exported:
-		say(out, "    ✗  The Secret %s is missing while kip is replacing the volume encryption key. Restore it with 'kip cluster volume-encryption key import --from <file>'\n", name)
+		say(out, "    ✗  The Secret %s holds no key while kip is replacing the volume encryption key. Restore it with 'kip cluster volume-encryption key import --from <file>'\n", name)
 		return true
 	default:
-		say(out, "    ⚠  The Secret %s is missing while kip is replacing the volume encryption key. No volume uses it, so 'kip cluster volume-encryption enable' creates a new one\n", name)
+		say(out, "    ⚠  The Secret %s holds no key while kip is replacing the volume encryption key. No volume uses it, so 'kip cluster volume-encryption enable' creates a new one\n", name)
 	}
 	return false
 }

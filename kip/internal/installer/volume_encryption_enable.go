@@ -175,15 +175,16 @@ func (r VolumeEncryptionRecord) data() map[string]string {
 
 // establishVolumeKey creates or adopts a key when rec is nil and records it
 // with state enabling and opts.Now as startedAt. With a record, it checks that
-// the Secret holds the recorded key. It returns the record for enabling encryption.
-// A nonempty value that is not adopted is replaced only when no encrypted volume
-// was found and opts.Displaced names a file holding a saved copy of that value.
-// Adopting a key while encrypted volumes exist requires opts.Confirm to succeed.
-// A nil callback means no terminal is available and prevents adoption in that case.
-// A key replacement already in progress returns an error.
+// the Secret holds the recorded key, replacing a lost one or finishing a
+// replacement as checkRecordedVolumeKey describes. It returns the record for
+// enabling encryption. Without a record, a nonempty value that is not adopted
+// is replaced only when no encrypted volume was found and opts.Displaced names
+// a file holding a saved copy of that value. Adoption without a record while
+// encrypted volumes exist requires opts.Confirm to succeed. A nil callback
+// indicates that no terminal is available and prevents adoption in that case.
 func establishVolumeKey(client CommandRunner, rec *VolumeEncryptionRecord, opts enableKeyOptions) (VolumeEncryptionRecord, error) {
 	if rec != nil {
-		return checkRecordedVolumeKey(client, *rec)
+		return checkRecordedVolumeKey(client, *rec, opts)
 	}
 	name := VolumeKeyNamespace + "/" + VolumeKeySecret
 	live, err := readVolumeKeySecret(client)
@@ -273,28 +274,116 @@ func confirmAdoption(live LiveVolumeKey, volumes []EncryptedVolume, confirm func
 		NodeRecordsNamespace, VolumeEncryptionConfigMap, VolumeKeyNamespace, VolumeKeySecret, VolumeKeyFingerprint(live.Value), len(volumes), plural(len(volumes), "volume exists", "volumes exist"), attached))
 }
 
-// checkRecordedVolumeKey returns rec when it is well formed, no key replacement
-// is in progress, and the Secret holds the recorded key with kip's settings and
-// backup protections. Otherwise, it returns an error with recovery instructions
-// when available.
-func checkRecordedVolumeKey(client CommandRunner, rec VolumeEncryptionRecord) (VolumeEncryptionRecord, error) {
+// checkRecordedVolumeKey returns rec when the Secret holds the recorded key
+// with kip's settings and backup protections. It returns an updated record
+// after replacing a lost key through replaceLostVolumeKey or finishing an
+// ongoing replacement through resumeKeyReplacement. It rejects malformed
+// records and returns recovery instructions with errors when available.
+func checkRecordedVolumeKey(client CommandRunner, rec VolumeEncryptionRecord, opts enableKeyOptions) (VolumeEncryptionRecord, error) {
 	name := VolumeKeyNamespace + "/" + VolumeKeySecret
-	switch {
-	case !rec.WellFormed():
+	if !rec.WellFormed() {
 		return VolumeEncryptionRecord{}, fmt.Errorf("ConfigMap %s/%s is not in the form kip writes, so kip leaves volume encryption as it is", NodeRecordsNamespace, VolumeEncryptionConfigMap)
-	case rec.ReplacingKey:
-		return VolumeEncryptionRecord{}, errors.New("kip is replacing the volume encryption key, which this version cannot finish. Nothing was changed")
 	}
 	live, err := readVolumeKeySecret(client)
 	if err != nil {
 		return VolumeEncryptionRecord{}, err
 	}
 	switch {
+	case rec.ReplacingKey:
+		return resumeKeyReplacement(client, rec, live, opts)
 	case !live.Exists || len(live.Value) == 0:
-		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key. %s", name, MissingKeyAdvice(rec))
+		return replaceLostVolumeKey(client, rec, live)
 	case live.Key == nil || !live.safe() || VolumeKeyFingerprint(live.Key) != rec.Fingerprint:
 		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s does not hold the recorded key (fingerprint %s) as kip writes it. %s", name, rec.Fingerprint, RestoreKeyAdvice(rec, live))
 	}
+	return rec, nil
+}
+
+// replaceLostVolumeKey replaces a recorded key when the Secret holds no key,
+// the record shows no export, and the volume list shows no encrypted volumes.
+// These checks protect volumes that may still need the lost key. It writes
+// the replacingKey flag, then the new key, then its fingerprint with the flag
+// cleared. Once the flag is written, a later failure leaves it set so
+// resumeKeyReplacement can finish the replacement.
+func replaceLostVolumeKey(client CommandRunner, rec VolumeEncryptionRecord, live LiveVolumeKey) (VolumeEncryptionRecord, error) {
+	name := VolumeKeyNamespace + "/" + VolumeKeySecret
+	if rec.Exported {
+		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key. Nothing was changed. %s", name, MissingKeyAdvice(rec))
+	}
+	volumes, err := encryptedLonghornVolumes(client)
+	if err != nil {
+		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key, and kip could not read the Longhorn volumes to tell whether one needs it (%w). Nothing was changed. Run the command again once the volumes can be read", name, err)
+	}
+	if len(volumes) > 0 {
+		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key, and encrypted volumes exist: %s. They need the recorded key (fingerprint %s), so kip creates no new one. Nothing was changed. Restore it with 'kip cluster volume-encryption key import --from <file>' if it was saved, or put it back from a k3s etcd snapshot taken while it was live", name, volumeNames(volumes), rec.Fingerprint)
+	}
+	if err := patchVolumeEncryptionRecord(client, map[string]string{"replacingKey": "true"}); err != nil {
+		return VolumeEncryptionRecord{}, fmt.Errorf("recording that kip is replacing the volume encryption key failed: %w. Nothing else was changed", err)
+	}
+	rec.ReplacingKey = true
+	fingerprint, err := generateVolumeKey(client, live)
+	if err != nil {
+		return VolumeEncryptionRecord{}, err
+	}
+	return finishKeyReplacement(client, rec, fingerprint)
+}
+
+// resumeKeyReplacement finishes a replacement recorded by replaceLostVolumeKey
+// using the Secret's current value. It adopts a valid key and repairs the
+// Secret's settings and backup protections if needed because volumes created
+// during replacement may need that key. A missing or empty value gets a new
+// key only when the record shows no export and the volume list shows no
+// encrypted volumes. Any other value is replaced only when opts.Displaced
+// names a file holding an exact copy and no encrypted volume exists.
+func resumeKeyReplacement(client CommandRunner, rec VolumeEncryptionRecord, live LiveVolumeKey, opts enableKeyOptions) (VolumeEncryptionRecord, error) {
+	name := VolumeKeyNamespace + "/" + VolumeKeySecret
+	var fingerprint string
+	var err error
+	switch {
+	case CheckVolumeKey(live.Value) == nil:
+		fingerprint, err = adoptVolumeKey(client, live)
+	case !live.Exists || len(live.Value) == 0:
+		if err := refuseWhileReplacementKeyMissing(client); err != nil {
+			return VolumeEncryptionRecord{}, err
+		}
+		if rec.Exported {
+			return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key while kip is replacing it, and the recorded key was exported. Nothing was changed. %s", name, MissingKeyAdvice(rec))
+		}
+		fingerprint, err = generateVolumeKey(client, live)
+	case opts.Displaced == "":
+		return VolumeEncryptionRecord{}, fmt.Errorf("%s. Nothing was changed", UnrecordedKeyAdvice(live))
+	default:
+		volumes, listErr := encryptedLonghornVolumes(client)
+		if listErr != nil {
+			return VolumeEncryptionRecord{}, fmt.Errorf("kip could not read the Longhorn volumes to tell whether one is encrypted (%w). Nothing was changed", listErr)
+		}
+		if len(volumes) > 0 {
+			return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds a value that is not a key kip writes, and encrypted volumes exist: %s. A volume created during the replacement may need that value, so kip leaves it in place. Nothing was changed. kip replaces such a value only when no encrypted volume exists", name, volumeNames(volumes))
+		}
+		if err := checkDisplaced(live, opts.Displaced, ""); err != nil {
+			return VolumeEncryptionRecord{}, err
+		}
+		fingerprint, err = generateVolumeKey(client, live)
+	}
+	if err != nil {
+		return VolumeEncryptionRecord{}, err
+	}
+	return finishKeyReplacement(client, rec, fingerprint)
+}
+
+// finishKeyReplacement records fingerprint and clears replacingKey in one
+// patch. A new fingerprint also clears exported, which described the old key.
+func finishKeyReplacement(client CommandRunner, rec VolumeEncryptionRecord, fingerprint string) (VolumeEncryptionRecord, error) {
+	fields := map[string]string{"fingerprint": fingerprint, "replacingKey": "false"}
+	if fingerprint != rec.Fingerprint {
+		fields["exported"] = "false"
+		rec.Exported = false
+	}
+	if err := patchVolumeEncryptionRecord(client, fields); err != nil {
+		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s/%s holds the key with fingerprint %s, but recording it failed: %w. Run the command again to record it", VolumeKeyNamespace, VolumeKeySecret, fingerprint, err)
+	}
+	rec.Fingerprint = fingerprint
+	rec.ReplacingKey = false
 	return rec, nil
 }
 

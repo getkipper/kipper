@@ -244,15 +244,14 @@ func VolumeKeySecretData(key []byte) map[string][]byte {
 	return data
 }
 
-// UnrecordedKeyAdvice explains why kip leaves an existing Secret alone while
-// enable is replacing the key, and how enable handles its contents. Callers must
-// first establish that replacement is in progress and the Secret holds an
-// unrecorded value. The text starts with a lowercase letter for use in errors.
+// UnrecordedKeyAdvice explains how enable handles an existing Secret during
+// key replacement and why it preserves a value that a volume may need. Callers
+// must first establish that replacement is in progress and the Secret holds a
+// nonempty unrecorded value. An empty value is treated as a missing key.
+// The text starts with a lowercase letter for use in errors.
 func UnrecordedKeyAdvice(live LiveVolumeKey) string {
 	name := VolumeKeyNamespace + "/" + VolumeKeySecret
 	switch {
-	case len(live.Value) == 0:
-		return fmt.Sprintf("the Secret %s holds no key value while kip is replacing the key. No volume can use an empty value, so 'kip cluster volume-encryption enable' replaces it", name)
 	case live.Key != nil:
 		return fmt.Sprintf("the Secret %s holds a new key that kip has not recorded yet. Run 'kip cluster volume-encryption enable' to finish recording it", name)
 	case CheckVolumeKey(live.Value) == nil:
@@ -465,15 +464,15 @@ func checkDisplaced(live LiveVolumeKey, displaced, path string) error {
 	return nil
 }
 
-// refuseWhileReplacementKeyMissing stops a write of the recorded key while
-// enable is replacing the key, the Secret is missing, and an encrypted volume
-// exists or the volumes cannot be read. Such a volume may need the replacement
-// key, which only the missing Secret held.
+// refuseWhileReplacementKeyMissing returns an error when encrypted volumes
+// exist or the volume list cannot be read. Callers must first establish that
+// key replacement is in progress and the Secret holds no key. An encrypted
+// volume may need the replacement key that was stored in the Secret.
 func refuseWhileReplacementKeyMissing(client CommandRunner) error {
 	name := VolumeKeyNamespace + "/" + VolumeKeySecret
 	volumes, err := encryptedLonghornVolumes(client)
 	if err != nil {
-		return fmt.Errorf("the Secret %s is missing while kip is replacing the volume encryption key, and kip could not read the Longhorn volumes to tell whether one needs the replacement key (%w). Nothing was changed", name, err)
+		return fmt.Errorf("the Secret %s holds no key while kip is replacing the volume encryption key, and kip could not read the Longhorn volumes to tell whether one needs the replacement key (%w). Nothing was changed", name, err)
 	}
 	if len(volumes) == 0 {
 		return nil
@@ -482,7 +481,7 @@ func refuseWhileReplacementKeyMissing(client CommandRunner) error {
 	for _, v := range volumes {
 		names = append(names, v.String())
 	}
-	return fmt.Errorf("the Secret %s is missing while kip is replacing the volume encryption key, and encrypted volumes exist: %s. kip cannot tell which key they need, and one created during the replacement may need the replacement key, which only that Secret held. Writing the recorded key would make the cluster look healthy while such a volume cannot attach, so nothing was changed. kip leaves the volumes alone. A copy of the replacement key, for example in a k3s etcd snapshot taken while it was live, can restore them: put it back in the Secret and run 'kip cluster volume-encryption enable', which records it", name, strings.Join(names, ", "))
+	return fmt.Errorf("the Secret %s holds no key while kip is replacing the volume encryption key, and encrypted volumes exist: %s. kip cannot tell which key these volumes need. A volume created during replacement may need the replacement key that was stored only in that Secret. Writing any other key would make the cluster look healthy while that volume still cannot attach, so nothing was changed. kip leaves the volumes unchanged. To restore them, put a copy of the replacement key back in the Secret, for example from a k3s etcd snapshot taken while the key was live. Then run 'kip cluster volume-encryption enable' to record it", name, strings.Join(names, ", "))
 }
 
 // ImportVolumeKey restores the cluster's key Secret from a file validated by
@@ -492,11 +491,15 @@ func refuseWhileReplacementKeyMissing(client CommandRunner) error {
 // It replaces another nonempty value only when displaced names a regular file
 // of at most 1 MiB containing exactly that value. On systems other than Windows,
 // that file must grant no group or other permissions. When there is no other
-// nonempty value, displaced is ignored. While enable is replacing the key and
-// the Secret is missing, it refuses when an encrypted
-// volume exists or the volumes cannot be read. The write is conditional on the
-// Secret it read, so a concurrent change makes it fail. It reads the Secret
-// back to verify the write. It returns false, an empty description and nil when
+// nonempty value, displaced is ignored.
+//
+// During key replacement, a missing Secret or an absent or empty key value
+// requires checking for encrypted volumes. Import fails if any exist or the
+// volume list cannot be read, because a volume may need the replacement key.
+// The write is conditional on the Secret it read, so a concurrent change makes
+// it fail. It reads the Secret back to verify the write.
+//
+// It returns false, an empty description and nil when
 // the Secret already matches. A true result means the write succeeded, even if
 // verification then fails. The description identifies any other nonempty value
 // replaced by a successful write and is empty otherwise.
@@ -524,7 +527,7 @@ func ImportVolumeKey(client CommandRunner, path, displaced string) (bool, string
 	}
 	replaced := ""
 	switch {
-	case rec.ReplacingKey && !live.Exists:
+	case rec.ReplacingKey && len(live.Value) == 0:
 		if err := refuseWhileReplacementKeyMissing(client); err != nil {
 			return false, "", err
 		}
