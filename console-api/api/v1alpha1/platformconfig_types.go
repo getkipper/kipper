@@ -33,6 +33,12 @@ type PlatformConfigSpec struct {
 	// +kubebuilder:validation:Enum=local;longhorn
 	Storage string `json:"storage,omitempty"`
 
+	// VolumeEncryption records whether new Longhorn volumes are encrypted.
+	// Omission leaves the choice unrecorded. Once set to on, it must remain on.
+	// +optional
+	// +kubebuilder:validation:Enum=off;on
+	VolumeEncryption string `json:"volumeEncryption,omitempty"`
+
 	// An omitted backup mode preserves Velero on legacy clusters.
 	// +optional
 	// +kubebuilder:validation:Enum=none;in-cluster;external
@@ -167,6 +173,7 @@ type ComponentStatus struct {
 // +kubebuilder:printcolumn:name="Profile",type=string,JSONPath=`.spec.profile`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="(has(oldSelf.spec) && has(oldSelf.spec.storage)) ? (has(self.spec) && has(self.spec.storage) && (self.spec.storage == oldSelf.spec.storage || (oldSelf.spec.storage == 'local' && self.spec.storage == 'longhorn'))) : (!has(self.spec) || !has(self.spec.storage) || self.spec.storage == 'longhorn')",message="spec.storage can change only from local to longhorn, which 'kip cluster storage longhorn' does. Any other change needs a new cluster and Cluster Migration."
+// +kubebuilder:validation:XValidation:rule="(has(oldSelf.spec) && has(oldSelf.spec.volumeEncryption) && oldSelf.spec.volumeEncryption == 'on') ? (has(self.spec) && has(self.spec.volumeEncryption) && self.spec.volumeEncryption == 'on') : true",message="spec.volumeEncryption cannot change once it is on"
 
 // PlatformConfig is the Schema for the platform configuration API. It controls
 // system component sizing and per-component enable/disable for Kipper's
