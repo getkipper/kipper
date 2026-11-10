@@ -26,11 +26,33 @@ func prepareHostForK3s(client CommandRunner, wireGuardOptional, longhorn bool) e
 	return writeK3sHostConfig(client, host)
 }
 
+// storageModulesConf is the boot-time module configuration for Longhorn.
+const storageModulesConf = "/etc/modules-load.d/kipper-storage.conf"
+
+// storageBootModules keeps encrypted-volume support available after a reboot.
+var storageBootModules = []string{"dm_crypt"}
+
 // ensureKernelModules installs missing modules for the running kernel where
 // a package is configured, and reports any required modules still unavailable.
 // Setting wireGuardOptional tolerates missing WireGuard support on existing
-// VXLAN servers. Setting longhorn requires the iSCSI module on RHEL hosts.
+// VXLAN servers. Setting longhorn requires iSCSI on RHEL hosts and dm_crypt on
+// every host. Once all required modules load, it writes dm_crypt to
+// storageModulesConf so it loads again at boot.
 func ensureKernelModules(client CommandRunner, host HostOS, wireGuardOptional, longhorn bool) error {
+	if err := loadKernelModules(client, host, wireGuardOptional, longhorn); err != nil {
+		return err
+	}
+	if !longhorn {
+		return nil
+	}
+	cmd := fmt.Sprintf("printf '%%s\\n' %s > %s", strings.Join(storageBootModules, " "), storageModulesConf)
+	if _, err := client.Run(cmd); err != nil {
+		return fmt.Errorf("listing %s to load at boot: %w", strings.Join(storageBootModules, ", "), err)
+	}
+	return nil
+}
+
+func loadKernelModules(client CommandRunner, host HostOS, wireGuardOptional, longhorn bool) error {
 	modules := host.KernelModules(longhorn)
 	if len(modules) == 0 {
 		return nil

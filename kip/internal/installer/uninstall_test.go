@@ -44,6 +44,14 @@ func TestUninstallHostSweepsTheNetworkChangeRecordAndTheLock(t *testing.T) {
 	assert.NotContains(t, swept, "/etc/kipper", "the firewall claim stays with the firewall the uninstall keeps")
 }
 
+func TestUninstallHostRemovesTheStorageModuleList(t *testing.T) {
+	host := &hostScript{}
+
+	require.NoError(t, UninstallHost(host))
+
+	assert.Contains(t, sweptPaths(t, host), storageModulesConf, "a reused host stops loading the storage modules at boot")
+}
+
 // stateScene is a host root with a populated /etc/kipper and stand-ins for
 // flock and systemctl, so the cleanup script runs against real files.
 type stateScene struct {

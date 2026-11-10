@@ -60,7 +60,7 @@ func TestHostConfigurationStatusCoversEveryHostSetting(t *testing.T) {
 		installer.StorageRestartsMachineAnnotation: id,
 	}}
 	older := k8s.NodeInfo{Name: "worker-1", OSImage: "Ubuntu 24.04.2 LTS", MachineID: id, Annotations: map[string]string{
-		installer.StorageRestartsVersionAnnotation: "1",
+		installer.StorageRestartsVersionAnnotation: "2",
 		installer.StorageRestartsMachineAnnotation: id,
 	}}
 
@@ -70,5 +70,6 @@ func TestHostConfigurationStatusCoversEveryHostSetting(t *testing.T) {
 	out = captureStdout(t, func() { reportStorageRestartCoverage([]k8s.NodeInfo{current, older}) })
 	assert.Contains(t, out, "worker-1 (configured with an older version)")
 	assert.Contains(t, out, "image cleanup")
+	assert.Contains(t, out, "encrypted volumes", "a node configured before cryptsetup and dm_crypt joined the settings needs the repair too")
 	assert.Contains(t, out, "kip node repair-host")
 }

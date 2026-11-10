@@ -11,11 +11,12 @@ import (
 // puts it after the distribution's own defaults, so it overrides them.
 const needrestartDropIn = "/etc/needrestart/conf.d/50-kipper-storage.conf"
 
-// StorageRestartConfigVersion identifies the needrestart, NFS client, and
-// kubelet image GC settings last applied to a node. Kubernetes node annotations
-// let operators find older configurations without connecting to each host.
-// Increment this version whenever any of these settings changes.
-const StorageRestartConfigVersion = "2"
+// StorageRestartConfigVersion identifies the needrestart, NFS client, kubelet
+// image GC and encrypted-volume package and module settings last applied to a
+// node. Kubernetes node annotations let operators find older configurations
+// without connecting to each host. Increment this version whenever any of
+// these settings changes.
+const StorageRestartConfigVersion = "3"
 
 // storageRestartUnits are the daemons whose restart takes a Longhorn volume
 // down with it.

@@ -45,6 +45,7 @@ type nodeRejoin struct {
 	Reconnect func() (rejoinHost, error)
 	// Checks runs the join's storage and node checks and uncordons the node.
 	Checks      func(node string, worker installer.CommandRunner) error
+	Prepare     func(worker installer.CommandRunner) error
 	Confirm     func(prompt string) (bool, error)
 	Interactive bool
 	AcceptStale bool
@@ -118,6 +119,9 @@ func clearsLeftoverInterlock(existing *installer.NodeRecord) bool {
 	return existing == nil || existing.Fence == nil
 }
 
+// run prepares storage while the worker is fenced or cordoned, then checks
+// the node and resumes eligible services. Preparation errors stop a fenced
+// rejoin and produce a warning if an earlier attempt already lifted the fence.
 func (r *nodeRejoin) run(rec installer.NodeRecord) error {
 	node, err := r.Cluster.Node(rec.Name)
 	if err != nil {
@@ -133,6 +137,9 @@ func (r *nodeRejoin) run(rec installer.NodeRecord) error {
 		if err := r.stopAndReboot(&rec); err != nil {
 			return err
 		}
+		if err := r.Prepare(r.Host.Runner()); err != nil {
+			return err
+		}
 		if err := r.release(rec); err != nil {
 			return err
 		}
@@ -142,6 +149,11 @@ func (r *nodeRejoin) run(rec installer.NodeRecord) error {
 		say(r.Out, "  ℹ  %s is no longer tainted out of service, so kip finishes its rejoin\n", rec.Name)
 		if err := r.Cluster.Cordon(rec.Name); err != nil {
 			return err
+		}
+		// Continue so the worker can finish rejoining. Fencing rejects a released
+		// worker, and forced removal requires a reachable host to be held stopped.
+		if err := r.Prepare(r.Host.Runner()); err != nil {
+			say(r.Out, "  ⚠  %v. The rejoin continues because the fence is already lifted. Fix the cause, then run 'kip node repair-host'\n", err)
 		}
 	}
 	say(r.Out, "  ...  Checking %s with a test pod\n", rec.Name)
@@ -421,6 +433,16 @@ func rejoinFenced(server, worker installer.CommandRunner, reconnect func() (inst
 			}
 			fmt.Printf("  ✔  DNS, server pod connectivity, Longhorn storage, registry and kubelet checks passed\n")
 			return installer.UncordonWorker(server, node)
+		},
+		Prepare: func(w installer.CommandRunner) error {
+			host, err := installer.DetectHostOS(w)
+			if err != nil {
+				return fmt.Errorf("reading the OS of %s: %w", rec.Host, err)
+			}
+			if err := installer.PrepareStorageHost(w, host, os.Stdout); err != nil {
+				return fmt.Errorf("preparing storage on %s: %w", rec.Host, err)
+			}
+			return nil
 		},
 		Confirm:     confirmInteractive,
 		Interactive: term.IsTerminal(int(os.Stdin.Fd())),

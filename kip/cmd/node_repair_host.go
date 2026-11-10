@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -35,6 +36,9 @@ retry if the active unit's start time still requires a restart.
 On Ubuntu or Debian, it then configures needrestart to defer storage-service
 restarts, protecting Longhorn volumes from disruptions after library updates.
 On other OS families, the command prints storage package update guidance.
+It then installs missing Longhorn host packages, including cryptsetup,
+loads the dm_crypt kernel module needed for encrypted volumes, and configures
+it to load at boot. The command stops if a node cannot load dm_crypt.
 On every distribution, it records the applied host configuration on each
 Kubernetes node object.
 
@@ -127,7 +131,9 @@ func repairHostOnNodes(records []installer.NodeRecord, server installer.Firewall
 // repairNodeHost turns off NFS directory delegations on one node, lowers its
 // kubelet image GC thresholds, and records the configuration on its Kubernetes
 // node through master. It defers storage-service restarts on hosts that use
-// needrestart and prints package update guidance on other OS families.
+// needrestart and prints package update guidance on other OS families. It also
+// installs missing Longhorn host packages and prepares kernel modules, including
+// dm_crypt for encrypted volumes and boot-time loading.
 // ApplyImageGC checks timestamps to decide whether k3s needs a restart.
 // If machineID is empty, it reads the ID from the node. If that read fails,
 // it leaves the configuration in place, prints a warning, and returns nil
@@ -160,6 +166,10 @@ func repairNodeHost(master, node installer.CommandRunner, nodeHost, machineID st
 		fmt.Printf("  ℹ  Kipper skips needrestart configuration on %s. Update storage packages\n", nodeHost)
 		fmt.Printf("     during planned downtime: their package scripts may restart iscsid.\n")
 	}
+	if err := installer.PrepareStorageHost(node, host, os.Stdout); err != nil {
+		return fmt.Errorf("preparing storage on %s: %w", nodeHost, err)
+	}
+	fmt.Printf("  ✔  Encrypted volume support installed and loaded\n")
 
 	if machineID == "" {
 		id, err := installer.ReadMachineID(node)
