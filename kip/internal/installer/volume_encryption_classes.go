@@ -183,6 +183,12 @@ func encryptedRenderGates(client CommandRunner, rec *VolumeEncryptionRecord) err
 		return fmt.Errorf("creating or updating the encrypted Longhorn storage classes is blocked. %s", strings.Join(blockers, ". "))
 	}
 
+	return shareManagerPinBound(client)
+}
+
+// shareManagerPinBound returns an error unless the share-manager pin policy
+// exists and its binding names it with the Deny action.
+func shareManagerPinBound(client CommandRunner) error {
 	out, err := client.Run(shareManagerPinPolicyQuery)
 	if err != nil {
 		return failedRead("reading ValidatingAdmissionPolicy "+shareManagerPinPolicyName, out, err)
