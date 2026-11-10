@@ -123,6 +123,12 @@ func writeNewKeyFile(flag, path string, key []byte) error {
 		_ = os.Remove(path)
 		return fmt.Errorf("%s: %w", flag, err)
 	}
+	// The key must be on disk before the caller records that it was saved.
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("%s: %w", flag, err)
+	}
 	return f.Close()
 }
 

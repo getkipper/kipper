@@ -37,6 +37,10 @@ regexes = [
   '''02026a371f24a488a86e654cada6e1c6''',
   '''a3f8b2c4d5e6f7890123456789abcdef''',
   '''9f2c1a7b40de''',
+  # Base64 prefixes of the byte runs 0x00 to 0x3f and 0x01 to 0x40, the volume key
+  # fixtures in the volume encryption tests.
+  '''AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8''',
+  '''AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA''',
 ]
 paths = [
   # A *.kipper.run hostname in the RFC 5737 range, matched as a generic key.
