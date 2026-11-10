@@ -219,6 +219,49 @@ func TestVerifyShareManagerPinRefusesWhenTheReplaceFails(t *testing.T) {
 	assert.Empty(t, c.probes)
 }
 
+func TestCheckBackupsForEncryptionPointsAtUpgradeOnceBackupsWereChecked(t *testing.T) {
+	c := pinFor(t)
+	c.schedules = scheduleList(scheduleBare)
+	c.record["backupsChecked"] = "true"
+	rec := VolumeEncryptionRecord{State: "enabling", Fingerprint: testVolumeKeyFP, BackupsChecked: true}
+	err := checkBackupsForEncryption(c, &rec)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "velero/hand-made")
+	assert.Contains(t, err.Error(), "Run 'kip upgrade', which rewrites the schedules kip installed")
+	assert.NotContains(t, err.Error(), "stops at")
+}
+
+func TestVerifyShareManagerPinNeverPointsAtUpgradeForAPolicyItJustApplied(t *testing.T) {
+	c := pinFor(t)
+	c.unpinnedAdmitted = true
+	err := verifyShareManagerPin(c)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "admitted")
+	assert.NotContains(t, err.Error(), "kip upgrade")
+	assert.Contains(t, err.Error(), "run this command again")
+}
+
+func TestVerifyShareManagerPinKeepsTheErrorWhenKubectlPrintsNothing(t *testing.T) {
+	c := pinFor(t)
+	c.drift = func(c *pinCluster) { c.livePolicy["failurePolicy"] = "Ignore" }
+	c.replaceErr = " "
+	err := verifyShareManagerPin(c)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "with the one kip ships failed: exit status 1")
+
+	c = pinFor(t)
+	c.unpinnedOut = ""
+	err = verifyShareManagerPin(c)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed for another reason: exit status 1")
+
+	c = pinFor(t)
+	c.pinnedRefused = " "
+	err = verifyShareManagerPin(c)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "could not start: exit status 1")
+}
+
 func TestVerifyShareManagerPinRefusesAPolicyThatDoesNotWork(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -302,7 +345,7 @@ func TestCheckBackupsForEncryptionRefusesBackupsThatCouldCopyShareManagers(t *te
 			c := pinFor(t)
 			c.schedules = scheduleList(scheduleExcluding, scheduleBare, scheduleOneBranch)
 			return c
-		}(), []string{"velero/hand-made, other/half", "longhorn.io/component NotIn (share-manager)"}},
+		}(), []string{"velero/hand-made, other/half", "longhorn.io/component NotIn (share-manager)", "Encryption is in progress", "'kip upgrade' stops at the Longhorn StorageClasses until enable has checked the backups"}},
 		{"schedules unreadable", func() *pinCluster { c := pinFor(t); c.schedulesErr = "connection refused"; return c }(), []string{"reading the Velero schedules"}},
 		{"schedules not JSON", func() *pinCluster { c := pinFor(t); c.schedules = "<html>"; return c }(), []string{"reading the Velero schedules"}},
 		{"backup running in another namespace", func() *pinCluster {
