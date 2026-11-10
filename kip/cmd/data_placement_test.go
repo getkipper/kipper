@@ -286,3 +286,31 @@ func TestServiceAddMasksTheNewPassword(t *testing.T) {
 	writeCreatedCredentials(&out, map[string]interface{}{"HOST": "cache", "PORT": "6379"})
 	assert.NotContains(t, out.String(), "--show-secrets", "a service without a password has nothing to reveal")
 }
+
+func TestTheUpgradePinRunsInsideTheNodeLease(t *testing.T) {
+	var out bytes.Buffer
+	server := &leaseServer{answer: leaseAcquired}
+	pinForUpgrade(&out, server)
+	var pin []string
+	for _, c := range server.commands {
+		if !strings.Contains(c, "get platformconfig") {
+			pin = append(pin, c)
+		}
+	}
+	require.NotEmpty(t, pin, "the empty server stops the pin at its first read, which is enough")
+	for _, c := range pin {
+		assert.Contains(t, c, "kipper-node-lifecycle.owner", "every pin command runs inside the lease")
+	}
+}
+
+func TestTheUpgradePinWarnsAndContinuesWhileAnotherRunHoldsTheLease(t *testing.T) {
+	var out bytes.Buffer
+	server := &leaseServer{answer: "kipper-node-lease-held kip node add 203.0.113.7"}
+	pinForUpgrade(&out, server)
+	assert.Contains(t, out.String(), "could not keep single-copy volumes on the server")
+	assert.Contains(t, out.String(), "running on this cluster (kip node add 203.0.113.7)")
+	assert.Contains(t, out.String(), "The upgrade continues")
+	for _, c := range server.commands {
+		assert.Contains(t, c, "get platformconfig", "only the storage mode is read without the lease")
+	}
+}

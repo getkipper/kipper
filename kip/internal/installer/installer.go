@@ -143,6 +143,35 @@ func previewAdoption(client CommandRunner, host string, audit FirewallAudit, mes
 	return p.Possible, p.Reason, p.Question(host), p.Fingerprint, err
 }
 
+// setUpLonghornStorage installs Longhorn, renders its storage classes and
+// records the host configuration inside the node lifecycle lease. This
+// serializes setup with other lease holders that change Longhorn or read the
+// volume encryption record. The lease is released before backup setup takes
+// its own. Host configuration recording failures are printed and allow
+// installation to continue.
+func setUpLonghornStorage(client CommandRunner, harden bool) error {
+	return WithNodeLease(client, "kip install", "Longhorn storage", func(c CommandRunner) error {
+		if err := InstallLonghornThen(c, hardenAfterStoragePackages(harden, c)); err != nil {
+			return err
+		}
+		// Record the host configuration now that the node exists.
+		machineID, err := ReadMachineID(c)
+		if err != nil {
+			fmt.Printf("       (could not record host configuration: %v)\n", err)
+			return nil
+		}
+		nodeName, err := NodeNameForMachine(c, machineID)
+		if err != nil {
+			fmt.Printf("       (could not record host configuration: %v)\n", err)
+			return nil
+		}
+		if err := StampStorageRestarts(c, nodeName, machineID); err != nil {
+			fmt.Printf("       (could not record host configuration: %v)\n", err)
+		}
+		return nil
+	})
+}
+
 // hardenAfterStoragePackages returns an optional hardening callback for services
 // installed after the initial host audit. Running it before Longhorn deployment
 // ensures hardening completes even if deployment fails.
@@ -764,24 +793,7 @@ func Run(opts Options) (*Result, error) {
 			if storageMode == StorageLocal {
 				return checkLocalPathStorage(client)
 			}
-			if err := InstallLonghornThen(client, hardenAfterStoragePackages(opts.Harden, client)); err != nil {
-				return err
-			}
-			// Record the host configuration now that the node exists.
-			machineID, err := ReadMachineID(client)
-			if err != nil {
-				fmt.Printf("       (could not record host configuration: %v)\n", err)
-				return nil
-			}
-			nodeName, err := NodeNameForMachine(client, machineID)
-			if err != nil {
-				fmt.Printf("       (could not record host configuration: %v)\n", err)
-				return nil
-			}
-			if err := StampStorageRestarts(client, nodeName, machineID); err != nil {
-				fmt.Printf("       (could not record host configuration: %v)\n", err)
-			}
-			return nil
+			return setUpLonghornStorage(client, opts.Harden)
 		}},
 		{"Installing KEDA autoscaler", func() error {
 			return InstallKEDA(client, effectivePlatform.Profile)
