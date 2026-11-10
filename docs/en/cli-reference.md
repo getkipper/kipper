@@ -371,7 +371,7 @@ kip cluster volume-encryption key export --to <file> [--yes]
 
 Saves the key to a new file with mode 0600, or with its folder's permissions on Windows, and records the export on the cluster when the saved value matches the recorded key. The file holds the key alone, with no line break, so `cryptsetup --key-file <file>` reads it unchanged. You need it to recover volume data from replica files or disk images after the server is lost, and to restore the key if it is deleted from the cluster. Restoring a backup onto another cluster does not need it. Keep the file off the cluster, separate from copies of the server's disk, and protect it with the same care as the cluster's admin credentials. The command asks before it exports, or takes `--yes`.
 
-kip saves exactly what the key's Secret holds. When that is not the key kip recorded, for example a key changed by hand, the confirmation and success message say so, and the recorded key's export status stays unchanged. `key import --displaced` requires this saved copy before replacing that value. The command refuses when the cluster has no volume encryption key or the Secret is missing or empty. It never overwrites an existing file.
+kip saves exactly what the key's Secret holds. When that is not the key kip recorded, for example a key changed by hand, the confirmation and success message say so, and the recorded key's export status stays unchanged. `key import --displaced` requires this saved copy before replacing that value. kip saves the value the same way when it has no record of a key. The command refuses when the Secret is missing or empty, and it never overwrites an existing file.
 
 ### kip cluster volume-encryption key import {#kip-cluster-volume-encryption-key-import}
 

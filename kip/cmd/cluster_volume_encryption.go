@@ -38,9 +38,9 @@ kip saves exactly what the key's Secret holds. When that is not the key kip
 recorded, for example a key changed by hand, kip says so before saving it and
 leaves the recorded key's export status unchanged. 'key import --displaced'
 and 'enable --displaced' require this saved copy before replacing the value
-because a volume may have been created with it. kip refuses when the cluster
-has no volume encryption key or the Secret is missing or empty. It never
-overwrites an existing file.`,
+because a volume may have been created with it. kip saves the value the same
+way when it has no record of a key. It refuses when the Secret is missing or
+empty, and it never overwrites an existing file.`,
 	Args: cobra.NoArgs,
 	RunE: runClusterVolumeEncryptionKeyExport,
 }

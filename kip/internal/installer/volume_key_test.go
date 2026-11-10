@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -32,8 +34,43 @@ type volumeKeyServer struct {
 	race        map[string]any
 	volumes     string
 	failVolumes bool
-	applied     []string
-	commands    []string
+	generate    string
+	failRecord  bool
+	// overwrite replaces the Secret right after a successful write.
+	overwrite    map[string]any
+	recordLabels any
+	applied      []string
+	commands     []string
+}
+
+var generatedRV = regexp.MustCompile(`awk -v rv=([0-9]+) `)
+
+// generateKey models generateVolumeKeyCmd: create when the command creates,
+// replace at the injected resource version otherwise.
+func (s *volumeKeyServer) generateKey(command string) (string, error) {
+	if s.race != nil {
+		s.secret, s.race = s.race, nil
+	}
+	rv := ""
+	if m := generatedRV.FindStringSubmatch(command); m != nil {
+		rv = m[1]
+	}
+	switch {
+	case strings.Contains(command, "| kubectl create -f -") && rv == "":
+		if s.secret != nil {
+			return "", errors.New("AlreadyExists")
+		}
+	case strings.Contains(command, "| kubectl replace -f -") && rv != "":
+		if s.secret == nil || rv != resourceVersion(s.secret) {
+			return "", errors.New("Conflict")
+		}
+	default:
+		return "", errors.New("unexpected command: " + command)
+	}
+	next := keySecret(s.generate)
+	next["metadata"].(map[string]any)["resourceVersion"] = resourceVersion(s.secret) + "1"
+	s.secret = next
+	return "", nil
 }
 
 func (s *volumeKeyServer) Run(command string) (string, error) {
@@ -56,11 +93,21 @@ func (s *volumeKeyServer) Run(command string) (string, error) {
 			return "", errors.New("connection refused")
 		}
 		return s.volumes, nil
+	case strings.Contains(command, "/dev/urandom"):
+		return s.generateKey(command)
 	case strings.Contains(command, "patch configmap "+VolumeEncryptionConfigMap):
 		if s.failPatch {
 			return "", errors.New("patch failed")
 		}
-		s.record["exported"] = "true"
+		var patch struct {
+			Data map[string]string `json:"data"`
+		}
+		start := strings.Index(command, "-p '") + len("-p '")
+		end := strings.LastIndex(command, "'")
+		if err := json.Unmarshal([]byte(command[start:end]), &patch); err != nil {
+			return "", err
+		}
+		maps.Copy(s.record, patch.Data)
 		return "", nil
 	}
 	return "", errors.New("unexpected command: " + command)
@@ -78,6 +125,17 @@ func (s *volumeKeyServer) RunStdin(command string, stdin io.Reader) (string, err
 	}
 	var obj map[string]any
 	_ = json.Unmarshal(body, &obj)
+	if obj["kind"] == "ConfigMap" {
+		if s.failRecord || s.record != nil || command != "kubectl create -f - >/dev/null" {
+			return "", errors.New("AlreadyExists")
+		}
+		s.record = map[string]string{}
+		for k, v := range obj["data"].(map[string]any) {
+			s.record[k] = v.(string)
+		}
+		s.recordLabels = obj["metadata"].(map[string]any)["labels"]
+		return "", nil
+	}
 	switch {
 	case strings.Contains(command, "kubectl create -f -"):
 		if s.secret != nil {
@@ -96,6 +154,9 @@ func (s *volumeKeyServer) RunStdin(command string, stdin io.Reader) (string, err
 	if !s.keepSecret {
 		obj["metadata"].(map[string]any)["resourceVersion"] = resourceVersion(s.secret) + "1"
 		s.secret = obj
+	}
+	if s.overwrite != nil {
+		s.secret, s.overwrite = s.overwrite, nil
 	}
 	return "", nil
 }
@@ -193,8 +254,9 @@ func TestExportVolumeKeyRefusesWithoutWritingAnything(t *testing.T) {
 		confirm error
 		want    string
 	}{
-		{"no record", &volumeKeyServer{secret: keySecret(testVolumeKey)}, "", nil, "no volume encryption key"},
-		{"no fingerprint", &volumeKeyServer{record: map[string]string{"state": "enabling"}, secret: keySecret(testVolumeKey)}, "", nil, "no volume encryption key"},
+		{"no record", &volumeKeyServer{}, "", nil, "no volume encryption key"},
+		{"no record, no key value", &volumeKeyServer{secret: empty}, "", nil, "no volume encryption key"},
+		{"no fingerprint", &volumeKeyServer{record: map[string]string{"state": "enabling"}}, "", nil, "no volume encryption key"},
 		{"secret missing", &volumeKeyServer{record: onRecord()}, "", nil, "is missing"},
 		{"record in an unknown state", &volumeKeyServer{record: map[string]string{"state": "off", "fingerprint": testVolumeKeyFP}, secret: keySecret(testVolumeKey)}, "", nil, "is not in the form kip writes"},
 		{"no key value", &volumeKeyServer{record: onRecord(), secret: empty}, "", nil, "holds no key value"},
@@ -220,6 +282,27 @@ func TestExportVolumeKeyRefusesWithoutWritingAnything(t *testing.T) {
 				assert.Empty(t, c.server.record["exported"])
 			}
 		})
+	}
+}
+
+func TestExportVolumeKeySavesTheValueOfASecretKipHasNoRecordOf(t *testing.T) {
+	for name, s := range map[string]*volumeKeyServer{
+		"no record":      {secret: keySecret("hunter2")},
+		"no fingerprint": {record: map[string]string{"state": "enabling"}, secret: keySecret("hunter2")},
+	} {
+		path := filepath.Join(t.TempDir(), "saved")
+		var note string
+		recorded, err := ExportVolumeKey(s, path, func(n string) error {
+			note = n
+			return nil
+		})
+		require.NoError(t, err, name)
+		assert.False(t, recorded, name)
+		saved, err := os.ReadFile(path)
+		require.NoError(t, err, name)
+		assert.Equal(t, "hunter2", string(saved), name)
+		assert.Contains(t, note, "kip has no record of a volume encryption key", name)
+		assert.NotContains(t, strings.Join(s.commands, "\n"), "patch configmap", name)
 	}
 }
 
