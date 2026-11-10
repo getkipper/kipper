@@ -51,7 +51,7 @@ func TestEnablePreconditionsPassOnAReadyClusterWithNothingInFlight(t *testing.T)
 		"nothing pending": {readyCluster: healthyReadyCluster()},
 		"other classes and finished backups": {readyCluster: healthyReadyCluster(),
 			pending: "shop/cache-0\tlocal-path\n",
-			backups: "daily-1\tCompleted\ndaily-2\tPartiallyFailed\ndaily-3\tFailed\ndaily-4\tFailedValidation\ndaily-5\tDeleting\n"},
+			backups: "velero/daily-1\tCompleted\nvelero/daily-2\tPartiallyFailed\nvelero/daily-3\tFailed\nvelero/daily-4\tFailedValidation\nvelero/daily-5\tDeleting\n"},
 		"no Velero": {readyCluster: healthyReadyCluster(), failBackups: true,
 			backupsOut: `error: the server doesn't have a resource type "backups"`},
 	} {
@@ -71,8 +71,8 @@ func TestEnablePreconditionsRefuseWhatEnableCannotRunPast(t *testing.T) {
 		{"pending single", &preconditionCluster{readyCluster: healthyReadyCluster(), pending: "shop/data-0\tlonghorn-single\n"}, []string{"shop/data-0 is Pending"}},
 		{"pending replicated", &preconditionCluster{readyCluster: healthyReadyCluster(), pending: "shop/data-0\tlonghorn-replicated\nshop/data-1\tlonghorn-single\n"}, []string{"shop/data-0, shop/data-1 are Pending"}},
 		{"pending unreadable", &preconditionCluster{readyCluster: healthyReadyCluster(), failPending: true}, []string{"reading the Pending volume claims"}},
-		{"backup running", &preconditionCluster{readyCluster: healthyReadyCluster(), backups: "daily-1\tCompleted\ndaily-2\tInProgress\n"}, []string{"backup has not finished: daily-2"}},
-		{"backup not picked up", &preconditionCluster{readyCluster: healthyReadyCluster(), backups: "manual-1\t\n"}, []string{"manual-1"}},
+		{"backup running", &preconditionCluster{readyCluster: healthyReadyCluster(), backups: "velero/daily-1\tCompleted\nother/daily-2\tInProgress\n"}, []string{"backup has not finished: other/daily-2"}},
+		{"backup not picked up", &preconditionCluster{readyCluster: healthyReadyCluster(), backups: "velero/manual-1\t\n"}, []string{"velero/manual-1"}},
 		{"backups unreadable", &preconditionCluster{readyCluster: healthyReadyCluster(), failBackups: true, backupsOut: "connection refused"}, []string{"reading the Velero backups"}},
 	}
 	for _, c := range cases {

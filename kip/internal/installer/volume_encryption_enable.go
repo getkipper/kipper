@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
 
+	"sigs.k8s.io/yaml"
+
 	"github.com/getkipper/kipper/controller/pkg/backupscope"
 	"github.com/getkipper/kipper/controller/pkg/platform"
 )
 
-const unfinishedBackupsQuery = `kubectl -n velero get backups.velero.io --request-timeout=30s -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.phase}{"\n"}{end}'`
+const unfinishedBackupsQuery = `kubectl get backups.velero.io -A --request-timeout=30s -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\t"}{.status.phase}{"\n"}{end}'`
 
 var resourceVersionPattern = regexp.MustCompile(`^[0-9]+$`)
 
@@ -42,6 +45,13 @@ func enablePreconditions(client CommandRunner) error {
 	if len(pending) > 0 {
 		return fmt.Errorf("%s %s on a Longhorn StorageClass that kip replaces with an encrypted one. Wait until %s bound, or delete %s, then run this command again", strings.Join(pending, ", "), plural(len(pending), "is Pending", "are Pending"), plural(len(pending), "it is", "they are"), plural(len(pending), "it", "them"))
 	}
+	return refuseUnfinishedBackups(client)
+}
+
+// refuseUnfinishedBackups returns an error naming every Velero Backup that may
+// still write data, across all namespaces. A missing Velero backup resource
+// passes the check. Other read failures return an error.
+func refuseUnfinishedBackups(client CommandRunner) error {
 	out, err := client.Run(unfinishedBackupsQuery)
 	if err != nil {
 		if strings.Contains(out, "doesn't have a resource type") {
@@ -393,4 +403,211 @@ func volumeNames(volumes []EncryptedVolume) string {
 		names = append(names, v.String())
 	}
 	return strings.Join(names, ", ")
+}
+
+const (
+	shareManagerPinProbeName = "kipper-share-manager-pin-probe"
+	backupSchedulesQuery     = `kubectl get schedules.velero.io -A --request-timeout=30s -o json`
+	shareManagerPinProbeCmd  = "kubectl create --dry-run=server --request-timeout=30s -f - 2>&1"
+)
+
+// shareManagerPinProbe returns JSON for a pod that matches the encrypted Longhorn
+// share-manager policy, selecting a server node when pinned. The caller submits
+// it as a server-side dry run, so its placeholder image is never pulled.
+func shareManagerPinProbe(pinned bool) []byte {
+	spec := map[string]any{
+		"containers": []any{map[string]any{
+			"name":  "probe",
+			"image": "registry.invalid/probe",
+			"env":   []any{map[string]any{"name": "ENCRYPTED", "value": "True"}},
+		}},
+	}
+	if pinned {
+		spec["nodeSelector"] = map[string]string{"node-role.kubernetes.io/control-plane": "true"}
+	}
+	b, _ := json.Marshal(map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata": map[string]any{
+			"name":      shareManagerPinProbeName,
+			"namespace": "longhorn-system",
+			"labels":    map[string]string{"longhorn.io/component": "share-manager"},
+		},
+		"spec": spec,
+	})
+	return b
+}
+
+// verifyShareManagerPin applies kip's admission policies and checks the live
+// share-manager pin policy and binding against the shipped manifest. Apply can
+// preserve added fields, such as a match condition, so a mismatch triggers
+// replacement of both resources and another check. Two server-side dry runs
+// then check enforcement: the pin must deny an encrypted share manager without
+// a server node selector and admit one with it. Requiring admission of the
+// pinned pod also catches policies that deny every pod.
+func verifyShareManagerPin(client CommandRunner) error {
+	if err := InstallAdmissionPolicies(client); err != nil {
+		return err
+	}
+	drifted, err := shareManagerPinDrift(client)
+	if err != nil {
+		return err
+	}
+	if drifted != "" {
+		data, err := admissionPolicies.ReadFile("policies/" + shareManagerPinPolicyName + ".yaml")
+		if err != nil {
+			return fmt.Errorf("reading the embedded share-manager pin policy: %w", err)
+		}
+		if out, err := client.RunStdin("kubectl replace --save-config --request-timeout=30s -f - 2>&1", bytes.NewReader(data)); err != nil {
+			return fmt.Errorf("replacing ValidatingAdmissionPolicy %s with the one kip ships failed: %s", shareManagerPinPolicyName, strings.TrimSpace(out))
+		}
+		if drifted, err = shareManagerPinDrift(client); err != nil {
+			return err
+		}
+		if drifted != "" {
+			return fmt.Errorf("the live %s %s differs from the one kip ships, so it may allow encrypted share managers to run outside the server nodes. Check whether something is changing it before running this command again", drifted, shareManagerPinPolicyName)
+		}
+	}
+	out, err := client.RunStdin(shareManagerPinProbeCmd, bytes.NewReader(shareManagerPinProbe(false)))
+	switch {
+	case err == nil:
+		return fmt.Errorf("the API server admitted an encrypted share-manager pod that selects no server node, so ValidatingAdmissionPolicy %s is not enforcing the server node requirement. Run 'kip upgrade' to restore it, then run this command again", shareManagerPinPolicyName)
+	case !policyDenial(shareManagerPinPolicyName).MatchString(out):
+		return fmt.Errorf("checking ValidatingAdmissionPolicy %s with a dry run failed for another reason: %s", shareManagerPinPolicyName, strings.TrimSpace(out))
+	}
+	if out, err := client.RunStdin(shareManagerPinProbeCmd, bytes.NewReader(shareManagerPinProbe(true))); err != nil {
+		return fmt.Errorf("the API server refused a share-manager pod that selects a server node, so encrypted shared volumes could not start: %s", strings.TrimSpace(out))
+	}
+	return nil
+}
+
+// checkBackupsForEncryption requires every Velero Schedule across all namespaces
+// to exclude share-manager pods through the NotIn requirement recognized by
+// backupscope.ExcludesShareManagers, in every branch of a nonempty
+// orLabelSelectors or otherwise in labelSelector. It also requires all Backups
+// to be finished.
+// It repeats these checks on every call, then persists backupsChecked and sets
+// rec.BackupsChecked if it was false. Missing Velero resources pass the checks.
+func checkBackupsForEncryption(client CommandRunner, rec *VolumeEncryptionRecord) error {
+	out, err := client.Run(backupSchedulesQuery)
+	if err != nil && !strings.Contains(out, "doesn't have a resource type") {
+		return fmt.Errorf("reading the Velero schedules: %w", err)
+	}
+	if err == nil {
+		var list struct {
+			Items []struct {
+				Metadata struct {
+					Namespace string `json:"namespace"`
+					Name      string `json:"name"`
+				} `json:"metadata"`
+				Spec struct {
+					Template map[string]any `json:"template"`
+				} `json:"spec"`
+			} `json:"items"`
+		}
+		if json.Unmarshal([]byte(kubectlPayload(out)), &list) != nil {
+			return errors.New("reading the Velero schedules: kubectl did not return a list")
+		}
+		var missing []string
+		for _, item := range list.Items {
+			if !scheduleExcludesShareManagers(item.Spec.Template) {
+				missing = append(missing, item.Metadata.Namespace+"/"+item.Metadata.Name)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("the Velero %s %s not exclude Longhorn share-manager pods: %s. Run 'kip upgrade', which rewrites the schedules kip installed, and add the label selector requirement longhorn.io/component NotIn (share-manager) to the template of any schedule kip did not create. Then run this command again", plural(len(missing), "schedule", "schedules"), plural(len(missing), "does", "do"), strings.Join(missing, ", "))
+		}
+	}
+	if err := refuseUnfinishedBackups(client); err != nil {
+		return err
+	}
+	if !rec.BackupsChecked {
+		if err := patchVolumeEncryptionRecord(client, map[string]string{"backupsChecked": "true"}); err != nil {
+			return fmt.Errorf("recording the backup check failed: %w", err)
+		}
+		rec.BackupsChecked = true
+	}
+	return nil
+}
+
+// scheduleExcludesShareManagers reports whether a Schedule template's selector
+// contains the NotIn exclusion recognized by backupscope.ExcludesShareManagers.
+// Every branch of a nonempty orLabelSelectors must contain it. Otherwise,
+// labelSelector must contain it.
+func scheduleExcludesShareManagers(template map[string]any) bool {
+	if branches, ok := template["orLabelSelectors"].([]any); ok && len(branches) > 0 {
+		for _, b := range branches {
+			selector, _ := b.(map[string]any)
+			if !backupscope.ExcludesShareManagers(selector) {
+				return false
+			}
+		}
+		return true
+	}
+	selector, _ := template["labelSelector"].(map[string]any)
+	return backupscope.ExcludesShareManagers(selector)
+}
+
+// shareManagerPinDrift reads the live share-manager pin policy and binding and
+// returns the kind of the first one whose spec differs from the shipped
+// manifest after addServerDefaults fills in omitted defaults, or "" when both
+// match. The policy is checked before the binding. Every other spec difference,
+// including excluded resources or a narrower selector, counts as drift.
+// Read or decoding failures return an error.
+func shareManagerPinDrift(client CommandRunner) (string, error) {
+	data, err := admissionPolicies.ReadFile("policies/" + shareManagerPinPolicyName + ".yaml")
+	if err != nil {
+		return "", fmt.Errorf("reading the embedded share-manager pin policy: %w", err)
+	}
+	expected := map[string]map[string]any{}
+	for _, doc := range strings.Split(string(data), "\n---\n") {
+		var obj map[string]any
+		if err := yaml.Unmarshal([]byte(doc), &obj); err != nil {
+			return "", fmt.Errorf("reading the embedded share-manager pin policy: %w", err)
+		}
+		kind, _ := obj["kind"].(string)
+		spec, _ := obj["spec"].(map[string]any)
+		if kind == "ValidatingAdmissionPolicy" && spec != nil {
+			addServerDefaults(spec)
+		}
+		expected[strings.ToLower(kind)] = spec
+	}
+	for _, kind := range []string{"validatingadmissionpolicy", "validatingadmissionpolicybinding"} {
+		want := expected[kind]
+		out, err := client.Run("kubectl get " + kind + " " + shareManagerPinPolicyName + " --request-timeout=30s -o json")
+		if err != nil {
+			return "", fmt.Errorf("reading %s %s: %w", kind, shareManagerPinPolicyName, err)
+		}
+		var live struct {
+			Spec map[string]any `json:"spec"`
+		}
+		if want == nil || json.Unmarshal([]byte(kubectlPayload(out)), &live) != nil {
+			return "", fmt.Errorf("reading %s %s: kip could not compare it with the policy it ships", kind, shareManagerPinPolicyName)
+		}
+		if !reflect.DeepEqual(live.Spec, want) {
+			return kind, nil
+		}
+	}
+	return "", nil
+}
+
+// addServerDefaults fills in omitted matchConstraints.matchPolicy and resource
+// rule scope values in the shipped policy spec with the API server defaults,
+// Equivalent and *, so defaulting alone does not count as drift.
+func addServerDefaults(spec map[string]any) {
+	constraints, ok := spec["matchConstraints"].(map[string]any)
+	if !ok {
+		return
+	}
+	if _, set := constraints["matchPolicy"]; !set {
+		constraints["matchPolicy"] = "Equivalent"
+	}
+	rules, _ := constraints["resourceRules"].([]any)
+	for _, r := range rules {
+		if rule, ok := r.(map[string]any); ok {
+			if _, set := rule["scope"]; !set {
+				rule["scope"] = "*"
+			}
+		}
+	}
 }
