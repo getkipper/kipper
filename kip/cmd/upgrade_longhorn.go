@@ -577,29 +577,10 @@ func (s longhornStep) apply(components []installer.SystemComponent) []installer.
 			run, purpose = s.Upgrade.Apply, installer.LonghornUpgradeCommand
 		}
 		components[i].Apply = func(client installer.CommandRunner) error {
-			return withNodeLease(client, purpose, run)
+			return installer.WithNodeLease(client, purpose, "Longhorn", run)
 		}
 	}
 	return components
-}
-
-// withNodeLease calls run with a lease-guarded client to serialize node,
-// cluster access and Longhorn changes made through this lease. It returns
-// an error if client cannot hold the lease or another run holds it.
-func withNodeLease(client installer.CommandRunner, purpose string, run func(installer.CommandRunner) error) error {
-	server, ok := client.(interface {
-		installer.LeaseServer
-		installer.FirewallRunner
-	})
-	if !ok {
-		return fmt.Errorf("kip cannot take the node lifecycle lease over this connection, so Longhorn was not changed")
-	}
-	lease, err := installer.TakeNodeLease(server, purpose)
-	if err != nil {
-		return fmt.Errorf("%w. Longhorn was not changed", err)
-	}
-	defer lease.Release()
-	return run(lease.Server(server))
 }
 
 // preview writes what the system-component step does to Longhorn, and with

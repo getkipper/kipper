@@ -78,6 +78,32 @@ type NodeLease struct {
 	released bool
 }
 
+// WithNodeLease takes the node lifecycle lease on client, calls run with a
+// client whose Run and RunStdin commands check lease ownership, and releases
+// the lease when run returns. The lease is not reentrant, so run must not take
+// it again. The client must implement LeaseServer and FirewallRunner.
+//
+// The purpose identifies this run to other callers attempting to take the lease.
+// The unchanged argument names the resource left unchanged in acquisition errors.
+// If the connection cannot hold the lease or acquisition fails, including when
+// another run holds it, WithNodeLease returns an error without calling run.
+// Otherwise, it returns run's error unchanged.
+func WithNodeLease(client CommandRunner, purpose, unchanged string, run func(CommandRunner) error) error {
+	server, ok := client.(interface {
+		LeaseServer
+		FirewallRunner
+	})
+	if !ok {
+		return fmt.Errorf("kip cannot take the node lifecycle lease over this connection, so %s was not changed", unchanged)
+	}
+	lease, err := TakeNodeLease(server, purpose)
+	if err != nil {
+		return fmt.Errorf("%w. %s was not changed", err, unchanged)
+	}
+	defer lease.Release()
+	return run(lease.Server(server))
+}
+
 // TakeNodeLease takes the node lifecycle lease on the server. It refuses when
 // another run holds it, and waits up to five minutes for commands an earlier,
 // interrupted run left running on the server. purpose names the run in the

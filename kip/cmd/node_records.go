@@ -31,9 +31,9 @@ func checkNodesAndStorage(cluster *config.Cluster, sshKey string) error {
 	return nil
 }
 
-// pinForUpgrade attempts server-only scheduling and reports failures as warnings
-// so storage problems allow the rest of the upgrade to continue. A local-storage
-// cluster has no Longhorn volumes to pin.
+// pinForUpgrade attempts server-only scheduling inside the node lifecycle
+// lease. Failures, including a lease held by another run, produce warnings so
+// the upgrade can continue. Local-storage clusters skip Longhorn volume pinning.
 func pinForUpgrade(out io.Writer, client installer.CommandRunner) {
 	mode, err := installer.ReadStorageMode(client)
 	if err != nil {
@@ -43,13 +43,18 @@ func pinForUpgrade(out io.Writer, client installer.CommandRunner) {
 	if mode == installer.StorageLocal {
 		return
 	}
-	placement, err := installer.PinSingleCopiesToServer(client)
+	err = installer.WithNodeLease(client, "kip upgrade", "Longhorn storage", func(c installer.CommandRunner) error {
+		placement, err := installer.PinSingleCopiesToServer(c)
+		if err != nil {
+			return err
+		}
+		reportSingleCopyPlacement(out, placement)
+		reportCopiesForUpgrade(out, c)
+		return nil
+	})
 	if err != nil {
 		say(out, "  ⚠  could not keep single-copy volumes on the server (%v). The upgrade continues. Run 'kip upgrade' again to retry\n", err)
-		return
 	}
-	reportSingleCopyPlacement(out, placement)
-	reportCopiesForUpgrade(out, client)
 }
 
 // recordNodes ensures every node is recorded, creating the server record if
