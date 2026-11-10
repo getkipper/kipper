@@ -149,6 +149,14 @@ spec:
                       writes a cluster-scoped ResourceAdjustment CR. Defaults to false.
                     type: boolean
                 type: object
+              volumeEncryption:
+                description: |-
+                  VolumeEncryption records whether new Longhorn volumes are encrypted.
+                  Omission leaves the choice unrecorded. Once set to on, it must remain on.
+                enum:
+                - "off"
+                - "on"
+                type: string
             required:
             - profile
             type: object
@@ -295,6 +303,10 @@ spec:
             || (oldSelf.spec.storage == ''local'' && self.spec.storage == ''longhorn'')))
             : (!has(self.spec) || !has(self.spec.storage) || self.spec.storage ==
             ''longhorn'')'
+        - message: spec.volumeEncryption cannot change once it is on
+          rule: '(has(oldSelf.spec) && has(oldSelf.spec.volumeEncryption) && oldSelf.spec.volumeEncryption
+            == ''on'') ? (has(self.spec) && has(self.spec.volumeEncryption) && self.spec.volumeEncryption
+            == ''on'') : true'
     served: true
     storage: true
     subresources:
