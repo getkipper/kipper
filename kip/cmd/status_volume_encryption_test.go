@@ -37,11 +37,33 @@ func encryptionRecord(data map[string]string) *corev1.ConfigMap {
 }
 
 func recordOn(extra ...string) *corev1.ConfigMap {
-	data := map[string]string{"state": "on", "fingerprint": statusVolumeKeyFP, "exported": "true"}
+	data := map[string]string{"state": "on", "fingerprint": statusVolumeKeyFP, "exported": "true", "backupsChecked": "true"}
 	for i := 0; i+1 < len(extra); i += 2 {
 		data[extra[i]] = extra[i+1]
 	}
 	return encryptionRecord(data)
+}
+
+// encryptedClass builds a Kipper Longhorn class with all expected encryption
+// parameters, then applies each edit to the parameters in order.
+func encryptedClass(name string, edit ...func(map[string]string)) *storagev1.StorageClass {
+	params := map[string]string{
+		"numberOfReplicas":         "1",
+		"encrypted":                "true",
+		"shareManagerNodeSelector": "node-role.kubernetes.io/control-plane:true",
+	}
+	for _, op := range []string{"provisioner", "node-publish", "node-stage", "node-expand"} {
+		params["csi.storage.k8s.io/"+op+"-secret-name"] = "longhorn-crypto"
+		params["csi.storage.k8s.io/"+op+"-secret-namespace"] = "longhorn-system"
+	}
+	for _, e := range edit {
+		e(params)
+	}
+	return &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: name}, Provisioner: "driver.longhorn.io", Parameters: params}
+}
+
+func withEncryptedClasses(objects ...runtime.Object) []runtime.Object {
+	return append(objects, encryptedClass("longhorn-single"), encryptedClass("longhorn-replicated"))
 }
 
 func volumeKeySecret(key string, edit ...func(*corev1.Secret)) *corev1.Secret {
@@ -106,7 +128,7 @@ func TestStatusReportsEncryptedVolumesWithoutARecordAsAnError(t *testing.T) {
 }
 
 func TestStatusCountsEncryptedVolumesAndListsThePlaintextOnes(t *testing.T) {
-	got := volumeEncryptionStatus(t, false, []runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey)},
+	got := volumeEncryptionStatus(t, false, withEncryptedClasses(recordOn(), volumeKeySecret(statusVolumeKey)),
 		longhornVolume("pvc-1", true, "shop", "data-db-0"),
 		longhornVolume("pvc-2", false, "shop", "data-cache-0"),
 		longhornVolume("pvc-3", false, "", ""))
@@ -149,7 +171,7 @@ func TestStatusReportsAMissingMalformedOrMismatchedKeySecret(t *testing.T) {
 		"another key":             {[]runtime.Object{recordOn(), volumeKeySecret(statusOtherKey)}, true, "does not hold the recorded key (fingerprint 25134bdc72c5e564). Encrypted volumes cannot attach " + restoreAdvice},
 		"another key, never used": {[]runtime.Object{recordOn("exported", "false"), volumeKeySecret(statusOtherKey)}, false, restoreAdvice},
 		"unlabeled":               {[]runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey, unlabeled)}, true, "⚠  The Secret longhorn-system/longhorn-crypto lacks its backup exclusion label, so a backup can copy the key. Rewrite it with 'kip cluster volume-encryption key import --from <file>'"},
-		"unlabeled, not exported": {[]runtime.Object{recordOn("exported", "false"), volumeKeySecret(statusVolumeKey, unlabeled)}, true, "Save the key with 'kip cluster volume-encryption key export' first, then rewrite the Secret"},
+		"unlabeled, not exported": {[]runtime.Object{recordOn("exported", "false"), volumeKeySecret(statusVolumeKey, unlabeled)}, true, "Save the key with 'kip cluster volume-encryption key export --to <file>' first, then rewrite the Secret"},
 		"last-applied annotation": {[]runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey, func(s *corev1.Secret) {
 			s.Annotations = map[string]string{"kubectl.kubernetes.io/last-applied-configuration": "{}"}
 		})}, true, "keeps a second copy of the key in its last-applied annotation"},
@@ -160,8 +182,9 @@ func TestStatusReportsAMissingMalformedOrMismatchedKeySecret(t *testing.T) {
 			if c.inUse {
 				volumes = append(volumes, longhornVolume("pvc-1", true, "shop", "data-db-0"))
 			}
-			got := volumeEncryptionStatus(t, false, c.objects, volumes...)
+			got := volumeEncryptionStatus(t, false, withEncryptedClasses(c.objects...), volumes...)
 			assert.Contains(t, got, c.want)
+			assert.NotContains(t, got, "Storage class", "the classes are healthy, so only the key explains the state line")
 			if name != "missing, never used" {
 				assert.NotContains(t, got, "creates a new one")
 			}
@@ -192,8 +215,9 @@ func TestStatusReportsTheSecretWhileTheKeyIsBeingReplaced(t *testing.T) {
 			if c.inUse {
 				volumes = append(volumes, longhornVolume("pvc-1", true, "shop", "data-db-0"))
 			}
-			got := volumeEncryptionStatus(t, false, c.objects, volumes...)
+			got := volumeEncryptionStatus(t, false, withEncryptedClasses(c.objects...), volumes...)
 			assert.Contains(t, got, c.want)
+			assert.NotContains(t, got, "Storage class")
 			assert.NotContains(t, got, "✔", "a replacement is never reported as settled")
 			assert.NotContains(t, got, "never exported", "export refuses during a replacement")
 		})
@@ -202,7 +226,7 @@ func TestStatusReportsTheSecretWhileTheKeyIsBeingReplaced(t *testing.T) {
 
 func TestStatusReportsReadsThatFailWithoutGuessing(t *testing.T) {
 	forbidden := func(resource string) *fake.Clientset {
-		client := fake.NewSimpleClientset(recordOn("exported", "false"))
+		client := fake.NewSimpleClientset(withEncryptedClasses(recordOn("exported", "false"))...)
 		client.PrependReactor("get", resource, func(k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: resource}, "x", errors.New("no access"))
 		})
@@ -226,7 +250,7 @@ func TestStatusReportsReadsThatFailWithoutGuessing(t *testing.T) {
 		return true, nil, errors.New("connection refused")
 	})
 	out.Reset()
-	reportVolumeEncryption(context.Background(), &out, fake.NewSimpleClientset(recordOn("exported", "false")), failing, false)
+	reportVolumeEncryption(context.Background(), &out, fake.NewSimpleClientset(withEncryptedClasses(recordOn("exported", "false"))...), failing, false)
 	assert.Contains(t, out.String(), "Could not read the Longhorn volumes, so the plaintext ones are not listed: connection refused")
 	assert.Contains(t, out.String(), "Restore it with 'kip cluster volume-encryption key import")
 	assert.NotContains(t, out.String(), "creates a new one")
@@ -234,18 +258,20 @@ func TestStatusReportsReadsThatFailWithoutGuessing(t *testing.T) {
 	// During a replacement kip cannot claim that a volume used the missing
 	// key when it could not list the volumes.
 	out.Reset()
-	reportVolumeEncryption(context.Background(), &out, fake.NewSimpleClientset(recordOn("exported", "false", "replacingKey", "true")), failing, false)
+	reportVolumeEncryption(context.Background(), &out, fake.NewSimpleClientset(withEncryptedClasses(recordOn("exported", "false", "replacingKey", "true"))...), failing, false)
 	assert.Contains(t, out.String(), "kip could not read the Longhorn volumes to tell whether one used the missing key")
 	assert.NotContains(t, out.String(), "used the missing key and cannot be unlocked")
 	assert.NotContains(t, out.String(), "creates a new one")
 }
 
 func TestStatusReportsEncryptedClassesWithoutARecordAsAnError(t *testing.T) {
-	class := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "longhorn-single"}, Parameters: map[string]string{"encrypted": "true"}}
-	got := volumeEncryptionStatus(t, false, []runtime.Object{class})
-	assert.Contains(t, got, "✗  Storage class longhorn-single encrypts new volumes, but ConfigMap kipper-system/volume-encryption")
-	assert.Contains(t, got, "Leave Secret longhorn-system/longhorn-crypto in place")
-	assert.NotContains(t, got, "Off")
+	for _, value := range []string{"true", "True", "1"} {
+		class := &storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "longhorn-single"}, Parameters: map[string]string{"encrypted": value}}
+		got := volumeEncryptionStatus(t, false, []runtime.Object{class})
+		assert.Contains(t, got, "✗  Storage class longhorn-single encrypts new volumes, but ConfigMap kipper-system/volume-encryption", value)
+		assert.Contains(t, got, "Leave Secret longhorn-system/longhorn-crypto in place", value)
+		assert.NotContains(t, got, "Off", value)
+	}
 }
 
 func TestStatusDoesNotCheckTheKeyAgainstARecordWithoutOne(t *testing.T) {
@@ -264,4 +290,65 @@ func TestStatusNamesARetainedPlaintextVolumeWhoseClaimIsGone(t *testing.T) {
 	v.Object["status"].(map[string]any)["kubernetesStatus"].(map[string]any)["lastPVCRefAt"] = "2026-11-01T10:00:00Z"
 	got := volumeEncryptionStatus(t, false, []runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey)}, v)
 	assert.Contains(t, got, "pvc-9 (claim shop/data-old-0 deleted)")
+}
+
+func TestStatusChecksTheClassesARecordInStateOnPromises(t *testing.T) {
+	cases := map[string]struct {
+		objects []runtime.Object
+		want    string
+	}{
+		"class missing": {[]runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey), encryptedClass("longhorn-replicated")},
+			"✗  Storage class longhorn-single is missing, so new volumes using it stay Pending. Run 'kip upgrade' to create it again"},
+		"plaintext class": {[]runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey), encryptedClass("longhorn-replicated"),
+			&storagev1.StorageClass{ObjectMeta: metav1.ObjectMeta{Name: "longhorn-single"}, Provisioner: "driver.longhorn.io", Parameters: map[string]string{"numberOfReplicas": "1"}}},
+			"✗  Storage class longhorn-single has missing or mismatched encryption parameters (csi.storage.k8s.io/node-expand-secret-name, "},
+		"another Secret reference": {[]runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey), encryptedClass("longhorn-single"),
+			encryptedClass("longhorn-replicated", func(p map[string]string) { p["csi.storage.k8s.io/node-stage-secret-name"] = "other" })},
+			"✗  Storage class longhorn-replicated has missing or mismatched encryption parameters (csi.storage.k8s.io/node-stage-secret-name)"},
+		"unparsable encrypted value": {[]runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey), encryptedClass("longhorn-replicated"),
+			encryptedClass("longhorn-single", func(p map[string]string) { p["encrypted"] = "yes" })},
+			"✗  Storage class longhorn-single has missing or mismatched encryption parameters (encrypted)"},
+		"another provisioner": {[]runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey), encryptedClass("longhorn-replicated"),
+			func() *storagev1.StorageClass {
+				c := encryptedClass("longhorn-single")
+				c.Provisioner = "driver.longhorn.invalid"
+				return c
+			}()},
+			"✗  Storage class longhorn-single uses the provisioner \"driver.longhorn.invalid\", so Longhorn does not create its volumes. Delete it, then run 'kip upgrade' to create it again"},
+		"backups not checked": {withEncryptedClasses(recordOn("backupsChecked", "false"), volumeKeySecret(statusVolumeKey)),
+			"⚠  kip has not checked the backup schedules for volume encryption. Run 'kip cluster volume-encryption enable' to finish"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := volumeEncryptionStatus(t, false, c.objects)
+			assert.Contains(t, got, c.want)
+			assert.Contains(t, got, "⚠  On for new volumes")
+			assert.NotContains(t, got, "✔")
+		})
+	}
+}
+
+func TestStatusAcceptsAnyValueLonghornReadsAsEncrypted(t *testing.T) {
+	got := volumeEncryptionStatus(t, false, []runtime.Object{recordOn(), volumeKeySecret(statusVolumeKey), encryptedClass("longhorn-replicated"),
+		encryptedClass("longhorn-single", func(p map[string]string) { p["encrypted"] = "True" })})
+	assert.Contains(t, got, "✔  On for new volumes")
+}
+
+func TestStatusReportsAClassItCannotReadUnderAWarning(t *testing.T) {
+	client := fake.NewSimpleClientset(withEncryptedClasses(recordOn(), volumeKeySecret(statusVolumeKey))...)
+	client.PrependReactor("get", "storageclasses", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "storageclasses"}, "x", errors.New("no access"))
+	})
+	var out bytes.Buffer
+	reportVolumeEncryption(context.Background(), &out, client, longhornVolumes(), false)
+	assert.Contains(t, out.String(), "⚠  Could not read storage class longhorn-single, so kip cannot say whether it encrypts new volumes")
+	assert.Contains(t, out.String(), "⚠  On for new volumes")
+	assert.NotContains(t, out.String(), "✔")
+}
+
+func TestStatusLeavesTheClassesAloneWhileEncryptionIsBeingTurnedOn(t *testing.T) {
+	got := volumeEncryptionStatus(t, false, []runtime.Object{
+		encryptionRecord(map[string]string{"state": "enabling", "fingerprint": statusVolumeKeyFP, "exported": "true"}),
+		volumeKeySecret(statusVolumeKey)})
+	assert.NotContains(t, got, "Storage class")
 }

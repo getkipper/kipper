@@ -172,6 +172,7 @@ func TestExportVolumeKeyRefusesWithoutWritingAnything(t *testing.T) {
 		{"no record", &volumeKeyServer{secret: keySecret(testVolumeKey)}, "", nil, "no volume encryption key"},
 		{"no fingerprint", &volumeKeyServer{record: map[string]string{"state": "enabling"}, secret: keySecret(testVolumeKey)}, "", nil, "no volume encryption key"},
 		{"secret missing", &volumeKeyServer{record: onRecord()}, "", nil, "is missing"},
+		{"record in an unknown state", &volumeKeyServer{record: map[string]string{"state": "off", "fingerprint": testVolumeKeyFP}, secret: keySecret(testVolumeKey)}, "", nil, "is not in the form kip writes"},
 		{"secret malformed", &volumeKeyServer{record: onRecord(), secret: malformed}, "", nil, "malformed"},
 		{"secret differs", &volumeKeyServer{record: onRecord(), secret: keySecret(otherVolumeKey)}, "", nil, "does not match"},
 		{"not confirmed", &volumeKeyServer{record: onRecord(), secret: keySecret(testVolumeKey)}, "", errors.New("export canceled"), "export canceled"},
@@ -375,4 +376,25 @@ func TestImportVolumeKeyRewritesASecretWhoseDataIsNotBase64(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, changed)
 	assert.Len(t, s.applied, 1)
+}
+
+func TestExportVolumeKeyNamesEnableForAMissingKeyThatWasNeverExported(t *testing.T) {
+	err := ExportVolumeKey(&volumeKeyServer{record: onRecord()}, filepath.Join(t.TempDir(), "volume.key"), func() error { return nil })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "if the key was saved. If no encrypted volume exists, 'kip cluster volume-encryption enable' creates a new key instead")
+
+	exported := onRecord()
+	exported["exported"] = "true"
+	err = ExportVolumeKey(&volumeKeyServer{record: exported}, filepath.Join(t.TempDir(), "volume.key"), func() error { return nil })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Restore it with 'kip cluster volume-encryption key import --from <file>'")
+	assert.NotContains(t, err.Error(), "creates a new key")
+}
+
+func TestImportVolumeKeyRefusesARecordInAnUnknownState(t *testing.T) {
+	server := &volumeKeyServer{record: map[string]string{"state": "off", "fingerprint": testVolumeKeyFP}}
+	_, err := ImportVolumeKey(server, keyFile(t, testVolumeKey, 0o600))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "is not in the form kip writes")
+	assert.Nil(t, server.secret, "nothing was written")
 }

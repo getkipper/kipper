@@ -56,7 +56,7 @@ func readLonghornEncryption(ctx context.Context, dyn dynamic.Interface) (longhor
 }
 
 // encryptedClasses returns the names of Kipper's Longhorn storage classes
-// that encrypt new volumes.
+// treated as encrypted by installer.EncryptsVolumes. Missing classes are skipped.
 func encryptedClasses(ctx context.Context, client kubernetes.Interface) ([]string, error) {
 	var names []string
 	for _, name := range []string{platform.LonghornSingleClass, platform.LonghornReplicatedClass} {
@@ -66,7 +66,7 @@ func encryptedClasses(ctx context.Context, client kubernetes.Interface) ([]strin
 			continue
 		case err != nil:
 			return nil, err
-		case class.Parameters["encrypted"] == "true":
+		case installer.EncryptsVolumes(class.Parameters["encrypted"]):
 			names = append(names, name)
 		}
 	}
@@ -97,7 +97,7 @@ func reportVolumeEncryption(ctx context.Context, out io.Writer, client kubernete
 		return
 	}
 	rec := installer.ParseVolumeEncryptionRecord(cm.Data)
-	if rec.Fingerprint == "" || (rec.State != "on" && rec.State != "enabling") {
+	if !rec.WellFormed() {
 		say(out, "    ⚠  ConfigMap %s is not in the form kip writes, so kip cannot check the volume encryption key\n", record)
 		return
 	}
@@ -106,13 +106,15 @@ func reportVolumeEncryption(ctx context.Context, out io.Writer, client kubernete
 	if volErr == nil {
 		counts = fmt.Sprintf(", %d of %d Longhorn volumes encrypted", volumes.encrypted, volumes.total)
 	}
-	// Check the key before choosing the summary's success or warning indicator.
+	// Buffer diagnostics so their results determine the summary indicator printed first.
 	var key bytes.Buffer
 	keyBroken := reportVolumeKey(ctx, &key, client, rec, volumes.encrypted > 0, volErr != nil)
+	var classes bytes.Buffer
+	classesBroken := rec.State == "on" && reportOnRecordClasses(ctx, &classes, client, rec)
 	switch {
 	case rec.State == "enabling":
 		say(out, "    ⚠  Being turned on%s. Enabling encryption has not finished. Run 'kip cluster volume-encryption enable' to finish\n", counts)
-	case rec.ReplacingKey || keyBroken:
+	case rec.ReplacingKey || keyBroken || classesBroken:
 		say(out, "    ⚠  On for new volumes%s\n", counts)
 	default:
 		say(out, "    ✔  On for new volumes%s\n", counts)
@@ -126,7 +128,42 @@ func reportVolumeEncryption(ctx context.Context, out io.Writer, client kubernete
 			say(out, "         %s\n", name)
 		}
 	}
+	say(out, "%s", classes.String())
 	say(out, "%s", key.String())
+}
+
+const longhornProvisioner = "driver.longhorn.io"
+
+// reportOnRecordClasses checks that both Kipper storage classes use Longhorn
+// with the expected encryption parameters and that the record marks backup
+// schedules as checked. It reports each problem, including read failures, and
+// returns true if any occur. Call it when the record's state is "on".
+func reportOnRecordClasses(ctx context.Context, out io.Writer, client kubernetes.Interface, rec installer.VolumeEncryptionRecord) bool {
+	broken := false
+	if !rec.BackupsChecked {
+		say(out, "    ⚠  kip has not checked the backup schedules for volume encryption. Run 'kip cluster volume-encryption enable' to finish\n")
+		broken = true
+	}
+	for _, name := range []string{platform.LonghornSingleClass, platform.LonghornReplicatedClass} {
+		class, err := client.StorageV1().StorageClasses().Get(ctx, name, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			say(out, "    ✗  Storage class %s is missing, so new volumes using it stay Pending. Run 'kip upgrade' to create it again\n", name)
+			broken = true
+		case err != nil:
+			say(out, "    ⚠  Could not read storage class %s, so kip cannot say whether it encrypts new volumes: %v\n", name, err)
+			broken = true
+		case class.Provisioner != longhornProvisioner:
+			say(out, "    ✗  Storage class %s uses the provisioner %q, so Longhorn does not create its volumes. Delete it, then run 'kip upgrade' to create it again\n", name, class.Provisioner)
+			broken = true
+		default:
+			if drift := installer.EncryptedClassDrift(class.Parameters); len(drift) > 0 {
+				say(out, "    ✗  Storage class %s has missing or mismatched encryption parameters (%s). Run 'kip upgrade' to restore the expected settings\n", name, strings.Join(drift, ", "))
+				broken = true
+			}
+		}
+	}
+	return broken
 }
 
 // reportNoVolumeEncryptionRecord reports encryption as off only after checking
@@ -188,10 +225,7 @@ func reportVolumeKey(ctx context.Context, out io.Writer, client kubernetes.Inter
 		return true
 	}
 	reportUnexportedKey(out, rec)
-	rewrite := "Rewrite it with 'kip cluster volume-encryption key import --from <file>'"
-	if !rec.Exported {
-		rewrite = "Save the key with 'kip cluster volume-encryption key export' first, then rewrite the Secret with 'kip cluster volume-encryption key import --from <file>'"
-	}
+	rewrite := installer.RewriteKeyAdvice(rec)
 	if !live.Labeled {
 		say(out, "    ⚠  The Secret %s lacks its backup exclusion label, so a backup can copy the key. %s\n", name, rewrite)
 	}

@@ -15,21 +15,15 @@ const ServerStorageTag = platform.ServerStorageTag
 
 const singleCopyClass = "longhorn-single"
 
-var singleCopyClassManifest = fmt.Sprintf(`apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: %s
-provisioner: driver.longhorn.io
-allowVolumeExpansion: true
-reclaimPolicy: Delete
-volumeBindingMode: Immediate
-parameters:
-  numberOfReplicas: "1"
-  staleReplicaTimeout: "30"
-  fsType: ext4
-  dataEngine: v1
-  nodeSelector: "%s"
-`, singleCopyClass, ServerStorageTag)
+// singleCopyClassParameters are the parameters of the class for volumes with
+// one copy, kept on the server.
+var singleCopyClassParameters = map[string]string{
+	"numberOfReplicas":    "1",
+	"staleReplicaTimeout": "30",
+	"fsType":              "ext4",
+	"dataEngine":          "v1",
+	"nodeSelector":        ServerStorageTag,
+}
 
 // replicatedClassParameters are the parameters of the class for volumes with
 // two copies. Locality and auto-balance are off so moving a pod leaves its copies
@@ -47,15 +41,17 @@ var replicatedClassParameters = map[string]string{
 	"disableRevisionCounter": "false",
 }
 
-var replicatedClassManifest = func() string {
-	keys := make([]string, 0, len(replicatedClassParameters))
-	for k := range replicatedClassParameters {
+// classManifest renders a Longhorn StorageClass with the given parameters in
+// sorted order.
+func classManifest(name string, parameters map[string]string) string {
+	keys := make([]string, 0, len(parameters))
+	for k := range parameters {
 		keys = append(keys, k)
 	}
 	slices.Sort(keys)
 	var params strings.Builder
 	for _, k := range keys {
-		fmt.Fprintf(&params, "  %s: %q\n", k, replicatedClassParameters[k])
+		fmt.Fprintf(&params, "  %s: %q\n", k, parameters[k])
 	}
 	return fmt.Sprintf(`apiVersion: storage.k8s.io/v1
 kind: StorageClass
@@ -66,8 +62,8 @@ allowVolumeExpansion: true
 reclaimPolicy: Delete
 volumeBindingMode: Immediate
 parameters:
-%s`, platform.LonghornReplicatedClass, params.String())
-}()
+%s`, name, params.String())
+}
 
 // serverStorageWait allows a fresh install time for node registration, disk
 // synchronization and manifest retries.
@@ -235,13 +231,30 @@ func tagServerStorage(client CommandRunner, wait joinTimeouts) (string, error) {
 	return server, nil
 }
 
-// ensureStorageClasses creates or recreates the single-copy and replicated
-// classes, as ensureClass describes.
+// ensureStorageClasses creates or updates the single-copy and replicated
+// classes. The encryption record determines whether they encrypt new volumes.
+// Encryption readiness checks run once before the first class is created or
+// replaced. Current classes skip these checks.
 func ensureStorageClasses(client CommandRunner, wait joinTimeouts) error {
-	if err := ensureClass(client, singleCopyClass, singleCopyClassManifest, singleCopyClassCurrent, wait); err != nil {
+	rec, err := storageClassEncryption(client)
+	if err != nil {
 		return err
 	}
-	return ensureClass(client, platform.LonghornReplicatedClass, replicatedClassManifest, replicatedClassCurrent, wait)
+	encrypted := rec != nil
+	var gate func() error
+	if encrypted {
+		checked, gateErr := false, error(nil)
+		gate = func() error {
+			if !checked {
+				checked, gateErr = true, encryptedRenderGates(client, rec)
+			}
+			return gateErr
+		}
+	}
+	if err := ensureClass(client, singleCopyClass, classManifest(singleCopyClass, withEncryption(singleCopyClassParameters, encrypted)), classCurrent(singleCopyClassCurrent, encrypted), gate, wait); err != nil {
+		return err
+	}
+	return ensureClass(client, platform.LonghornReplicatedClass, classManifest(platform.LonghornReplicatedClass, withEncryption(replicatedClassParameters, encrypted)), classCurrent(replicatedClassCurrent, encrypted), gate, wait)
 }
 
 // singleCopyClassCurrent checks the parameters that make the class one copy
@@ -261,14 +274,32 @@ func replicatedClassCurrent(params map[string]interface{}) bool {
 
 // ensureClass recreates the class to change its immutable parameters when
 // current rejects them. Existing volumes survive replacement. If creation
-// fails, it attempts to restore the previous class so new claims can bind.
-func ensureClass(client CommandRunner, name, manifest string, current func(map[string]interface{}) bool, wait joinTimeouts) error {
+// fails for a plaintext target, it attempts to restore the previous class so
+// new claims can bind. Encrypted targets skip restoration because the previous
+// class may be plaintext. It refuses to replace a class treated as encrypted
+// with a plaintext one. Converting a plaintext class to encrypted requires
+// that the class have no Pending claims. A non-nil gate marks the target as
+// encrypted and runs before the class is created or deleted.
+func ensureClass(client CommandRunner, name, manifest string, current func(map[string]interface{}) bool, gate func() error, wait joinTimeouts) error {
+	encrypted := gate != nil
 	out, err := client.Run(fmt.Sprintf("kubectl get storageclass %s --ignore-not-found --request-timeout=30s -o json", name))
 	if err != nil {
 		return failedRead(fmt.Sprintf("reading the %s StorageClass", name), out, err)
 	}
 	var previous string
+	if strings.TrimSpace(out) == "" && encrypted {
+		if err := gate(); err != nil {
+			return err
+		}
+	}
 	if strings.TrimSpace(out) != "" {
+		liveEncrypted, err := classEncrypts(out)
+		if err != nil {
+			return fmt.Errorf("reading the %s StorageClass: %w", name, err)
+		}
+		if !encrypted && liveEncrypted {
+			return fmt.Errorf("the %s StorageClass encrypts new volumes or has an invalid encryption setting. The proposed replacement would use plaintext, so kip leaves the class unchanged. Leave Secret %s/%s in place", name, VolumeKeyNamespace, VolumeKeySecret)
+		}
 		ok, restore, err := readClass(out, current)
 		if err != nil {
 			return fmt.Errorf("reading the %s StorageClass: %w", name, err)
@@ -276,10 +307,22 @@ func ensureClass(client CommandRunner, name, manifest string, current func(map[s
 		if ok {
 			return nil
 		}
+		if encrypted {
+			if err := gate(); err != nil {
+				return err
+			}
+		}
+		if encrypted && !liveEncrypted {
+			if err := refuseWhileClaimsPending(client, name); err != nil {
+				return err
+			}
+		}
 		if _, err := client.Run(fmt.Sprintf("kubectl delete storageclass %s --request-timeout=30s >/dev/null", name)); err != nil {
 			return fmt.Errorf("replacing the %s StorageClass: %w", name, err)
 		}
-		previous = restore
+		if !encrypted {
+			previous = restore
+		}
 	}
 	// Retry creation here because new claims need the class to bind.
 	err = applyManifest(client, manifest, wait)
