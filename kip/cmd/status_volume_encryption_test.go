@@ -218,7 +218,7 @@ func TestStatusReportsTheSecretWhileTheKeyIsBeingReplaced(t *testing.T) {
 		"new key":             {[]runtime.Object{replacing(), volumeKeySecret(statusOtherKey)}, true, "⚠  kip is replacing the volume encryption key: the Secret longhorn-system/longhorn-crypto holds a new key that kip has not recorded yet"},
 		"new key, broken":     {[]runtime.Object{replacing(), brokenSettings}, true, "restores the settings around that key and records it"},
 		"recorded key":        {[]runtime.Object{replacing(), volumeKeySecret(statusVolumeKey)}, true, "holds the recorded key. Run 'kip cluster volume-encryption enable' to finish"},
-		"missing, in use":     {[]runtime.Object{replacing()}, true, "✗  The Secret longhorn-system/longhorn-crypto is missing while kip is replacing the volume encryption key, and encrypted volumes exist. kip cannot tell which key they need"},
+		"missing, in use":     {[]runtime.Object{replacing()}, true, "✗  The Secret longhorn-system/longhorn-crypto holds no key while kip is replacing the volume encryption key, and encrypted volumes exist. kip cannot tell which key they need"},
 		"missing, never used": {[]runtime.Object{replacing()}, false, "No volume uses it, so 'kip cluster volume-encryption enable' creates a new one"},
 	}
 	for name, c := range cases {
@@ -426,15 +426,19 @@ func TestStatusNamesTheSavedCopyForAReplacementValueThatIsNotAKey(t *testing.T) 
 	assert.Contains(t, got, "Save it with 'kip cluster volume-encryption key export --to <file>'. If no encrypted volume exists, run 'kip cluster volume-encryption enable --displaced <file>' to replace it")
 }
 
-func TestStatusNeedsNoSavedCopyOfAnEmptyReplacementValue(t *testing.T) {
+func TestStatusTreatsAnEmptyReplacementValueLikeAMissingSecret(t *testing.T) {
 	for name, edit := range map[string]func(*corev1.Secret){
 		"key field missing": func(s *corev1.Secret) { delete(s.Data, "CRYPTO_KEY_VALUE") },
 		"key field empty":   func(s *corev1.Secret) { s.Data["CRYPTO_KEY_VALUE"] = []byte{} },
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := volumeEncryptionStatus(t, false, withEncryptedClasses(recordOn("replacingKey", "true"), volumeKeySecret(statusOtherKey, edit)))
-			assert.Contains(t, got, "holds no key value while kip is replacing the key. No volume can use an empty value, so 'kip cluster volume-encryption enable' replaces it")
+			got := volumeEncryptionStatus(t, false, withEncryptedClasses(recordOn("replacingKey", "true", "exported", "false"), volumeKeySecret(statusOtherKey, edit)))
+			assert.Contains(t, got, "holds no key while kip is replacing the volume encryption key. No volume uses it, so 'kip cluster volume-encryption enable' creates a new one")
 			assert.NotContains(t, got, "key export")
+
+			got = volumeEncryptionStatus(t, false, withEncryptedClasses(recordOn("replacingKey", "true"), volumeKeySecret(statusOtherKey, edit)), longhornVolume("pvc-1", true, "shop", "data-db-0"))
+			assert.Contains(t, got, "✗  The Secret longhorn-system/longhorn-crypto holds no key while kip is replacing the volume encryption key, and encrypted volumes exist")
+			assert.Contains(t, got, "k3s etcd snapshot")
 		})
 	}
 }
