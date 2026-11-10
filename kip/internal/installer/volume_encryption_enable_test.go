@@ -21,17 +21,39 @@ var (
 )
 
 // preconditionCluster simulates a ready cluster with configurable Pending
-// claims and Velero backups.
+// claims, Velero schedules and backups, and a configurable PlatformConfig definition.
 type preconditionCluster struct {
 	*readyCluster
 	pending, backups string
 	failPending      bool
 	backupsOut       string
 	failBackups      bool
+	schedules        string
+	schedulesErr     string
+	settingProbe     string
+	settingProbeErr  bool
+	commands         []string
 }
 
 func (c *preconditionCluster) Run(command string) (string, error) {
+	c.commands = append(c.commands, command)
 	switch command {
+	case backupSchedulesQuery:
+		if c.schedulesErr != "" {
+			return c.schedulesErr, errors.New("exit status 1")
+		}
+		if c.schedules == "" {
+			return scheduleList(), nil
+		}
+		return c.schedules, nil
+	case volumeEncryptionSettingProbeCmd:
+		if c.settingProbeErr {
+			return c.settingProbe, errors.New("exit status 1")
+		}
+		if c.settingProbe == "" {
+			return settingPrefix + "on", nil
+		}
+		return c.settingProbe, nil
 	case pendingClaimsQuery:
 		if c.failPending {
 			return "", errors.New("connection refused")
@@ -53,9 +75,19 @@ func TestEnablePreconditionsPassOnAReadyClusterWithNothingInFlight(t *testing.T)
 			pending: "shop/cache-0\tlocal-path\n",
 			backups: "velero/daily-1\tCompleted\nvelero/daily-2\tPartiallyFailed\nvelero/daily-3\tFailed\nvelero/daily-4\tFailedValidation\nvelero/daily-5\tDeleting\n"},
 		"no Velero": {readyCluster: healthyReadyCluster(), failBackups: true,
-			backupsOut: `error: the server doesn't have a resource type "backups"`},
+			backupsOut:   `error: the server doesn't have a resource type "backups"`,
+			schedulesErr: `error: the server doesn't have a resource type "schedules"`},
+		"excluding schedules":    {readyCluster: healthyReadyCluster(), schedules: scheduleList(scheduleExcluding, scheduleOrBranches)},
+		"setting with a warning": {readyCluster: healthyReadyCluster(), settingProbe: "Warning: something unrelated\n" + settingPrefix + "on"},
 	} {
 		assert.NoError(t, enablePreconditions(c), name)
+		assert.Contains(t, c.commands, volumeEncryptionSettingProbeCmd, name)
+		assert.Contains(t, c.commands, backupSchedulesQuery, name)
+		for _, command := range c.commands {
+			if strings.Contains(command, " patch ") {
+				assert.Contains(t, command, "--dry-run=server", "%s: precondition checks must leave cluster state unchanged", name)
+			}
+		}
 	}
 }
 
@@ -74,6 +106,17 @@ func TestEnablePreconditionsRefuseWhatEnableCannotRunPast(t *testing.T) {
 		{"backup running", &preconditionCluster{readyCluster: healthyReadyCluster(), backups: "velero/daily-1\tCompleted\nother/daily-2\tInProgress\n"}, []string{"backup has not finished: other/daily-2"}},
 		{"backup not picked up", &preconditionCluster{readyCluster: healthyReadyCluster(), backups: "velero/manual-1\t\n"}, []string{"velero/manual-1"}},
 		{"backups unreadable", &preconditionCluster{readyCluster: healthyReadyCluster(), failBackups: true, backupsOut: "connection refused"}, []string{"reading the Velero backups"}},
+		{"schedule without the exclusion", &preconditionCluster{readyCluster: healthyReadyCluster(), schedules: scheduleList(scheduleExcluding, scheduleBare, scheduleOneBranch)},
+			[]string{"velero/hand-made, other/half", "Run 'kip upgrade', which rewrites the schedules kip installed", "longhorn.io/component NotIn (share-manager)", "Nothing was changed"}},
+		{"schedules unreadable", &preconditionCluster{readyCluster: healthyReadyCluster(), schedulesErr: "connection refused"}, []string{"reading the Velero schedules"}},
+		{"definition without the setting", &preconditionCluster{readyCluster: healthyReadyCluster(), settingProbe: "Warning: unknown field \"spec.volumeEncryption\"\n" + settingPrefix},
+			[]string{"has no spec.volumeEncryption field yet", "Run 'kip upgrade'", "Nothing was changed"}},
+		{"no PlatformConfig", &preconditionCluster{readyCluster: healthyReadyCluster(), settingProbeErr: true, settingProbe: `Error from server (NotFound): platformconfigs.kipper.run "platform" not found`},
+			[]string{"Run 'kip install' to create it"}},
+		{"setting check fails silently", &preconditionCluster{readyCluster: healthyReadyCluster(), settingProbeErr: true, settingProbe: " "},
+			[]string{"checking spec.volumeEncryption with a dry run failed: exit status 1"}},
+		{"setting check fails", &preconditionCluster{readyCluster: healthyReadyCluster(), settingProbeErr: true, settingProbe: "Unable to connect to the server"},
+			[]string{"checking spec.volumeEncryption with a dry run failed: Unable to connect to the server", "Nothing was changed"}},
 	}
 	for _, c := range cases {
 		err := enablePreconditions(c.cluster)

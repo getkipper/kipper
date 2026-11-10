@@ -284,7 +284,8 @@ func volumeEncryptionSetting(client CommandRunner) (string, error) {
 	return value, nil
 }
 
-// EncryptedVolume is a Longhorn volume whose spec.encrypted is true.
+// EncryptedVolume describes an encrypted or plaintext Longhorn volume for
+// encryption status reporting.
 type EncryptedVolume struct {
 	Name         string
 	Namespace    string
@@ -310,6 +311,13 @@ func (v EncryptedVolume) String() string {
 // true, sorted by String. An error means the list could not be read, so callers
 // cannot rule out encrypted volumes.
 func encryptedLonghornVolumes(client CommandRunner) ([]EncryptedVolume, error) {
+	return longhornVolumesByEncryption(client, true)
+}
+
+// longhornVolumesByEncryption returns volumes sorted by String. When encrypted
+// is true, it selects volumes with spec.encrypted set to true. Otherwise, it
+// selects volumes with a false or missing value. Read failures return an error.
+func longhornVolumesByEncryption(client CommandRunner, encrypted bool) ([]EncryptedVolume, error) {
 	out, err := client.Run(longhornVolumeEncryptionQuery)
 	if err != nil {
 		return nil, failedRead("reading the Longhorn volumes", out, err)
@@ -320,9 +328,13 @@ func encryptedLonghornVolumes(client CommandRunner) ([]EncryptedVolume, error) {
 		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "Warning:") {
 			continue
 		}
+		// Volume rows always contain tabs, so skip diagnostics without them.
+		if !strings.Contains(line, "\t") {
+			continue
+		}
 		f := append(strings.Split(line, "\t"), make([]string, 6)...)
 		// spec.encrypted is a boolean field, which kubectl prints as true or false.
-		if strings.TrimSpace(f[1]) != "true" {
+		if (strings.TrimSpace(f[1]) == "true") != encrypted {
 			continue
 		}
 		volumes = append(volumes, EncryptedVolume{

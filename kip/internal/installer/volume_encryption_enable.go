@@ -27,9 +27,10 @@ type enableKeyOptions struct {
 	Now       time.Time
 }
 
-// enablePreconditions returns an error for readiness blockers, Pending claims
-// on kip's Longhorn classes, unfinished Velero backups, or read failures.
-// A cluster without the Velero backup resource has no backups to wait for.
+// enablePreconditions checks readiness, Pending claims on kip's Longhorn
+// classes, PlatformConfig support for volume encryption, share-manager exclusions
+// in Velero schedules, and unfinished backups. Failed checks and read failures
+// return errors. Missing Velero resources pass their checks.
 func enablePreconditions(client CommandRunner) error {
 	blockers, err := VolumeEncryptionBlockers(client)
 	if err != nil {
@@ -45,7 +46,41 @@ func enablePreconditions(client CommandRunner) error {
 	if len(pending) > 0 {
 		return fmt.Errorf("%s %s on a Longhorn StorageClass that kip replaces with an encrypted one. Wait until %s bound, or delete %s, then run this command again", strings.Join(pending, ", "), plural(len(pending), "is Pending", "are Pending"), plural(len(pending), "it is", "they are"), plural(len(pending), "it", "them"))
 	}
+	if err := refuseOutdatedPlatformConfig(client); err != nil {
+		return err
+	}
+	missing, err := schedulesWithoutShareManagerExclusion(client)
+	if err != nil {
+		return err
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("the Velero %s %s not exclude Longhorn share-manager pods: %s. Run 'kip upgrade', which rewrites the schedules kip installed, and add the label selector requirement longhorn.io/component NotIn (share-manager) to the template of any schedule kip did not create. Then run this command again. Nothing was changed", plural(len(missing), "schedule", "schedules"), plural(len(missing), "does", "do"), strings.Join(missing, ", "))
+	}
 	return refuseUnfinishedBackups(client)
+}
+
+// refuseOutdatedPlatformConfig uses a server-side dry run to verify that
+// PlatformConfig platform retains spec.volumeEncryption set to on. It leaves
+// cluster state unchanged and returns an error if the resource is missing,
+// the returned value differs from on, or the dry run fails.
+func refuseOutdatedPlatformConfig(client CommandRunner) error {
+	out, err := client.Run(volumeEncryptionSettingProbeCmd)
+	if err != nil {
+		if missingPlatformConfig(out) {
+			return errNoPlatformConfig
+		}
+		return fmt.Errorf("checking spec.volumeEncryption with a dry run failed: %s. Nothing was changed", kubectlWriteFailure(out, err))
+	}
+	value := ""
+	for _, line := range strings.Split(out, "\n") {
+		if v, found := strings.CutPrefix(strings.TrimSpace(line), settingPrefix); found {
+			value = v
+		}
+	}
+	if value != "on" {
+		return errors.New("the PlatformConfig definition on this cluster has no spec.volumeEncryption field yet, so the setting would be dropped. Run 'kip upgrade' to update the definition, then run this command again. Nothing was changed")
+	}
+	return nil
 }
 
 // refuseUnfinishedBackups returns an error naming every Velero Backup that may
@@ -459,7 +494,7 @@ func verifyShareManagerPin(client CommandRunner) error {
 			return fmt.Errorf("reading the embedded share-manager pin policy: %w", err)
 		}
 		if out, err := client.RunStdin("kubectl replace --save-config --request-timeout=30s -f - 2>&1", bytes.NewReader(data)); err != nil {
-			return fmt.Errorf("replacing ValidatingAdmissionPolicy %s with the one kip ships failed: %s", shareManagerPinPolicyName, strings.TrimSpace(out))
+			return fmt.Errorf("replacing ValidatingAdmissionPolicy %s with the one kip ships failed: %s", shareManagerPinPolicyName, kubectlWriteFailure(out, err))
 		}
 		if drifted, err = shareManagerPinDrift(client); err != nil {
 			return err
@@ -471,12 +506,12 @@ func verifyShareManagerPin(client CommandRunner) error {
 	out, err := client.RunStdin(shareManagerPinProbeCmd, bytes.NewReader(shareManagerPinProbe(false)))
 	switch {
 	case err == nil:
-		return fmt.Errorf("the API server admitted an encrypted share-manager pod that selects no server node, so ValidatingAdmissionPolicy %s is not enforcing the server node requirement. Run 'kip upgrade' to restore it, then run this command again", shareManagerPinPolicyName)
+		return fmt.Errorf("the API server admitted an encrypted share-manager pod that selects no server node, so ValidatingAdmissionPolicy %s is not enforcing the server node requirement. The policy matches the one kip ships. Check that the API server serves ValidatingAdmissionPolicy and that the policy and its binding remain unchanged, then run this command again", shareManagerPinPolicyName)
 	case !policyDenial(shareManagerPinPolicyName).MatchString(out):
-		return fmt.Errorf("checking ValidatingAdmissionPolicy %s with a dry run failed for another reason: %s", shareManagerPinPolicyName, strings.TrimSpace(out))
+		return fmt.Errorf("checking ValidatingAdmissionPolicy %s with a dry run failed for another reason: %s", shareManagerPinPolicyName, kubectlWriteFailure(out, err))
 	}
 	if out, err := client.RunStdin(shareManagerPinProbeCmd, bytes.NewReader(shareManagerPinProbe(true))); err != nil {
-		return fmt.Errorf("the API server refused a share-manager pod that selects a server node, so encrypted shared volumes could not start: %s", strings.TrimSpace(out))
+		return fmt.Errorf("the API server refused a share-manager pod that selects a server node, so encrypted shared volumes could not start: %s", kubectlWriteFailure(out, err))
 	}
 	return nil
 }
@@ -489,34 +524,16 @@ func verifyShareManagerPin(client CommandRunner) error {
 // It repeats these checks on every call, then persists backupsChecked and sets
 // rec.BackupsChecked if it was false. Missing Velero resources pass the checks.
 func checkBackupsForEncryption(client CommandRunner, rec *VolumeEncryptionRecord) error {
-	out, err := client.Run(backupSchedulesQuery)
-	if err != nil && !strings.Contains(out, "doesn't have a resource type") {
-		return fmt.Errorf("reading the Velero schedules: %w", err)
+	missing, err := schedulesWithoutShareManagerExclusion(client)
+	if err != nil {
+		return err
 	}
-	if err == nil {
-		var list struct {
-			Items []struct {
-				Metadata struct {
-					Namespace string `json:"namespace"`
-					Name      string `json:"name"`
-				} `json:"metadata"`
-				Spec struct {
-					Template map[string]any `json:"template"`
-				} `json:"spec"`
-			} `json:"items"`
+	if len(missing) > 0 {
+		schedules := fmt.Sprintf("the Velero %s %s not exclude Longhorn share-manager pods: %s", plural(len(missing), "schedule", "schedules"), plural(len(missing), "does", "do"), strings.Join(missing, ", "))
+		if rec.BackupsChecked {
+			return fmt.Errorf("%s. Run 'kip upgrade', which rewrites the schedules kip installed, and add the label selector requirement longhorn.io/component NotIn (share-manager) to the template of any schedule kip did not create. Then run this command again", schedules)
 		}
-		if json.Unmarshal([]byte(kubectlPayload(out)), &list) != nil {
-			return errors.New("reading the Velero schedules: kubectl did not return a list")
-		}
-		var missing []string
-		for _, item := range list.Items {
-			if !scheduleExcludesShareManagers(item.Spec.Template) {
-				missing = append(missing, item.Metadata.Namespace+"/"+item.Metadata.Name)
-			}
-		}
-		if len(missing) > 0 {
-			return fmt.Errorf("the Velero %s %s not exclude Longhorn share-manager pods: %s. Run 'kip upgrade', which rewrites the schedules kip installed, and add the label selector requirement longhorn.io/component NotIn (share-manager) to the template of any schedule kip did not create. Then run this command again", plural(len(missing), "schedule", "schedules"), plural(len(missing), "does", "do"), strings.Join(missing, ", "))
-		}
+		return fmt.Errorf("%s. Encryption is in progress. 'kip upgrade' stops at the Longhorn StorageClasses until enable has checked the backups, so the upgrade cannot update the schedules yet. Add the label selector requirement longhorn.io/component NotIn (share-manager) to each listed schedule's template, then run this command again", schedules)
 	}
 	if err := refuseUnfinishedBackups(client); err != nil {
 		return err
@@ -528,6 +545,41 @@ func checkBackupsForEncryption(client CommandRunner, rec *VolumeEncryptionRecord
 		rec.BackupsChecked = true
 	}
 	return nil
+}
+
+// schedulesWithoutShareManagerExclusion returns namespace/name entries across
+// all namespaces for Velero schedules missing the share-manager exclusion
+// recognized by scheduleExcludesShareManagers. A missing Schedule resource
+// returns nil without an error. Read and JSON decoding failures return errors.
+func schedulesWithoutShareManagerExclusion(client CommandRunner) ([]string, error) {
+	out, err := client.Run(backupSchedulesQuery)
+	if err != nil {
+		if strings.Contains(out, "doesn't have a resource type") {
+			return nil, nil
+		}
+		return nil, failedRead("reading the Velero schedules", out, err)
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Namespace string `json:"namespace"`
+				Name      string `json:"name"`
+			} `json:"metadata"`
+			Spec struct {
+				Template map[string]any `json:"template"`
+			} `json:"spec"`
+		} `json:"items"`
+	}
+	if json.Unmarshal([]byte(kubectlPayload(out)), &list) != nil {
+		return nil, errors.New("reading the Velero schedules: kubectl did not return a list")
+	}
+	var missing []string
+	for _, item := range list.Items {
+		if !scheduleExcludesShareManagers(item.Spec.Template) {
+			missing = append(missing, item.Metadata.Namespace+"/"+item.Metadata.Name)
+		}
+	}
+	return missing, nil
 }
 
 // scheduleExcludesShareManagers reports whether a Schedule template's selector
