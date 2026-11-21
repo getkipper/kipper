@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -89,7 +90,7 @@ func TestLonghornSettingsFilter_RefusesAManifestItCannotPlaceTheSettingsIn(t *te
 
 func TestInstallLonghorn_AppliesTheFilteredManifest(t *testing.T) {
 	r := pinHost(map[string]string{"get storageclass longhorn-single": "", "get storageclass longhorn-replicated": "", "get nodes.longhorn.io": ""})
-	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil))
+	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil, nil))
 
 	all := strings.Join(r.commands, "\n")
 	install := slices.Index(r.commands, "DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq open-iscsi nfs-common fio cryptsetup-bin dmsetup")
@@ -105,10 +106,29 @@ func TestInstallLonghorn_AppliesTheFilteredManifest(t *testing.T) {
 		"the tag exists before any volume can select it")
 }
 
+func TestInstallLonghornRunsTheEncryptionStepBeforeTheFirstClassRender(t *testing.T) {
+	r := pinHost(map[string]string{"get storageclass longhorn-single": "", "get storageclass longhorn-replicated": "", "get nodes.longhorn.io": ""})
+	ran := -1
+	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil, func() error {
+		ran = len(r.commands)
+		return nil
+	}))
+	require.NotEqual(t, -1, ran, "the step runs")
+	all := strings.Join(r.commands[:ran], "\n")
+	assert.Contains(t, all, "rollout status deployment/longhorn-driver-deployer", "Longhorn runs first")
+	assert.Contains(t, all, "patch nodes.longhorn.io", "and the server carries its storage tags")
+	assert.NotContains(t, all, "kind: StorageClass", "no class exists before encryption is decided")
+
+	r = pinHost(map[string]string{"get storageclass longhorn-single": "", "get storageclass longhorn-replicated": "", "get nodes.longhorn.io": ""})
+	err := installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil, func() error { return errors.New("not ready") })
+	require.ErrorContains(t, err, "not ready")
+	assert.Empty(t, r.ranWith("kind: StorageClass"), "a failed step renders no class")
+}
+
 func TestInstallLonghornRefusesAHostItCannotInstallPackagesOn(t *testing.T) {
 	r := &recordingRunner{}
 
-	err := installLonghorn(r, HostOS{ID: "arch"}, nil)
+	err := installLonghorn(r, HostOS{ID: "arch"}, nil, nil)
 
 	assert.ErrorContains(t, err, "arch")
 	assert.Empty(t, r.commands)
@@ -152,7 +172,7 @@ func TestInstallLonghornReappliesTheInstalledReleaseOnAnExistingCluster(t *testi
 		"current-longhorn-version":              "v1.7.3",
 		"get crd --request-timeout=30s -o name": longhornCRDs,
 	})
-	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil))
+	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil, nil))
 
 	all := strings.Join(r.commands, "\n")
 	assert.Contains(t, all, "longhorn/longhorn/v1.7.3/deploy/longhorn.yaml")
@@ -161,7 +181,7 @@ func TestInstallLonghornReappliesTheInstalledReleaseOnAnExistingCluster(t *testi
 
 func TestInstallLonghornGivesAFreshHostTheTarget(t *testing.T) {
 	r := pinHost(map[string]string{"get storageclass longhorn-single": "", "get storageclass longhorn-replicated": "", "get nodes.longhorn.io": ""})
-	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil))
+	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil, nil))
 
 	assert.Contains(t, strings.Join(r.commands, "\n"), "longhorn/longhorn/"+longhornVersion+"/deploy/longhorn.yaml")
 }
@@ -176,7 +196,7 @@ func TestInstallLonghornFinishesAnUnfinishedHopInsteadOfGoingBack(t *testing.T) 
 		"current-longhorn-version":              "v1.8.2",
 		"get crd --request-timeout=30s -o name": longhornCRDs,
 	})
-	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil))
+	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil, nil))
 
 	all := strings.Join(r.commands, "\n")
 	assert.Contains(t, all, "longhorn/longhorn/v1.9.2/deploy/longhorn.yaml")
@@ -194,7 +214,7 @@ func TestInstallLonghornKeepsTheOldReleaseForAHopThatWasNeverApplied(t *testing.
 		"current-longhorn-version":              "v1.8.2",
 		"get crd --request-timeout=30s -o name": longhornCRDs,
 	})
-	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil))
+	require.NoError(t, installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil, nil))
 
 	all := strings.Join(r.commands, "\n")
 	assert.Contains(t, all, "longhorn/longhorn/v1.8.2/deploy/longhorn.yaml")
@@ -207,7 +227,7 @@ func TestInstallLonghornRefusesAReleaseNewerThanItsTarget(t *testing.T) {
 		"current-longhorn-version":              "v1.13.0",
 		"get crd --request-timeout=30s -o name": longhornCRDs,
 	})
-	err := installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil)
+	err := installLonghorn(r, HostOS{ID: "debian", Family: FamilyDebian}, nil, nil)
 
 	assert.ErrorContains(t, err, "newer than")
 	assert.Empty(t, r.ranWith("kubectl apply"), "nothing is applied")

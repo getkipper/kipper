@@ -68,7 +68,14 @@ its pods and pending pods that could run there. If CPU is short,
 the command suggests service CPU reductions that would make room when possible.
 You apply those changes yourself. Run 'kip upgrade' first if the cluster runs
 an older platform. Running the command again after an
-interruption finishes the install.`,
+interruption finishes the install.
+
+New Longhorn volumes are encrypted with a key kip creates, as on a cluster
+installed with Longhorn. Pass --volume-encryption=false to keep them
+plaintext. If k3s stores the cluster's Secrets unencrypted, volume encryption
+stays off. Volumes created while encryption is off stay plaintext after you run
+'kip cluster volume-encryption enable'. Once a key is recorded, encryption
+cannot be turned off.`,
 	Args:         cobra.NoArgs,
 	SilenceUsage: true,
 	RunE:         runClusterStorageLonghorn,
@@ -111,6 +118,7 @@ func init() {
 	clusterStorageCmd.Flags().Int32("over-provisioning", 0, "how much Longhorn may schedule, as a percentage of each disk's space after its reserve: at least 100")
 	clusterStorageLonghornCmd.Flags().String("ssh-key", "", "path to SSH private key")
 	addSkipMemoryFloorFlag(clusterStorageLonghornCmd)
+	clusterStorageLonghornCmd.Flags().Bool("volume-encryption", true, "encrypt new Longhorn volumes with a key kip creates. Use --volume-encryption=false to keep them plaintext. Once a key is recorded, encryption cannot be turned off")
 	clusterStoragePruneCmd.Flags().BoolP("yes", "y", false, "skip the confirmation prompt")
 	clusterStoragePruneCmd.Flags().String("ssh-key", "", "path to SSH private key")
 	clusterStoragePruneCmd.Flags().String("project", "default", "project namespace of the named service")
@@ -156,7 +164,8 @@ func runClusterStorageLonghorn(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 	defer lc.close()
-	return installer.StorageGrowth{Server: lc.server, Out: os.Stdout, SkipMemoryFloor: skipMemoryFloor(cmd)}.Run()
+	encrypt, _ := cmd.Flags().GetBool("volume-encryption")
+	return installer.StorageGrowth{Server: lc.server, Out: os.Stdout, SkipMemoryFloor: skipMemoryFloor(cmd), NoVolumeEncryption: !encrypt}.Run()
 }
 
 func runClusterStoragePrune(cmd *cobra.Command, args []string) error {

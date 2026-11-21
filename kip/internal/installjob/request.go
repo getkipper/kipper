@@ -44,6 +44,7 @@ type Request struct {
 	Profile             string          `json:"profile,omitempty"`
 	Storage             string          `json:"storage,omitempty"`
 	SkipMemoryFloor     bool            `json:"skip_memory_floor,omitempty"`
+	NoVolumeEncryption  bool            `json:"no_volume_encryption,omitempty"`
 	Backup              *Backup         `json:"backup,omitempty"`
 	Entry               *config.Cluster `json:"entry,omitempty"`
 	BackupRepositoryKey string          `json:"backup_repository_key,omitempty"`
@@ -97,27 +98,28 @@ func ParseRequest(data []byte) (Request, error) {
 // on the server itself.
 func (r Request) Options() installer.Options {
 	opts := installer.Options{
-		KipVersion:       r.KipVersion,
-		Host:             r.Host,
-		Local:            true,
-		Domain:           r.Domain,
-		ConsoleDomain:    r.ConsoleDomain,
-		ConsoleAPIDomain: r.ConsoleAPIDomain,
-		DexDomain:        r.DexDomain,
-		AdminEmail:       r.AdminEmail,
-		Org:              r.Org,
-		OrgDisplayName:   r.OrgDisplayName,
-		Harden:           r.Harden,
-		Firewall:         r.Firewall,
-		AdoptFirewall:    r.AdoptFirewall,
-		AdoptFingerprint: r.AdoptFingerprint,
-		ChangeNetwork:    r.ChangeNetwork,
-		NoSSHRateLimit:   r.NoSSHRateLimit,
-		DNSResolvers:     r.DNSResolvers,
-		TrustedProxies:   r.TrustedProxies,
-		Profile:          r.Profile,
-		Storage:          r.Storage,
-		SkipMemoryFloor:  r.SkipMemoryFloor,
+		KipVersion:         r.KipVersion,
+		Host:               r.Host,
+		Local:              true,
+		Domain:             r.Domain,
+		ConsoleDomain:      r.ConsoleDomain,
+		ConsoleAPIDomain:   r.ConsoleAPIDomain,
+		DexDomain:          r.DexDomain,
+		AdminEmail:         r.AdminEmail,
+		Org:                r.Org,
+		OrgDisplayName:     r.OrgDisplayName,
+		Harden:             r.Harden,
+		Firewall:           r.Firewall,
+		AdoptFirewall:      r.AdoptFirewall,
+		AdoptFingerprint:   r.AdoptFingerprint,
+		ChangeNetwork:      r.ChangeNetwork,
+		NoSSHRateLimit:     r.NoSSHRateLimit,
+		DNSResolvers:       r.DNSResolvers,
+		TrustedProxies:     r.TrustedProxies,
+		Profile:            r.Profile,
+		Storage:            r.Storage,
+		SkipMemoryFloor:    r.SkipMemoryFloor,
+		NoVolumeEncryption: r.NoVolumeEncryption,
 	}
 	if r.BackupRepositoryKey != "" {
 		opts.BackupRepositoryKey = []byte(r.BackupRepositoryKey)

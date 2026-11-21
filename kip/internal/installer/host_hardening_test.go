@@ -134,7 +134,7 @@ func TestHardeningRunsRightAfterTheStoragePackages(t *testing.T) {
 		fail:    map[string]error{"kubectl apply": errors.New("the API server went away")},
 	}
 
-	err := installLonghorn(r, debianHost, hardenAfterStoragePackages(true, r))
+	err := installLonghorn(r, debianHost, hardenAfterStoragePackages(true, r), nil)
 
 	require.Error(t, err, "the manifest step fails")
 	all := strings.Join(r.commands, "\n")

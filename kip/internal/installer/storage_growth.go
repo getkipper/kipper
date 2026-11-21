@@ -28,15 +28,25 @@ const StorageGrowthHardenAnnotation = "kipper.run/storage-growth-harden"
 // existing volumes stay on local-path. Each service moves with
 // 'kip service storage longhorn'.
 type StorageGrowth struct {
-	Server          CommandRunner
-	Out             io.Writer
-	SkipMemoryFloor bool
+	Server             CommandRunner
+	Out                io.Writer
+	SkipMemoryFloor    bool
+	NoVolumeEncryption bool
+}
+
+func (g StorageGrowth) encryptNewStorage() error {
+	return encryptNewStorage(g.Server, g.NoVolumeEncryption, g.writer())
 }
 
 func (g StorageGrowth) printf(format string, args ...any) {
-	if g.Out != nil {
-		_, _ = fmt.Fprintf(g.Out, format, args...)
+	_, _ = fmt.Fprintf(g.writer(), format, args...)
+}
+
+func (g StorageGrowth) writer() io.Writer {
+	if g.Out == nil {
+		return io.Discard
 	}
+	return g.Out
 }
 
 // Run installs Longhorn on the server and records the new storage mode last,
@@ -56,6 +66,11 @@ func (g StorageGrowth) Run() error {
 	}
 	if err := requireStorageMoveSupport(g.Server); err != nil {
 		return err
+	}
+	if !g.NoVolumeEncryption {
+		if err := refuseOutdatedPlatformConfig(g.Server); err != nil {
+			return err
+		}
 	}
 	if err := checkLonghornCPU(g.Server); err != nil {
 		return err
@@ -97,7 +112,7 @@ func (g StorageGrowth) Run() error {
 		return err
 	}
 	g.printf("  Installing Longhorn...\n")
-	if err := InstallLonghornThen(g.Server, hardenAfterStoragePackages(harden, g.Server)); err != nil {
+	if err := InstallLonghornThen(g.Server, hardenAfterStoragePackages(harden, g.Server), g.encryptNewStorage); err != nil {
 		return err
 	}
 	g.stampStorageRestarts()

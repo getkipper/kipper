@@ -63,6 +63,12 @@ func TestCheckLocalPrivileges(t *testing.T) {
 	assert.ErrorContains(t, checkLocalPrivileges(0, "/home/ops"), "HOME=/root")
 }
 
+func TestInstallEncryptsVolumesUnlessTurnedOff(t *testing.T) {
+	flag := installCmd.Flags().Lookup("volume-encryption")
+	require.NotNil(t, flag)
+	assert.Equal(t, "true", flag.DefValue, "new Longhorn clusters encrypt their volumes by default")
+}
+
 func TestInstallLocalFlags(t *testing.T) {
 	for _, name := range []string{"local", "host-maps-here", "result"} {
 		assert.NotNil(t, installCmd.Flags().Lookup(name), "--%s", name)

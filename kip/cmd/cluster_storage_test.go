@@ -201,3 +201,10 @@ func TestOverProvisioningAndTheCopiesOfferCanBeSetTogether(t *testing.T) {
 	offered, _, _ := unstructured.NestedInt64(pc.Object, "spec", "maxCopies")
 	assert.Equal(t, int64(1), offered)
 }
+
+func TestStorageGrowthEncryptsVolumesUnlessTurnedOff(t *testing.T) {
+	flag := clusterStorageLonghornCmd.Flags().Lookup("volume-encryption")
+	require.NotNil(t, flag)
+	assert.Equal(t, "true", flag.DefValue, "growth encrypts new Longhorn volumes like kip install")
+	assert.Contains(t, clusterStorageLonghornCmd.Long, "--volume-encryption=false")
+}

@@ -266,8 +266,8 @@ func triesSSECAutomatically(cfg *BackupStorageConfig, live liveLocation, target 
 func enableSSECWhereSupported(client CommandRunner, cfg *BackupStorageConfig, target backupTarget, check *bucketCheck, live liveLocation, keyExists bool) (bool, string, error) {
 	switch {
 	case cfg == nil:
-		return false, sseWarning("Backups go to MinIO inside the cluster, which keeps Velero's own objects, including every Secret, " +
-			"unencrypted on the server's disk. Use external storage with SSE-C, or native AWS S3, to encrypt them"), nil
+		return false, sseWarning("Backups go to MinIO inside the cluster, and MinIO stores Velero's own objects, including every Secret, without encrypting them itself. " +
+			"Use external storage with SSE-C, or native AWS S3, to have the store encrypt them"), nil
 	case cfg.Endpoint == "":
 		return false, "", nil
 	case cfg.SSECOff:

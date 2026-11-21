@@ -55,14 +55,14 @@ const grantedLease = leaseAcquired + " 7 0123456789abcdef0123456789abcdef"
 func TestInstallSetsUpLonghornInsideTheNodeLease(t *testing.T) {
 	h := &leaseHost{answer: grantedLease}
 	// The empty host has no os-release, which stops the setup at its first read.
-	_ = setUpLonghornStorage(h, false)
+	_ = setUpLonghornStorage(h, false, false)
 	require.NotEmpty(t, h.commands)
 	assert.Contains(t, h.commands[0], "kipper-node-lifecycle.owner", "the first command runs inside the lease")
 }
 
 func TestInstallSetsUpNoLonghornWhileAnotherRunHoldsTheLease(t *testing.T) {
 	h := &leaseHost{answer: leaseHeld + " kip node add 203.0.113.7"}
-	err := setUpLonghornStorage(h, false)
+	err := setUpLonghornStorage(h, false, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "running on this cluster (kip node add 203.0.113.7)")
 	assert.Contains(t, err.Error(), "Longhorn storage was not changed")

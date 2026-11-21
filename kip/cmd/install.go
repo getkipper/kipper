@@ -62,6 +62,7 @@ func init() {
 	installCmd.Flags().String("credentials-file", "", "save the generated admin email and password to a new local file (mode 0600); print them if saving fails")
 	installCmd.Flags().Bool("yes", false, "approve pod network migration or recovery, which may restart k3s; otherwise prompt")
 	installCmd.Flags().Bool("allow-ssh-passwords", false, "leave SSH password login unchanged. By default, kip turns it off after a successful key-only login")
+	installCmd.Flags().Bool("volume-encryption", true, "encrypt new Longhorn volumes with a key kip creates. Use --volume-encryption=false to keep them plaintext. Once a key is recorded, encryption cannot be turned off")
 	installCmd.Flags().Bool("no-ssh-rate-limit", false, "disable UFW SSH rate limiting on Ubuntu and Debian; useful for CI or operators sharing a NAT address")
 	installCmd.Flags().StringSlice("dns-resolver", nil, "upstream DNS resolver CoreDNS forwards external queries to (repeatable; default 1.1.1.1, 8.8.8.8, 9.9.9.9). Set for clusters that must reach internal/corporate DNS.")
 	installCmd.Flags().String("profile", "", "sizing profile: nano, small, medium, large or xlarge (default: picked from the server's RAM and CPUs)")
@@ -118,6 +119,7 @@ func runInstall(cmd *cobra.Command, args []string) error {
 	firewall, _ := cmd.Flags().GetBool("firewall")
 	adoptFirewall, _ := cmd.Flags().GetBool("adopt-firewall")
 	noSSHRateLimit, _ := cmd.Flags().GetBool("no-ssh-rate-limit")
+	volumeEncryption, _ := cmd.Flags().GetBool("volume-encryption")
 	allowSSHPasswords, _ := cmd.Flags().GetBool("allow-ssh-passwords")
 	adminKubeconfig, _ := cmd.Flags().GetBool("admin-kubeconfig")
 	noLogin, _ := cmd.Flags().GetBool("no-login")
@@ -230,6 +232,7 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		Profile:              profile,
 		Storage:              storage,
 		SkipMemoryFloor:      skipMemoryFloor(cmd),
+		NoVolumeEncryption:   !volumeEncryption,
 		DNSResolvers:         dnsResolvers,
 		TrustedProxies:       trustedProxies,
 		KubeconfigMode:       kubeconfigMode,
