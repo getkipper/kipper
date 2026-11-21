@@ -45,6 +45,8 @@ Moving the server into the chosen mode restarts k3s on it: running containers ke
 
 Traffic between pods on different nodes travels inside WireGuard, in both modes. Traffic between the hosts themselves does not, but the kubelet API on port 10250 uses TLS, and Prometheus reads node metrics on port 9100 over TLS with a token.
 
+With [volume encryption](/en/security#volume-encryption), the Longhorn replicas a worker stores are encrypted. The rest of its disk remains plaintext. Shared volumes on kip's Longhorn classes, encrypted or not, are served from the server. On a cluster with Longhorn storage, a node joins only once `cryptsetup` is installed and the `dm_crypt` kernel module loads, and `kip node repair-host` prepares a node that an older kip set up. To retire a worker's disk, remove the worker with `kip node remove`, then wipe the disk.
+
 ## Firewalls
 
 When kip manages the server's firewall, it sets up a host firewall on each new node too, using UFW or firewalld depending on the node's OS, and opens these ports only to the other nodes' addresses (their private addresses in private mode, their public ones in public mode):

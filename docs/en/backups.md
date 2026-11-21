@@ -48,6 +48,8 @@ kip backup create everything --include-system
 
 Use this when your recovery plan requires system resources. It also captures every cluster-wide object, such as ClusterIssuers and ClusterRoles. Review the storage warning above before including Velero’s own namespace.
 
+On a cluster with [volume encryption](/en/security#volume-encryption), the Secret that holds the volume key stays out of these backups, and so do Longhorn's share-manager pods. Create these backups with a version of kip that includes the `kip cluster volume-encryption` command, because older versions include those pods. A cluster installed or upgraded by that version rejects backups that could include `longhorn-system` unless they exclude those pods. This also guards against backups created by older kip versions. Velero's own account is exempt so that scheduled backups keep working, which means a Velero schedule you create yourself must exclude the pods too.
+
 Even here, cert-manager's transient issuance objects (CertificateRequests, Orders, Challenges) stay out of the backup. cert-manager recreates them on demand, and restoring stale issuance state can interfere with renewal.
 
 Every backup also excludes Dex's signing keys and sessions to prevent anyone from using backed-up keys or sessions to create or renew console sessions. Console accounts, OAuth clients and sign-in connectors remain included, along with connector client secrets. Restores exclude keys and sessions even from backups taken before this exclusion was introduced. Restoring into a running cluster preserves its current keys and sessions, so users stay signed in.

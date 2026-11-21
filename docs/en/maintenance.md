@@ -543,6 +543,13 @@ in place. The same steps recover a cluster that is already serving a retired key
 without `--skip-system` needs no extra step, because it reapplies a Traefik chart that does not read the
 copy. Upgrading console-api again to a version that maintains the copy creates or repairs it.
 
+A console-api image that predates volume encryption cannot save changes to the PlatformConfig once
+[volume encryption](/en/security#volume-encryption) is on, because it drops the `spec.volumeEncryption`
+setting and the cluster refuses to turn that setting off. Component changes on the console's Platform page
+then fail, as does the automatic memory increase after an out-of-memory kill. The cluster and its volume
+encryption are unaffected. Run `kip upgrade` without `--image-tag`, using a version of kip that includes the
+`kip cluster volume-encryption` command, to install a console-api that preserves the setting.
+
 ### Recovering from a failed chart upgrade {#recovering-from-a-failed-chart-upgrade}
 
 If a system component upgrade fails (helm release ends in `failed` state), subsequent `kip upgrade` runs may hang on `helm uninstall --wait` while helm-controller tries to reset the release. The fix is to drop the stale helm release secrets and let helm-controller do a fresh install:
@@ -695,6 +702,51 @@ If the wait times out, check `docker logs pg-recovery` for startup errors, such 
 During crash recovery, Postgres uses its write-ahead log to restore committed transactions present in this copy. Load the dump into a service on the new cluster with `kip service import <name> --file app.dump`.
 
 **6. Unmount, then stop the engine.** If you started Postgres, run `docker rm -fv pg-recovery`, which also removes the anonymous volume created from the Postgres image's volume declaration. Then run `umount /mnt/recovery`. Finally, follow the Docker or static pod shutdown instructions in step 4. Stopping the engine while the filesystem is mounted leaves the mount pointing at a device that no longer exists.
+
+#### An encrypted volume {#export-encrypted-replica}
+
+A volume created with [volume encryption](/en/security#volume-encryption) stores its data as ciphertext in its replicas, so you must unlock the device from step 4 before mounting it. Its `volume.meta` contains `"Encrypted":true`. Follow steps 1 to 4, using the `Size` from `volume.meta` unchanged. That size includes the LUKS2 header and can exceed the service's storage size by up to 16 MiB. The engine serves the encrypted device. Before step 5, unlock it with the key file saved by [`kip cluster volume-encryption key export`](/en/security#volume-encryption-key). You need that file to read the data.
+
+The same steps work for a replica directory taken from a copy of a node's disk, such as a provider snapshot of the server, on any Linux host with `open-iscsi` and Docker.
+
+Check that the device uses LUKS encryption. `cryptsetup isLuks` exits with status 0 for a LUKS volume:
+
+```bash
+apt-get install -y cryptsetup   # Use dnf install -y cryptsetup on Rocky Linux or AlmaLinux.
+cryptsetup isLuks /dev/longhorn/<volume name> && echo encrypted
+```
+
+Transfer the key file to the host, for example with `scp <key file> root@<host>:/root/volume.key`, and make it readable only by root. kip writes the key without a trailing newline, and `cryptsetup` reads every byte of the file, so pasting the key into an editor or saving it there may change the file and prevent it from unlocking the volume. For the initial inspection in step 5, open the device read-only and mount the unlocked device instead of `/dev/longhorn/<volume name>`:
+
+```bash
+chmod 600 /root/volume.key
+cryptsetup open --readonly --key-file /root/volume.key /dev/longhorn/<volume name> recovery
+mkdir -p /mnt/recovery
+mount -o ro,noload /dev/mapper/recovery /mnt/recovery
+```
+
+Before replaying the journal, finish the initial inspection in this order: unmount the filesystem, close the unlocked device, then stop the engine as in step 4. Make a fresh working copy as in step 3 and start the engine on it as in step 4. Then open the device without `--readonly`, because the replay writes to it. The writes go to that working copy only:
+
+```bash
+umount /mnt/recovery
+cryptsetup close recovery
+docker stop -t 60 longhorn-recovery
+docker rm longhorn-recovery
+# Check that /dev/longhorn/<volume name> is gone to avoid reusing a stale device.
+# Use a fresh working copy and restart the engine as in steps 3 and 4 before continuing.
+cryptsetup open --key-file /root/volume.key /dev/longhorn/<volume name> recovery
+mount -o ro /dev/mapper/recovery /mnt/recovery
+```
+
+Copy the data off as in step 5. In step 6, close the unlocked device after unmounting and before stopping the engine, then delete the key file from the host:
+
+```bash
+umount /mnt/recovery
+cryptsetup close recovery
+docker stop -t 60 longhorn-recovery
+docker rm longhorn-recovery
+shred -u /root/volume.key
+```
 
 ## Host maintenance and recovery
 

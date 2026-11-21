@@ -595,7 +595,7 @@ func TestStatusWarnsWhenTheSettingCannotBeReadWithARecord(t *testing.T) {
 
 func TestStatusNeverCallsVolumesOnAMissingReplacementKeyLost(t *testing.T) {
 	got := volumeEncryptionStatus(t, false, withEncryptedClasses(recordOn("replacingKey", "true")), longhornVolume("pvc-1", true, "shop", "data-db-0"))
-	assert.Contains(t, got, "k3s etcd snapshot")
+	assert.Contains(t, got, "import a copy of the replacement key with 'kip cluster volume-encryption key import --from <file>', which asks for confirmation in a terminal")
 	assert.NotContains(t, got, "cannot be unlocked")
 	assert.NotContains(t, got, "Delete")
 }
@@ -617,7 +617,7 @@ func TestStatusTreatsAnEmptyReplacementValueLikeAMissingSecret(t *testing.T) {
 
 			got = volumeEncryptionStatus(t, false, withEncryptedClasses(recordOn("replacingKey", "true"), volumeKeySecret(statusOtherKey, edit)), longhornVolume("pvc-1", true, "shop", "data-db-0"))
 			assert.Contains(t, got, "✗  The Secret longhorn-system/longhorn-crypto holds no key while kip is replacing the volume encryption key, and encrypted volumes exist")
-			assert.Contains(t, got, "k3s etcd snapshot")
+			assert.Contains(t, got, "'kip cluster volume-encryption key import --from <file>'")
 		})
 	}
 }
