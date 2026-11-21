@@ -528,7 +528,7 @@ func TestImportVolumeKeyRefusesWhileTheReplacementKeyIsMissing(t *testing.T) {
 	_, _, err := importKey(s, keyFile(t, testVolumeKey, 0o600), "")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "encrypted volumes exist: pvc-2 (no claim), shop/data-db-0")
-	assert.Contains(t, err.Error(), "k3s etcd snapshot")
+	assert.Contains(t, err.Error(), "confirmation in a terminal")
 	assert.Contains(t, err.Error(), "nothing was changed")
 	assert.NotContains(t, err.Error(), "elete")
 	assert.Nil(t, s.secret)
@@ -690,7 +690,7 @@ func TestRestoreKeyAdviceFollowsWhatTheSecretHoldsAndTheExport(t *testing.T) {
 	assert.Equal(t, RewriteKeyAdvice(unexported), RestoreKeyAdvice(unexported, recorded))
 	assert.Equal(t, RewriteKeyAdvice(exported), RestoreKeyAdvice(exported, recorded))
 	assert.Equal(t, displace, RestoreKeyAdvice(exported, other))
-	assert.Equal(t, displace+" if the recorded key was saved, or put it back from a k3s etcd snapshot taken while it was live", RestoreKeyAdvice(unexported, other))
+	assert.Equal(t, displace+" if the recorded key was saved, or import it from a copy of the server's disk taken while it was live", RestoreKeyAdvice(unexported, other))
 }
 
 func TestMissingKeyDescribesAnAbsentAndAnEmptySecret(t *testing.T) {

@@ -85,10 +85,11 @@ func RewriteKeyAdvice(rec VolumeEncryptionRecord) string {
 }
 
 // RestoreKeyAdvice returns instructions for restoring the recorded key. An
-// empty value gets MissingKeyAdvice and the recorded value gets
-// RewriteKeyAdvice. Any other value must be exported first so import can
-// verify that a copy exists before replacing it. A key that was never exported
-// may have no saved file, so the advice then also names a k3s etcd snapshot.
+// empty value gets MissingKeyAdvice, and the recorded value gets RewriteKeyAdvice.
+// For any other value, it advises exporting a copy so import can verify that
+// the value was saved before replacing it. If the recorded key was never
+// exported, this advice also suggests recovering it from a server disk copy
+// taken while the key was stored there, because there may be no saved key file.
 func RestoreKeyAdvice(rec VolumeEncryptionRecord, live LiveVolumeKey) string {
 	switch {
 	case len(live.Value) == 0:
@@ -98,7 +99,7 @@ func RestoreKeyAdvice(rec VolumeEncryptionRecord, live LiveVolumeKey) string {
 	}
 	advice := "Save what it holds with 'kip cluster volume-encryption key export --to <saved>', then restore the recorded key with 'kip cluster volume-encryption key import --from <file> --displaced <saved>'"
 	if !rec.Exported {
-		advice += " if the recorded key was saved, or put it back from a k3s etcd snapshot taken while it was live"
+		advice += " if the recorded key was saved, or import it from a copy of the server's disk taken while it was live"
 	}
 	return advice
 }
@@ -508,7 +509,7 @@ func refuseWhileReplacementKeyMissing(client CommandRunner) error {
 	for _, v := range volumes {
 		names = append(names, v.String())
 	}
-	return fmt.Errorf("the Secret %s holds no key while kip is replacing the volume encryption key, and encrypted volumes exist: %s. kip cannot tell which key these volumes need. A volume created during replacement may need the replacement key that was stored only in that Secret. Writing any other key would make the cluster look healthy while that volume still cannot attach, so nothing was changed. kip leaves the volumes unchanged. To restore them, put a copy of the replacement key back in the Secret, for example from a k3s etcd snapshot taken while the key was live. Then run 'kip cluster volume-encryption enable' to record it", name, strings.Join(names, ", "))
+	return fmt.Errorf("the Secret %s holds no key while kip is replacing the volume encryption key, and encrypted volumes exist: %s. kip cannot tell which key these volumes need. A volume created during replacement may need the replacement key that was stored only in that Secret. Writing any other key would make the cluster look healthy while that volume still cannot attach, so nothing was changed. kip leaves the volumes unchanged. To restore them, import a copy of the replacement key with 'kip cluster volume-encryption key import --from <file>', which asks for confirmation in a terminal because kip cannot check it. Then run 'kip cluster volume-encryption enable' to record it", name, strings.Join(names, ", "))
 }
 
 // ImportResult describes a key import. Changed reports a successful write,

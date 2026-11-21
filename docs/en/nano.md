@@ -52,9 +52,9 @@ A nano cluster grows without moving to a new one. Resize the server to at least 
 kip cluster storage longhorn
 ```
 
-The command prepares the host (kernel modules, iSCSI and NFS packages, and earlier image cleanup), installs Longhorn and records Longhorn as the cluster's storage mode. Apps and services keep running during the switch. Host preparation restarts k3s if needed to load the image cleanup settings, and the Kubernetes API pauses briefly during the restart. Afterward new volumes get one Longhorn copy, `kip node add` accepts workers, and shared (ReadWriteMany) volumes work. It ends with a list of the service volumes still on local storage and the command that moves each one. If it is interrupted, run it again and it continues.
+The command prepares the host (kernel modules, iSCSI and NFS packages, and earlier image cleanup), installs Longhorn and records Longhorn as the cluster's storage mode. It also turns on [volume encryption](/en/security#volume-encryption) for new Longhorn volumes when k3s encrypts the cluster's Secrets, as on a new cluster. Pass `--volume-encryption=false` to keep them plaintext. Volumes created while encryption is off stay plaintext after you turn it on later, and once kip has recorded a key, encryption cannot be turned off. Apps and services keep running during the switch. Host preparation restarts k3s if needed to load the image cleanup settings, and the Kubernetes API pauses briefly during the restart. Afterward new volumes get one Longhorn copy, `kip node add` accepts workers, and shared (ReadWriteMany) volumes work. It ends with a list of the service volumes still on local storage and the command that moves each one. If it is interrupted, run it again and it continues.
 
-The platform's own volumes (the registry, MinIO and Loki) stay on local storage on the server. They keep working, and the server's disk keeps holding images, backups and logs.
+The platform's own volumes (the registry, MinIO and Loki) stay on local storage on the server. They keep working, and the server's disk keeps holding images, backups and logs. Volume encryption covers Longhorn volumes only, so these stay unencrypted.
 
 ### 3. Move each service's data
 

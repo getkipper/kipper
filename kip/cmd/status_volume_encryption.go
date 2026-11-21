@@ -425,7 +425,7 @@ func reportKeyReplacement(out io.Writer, name string, rec installer.VolumeEncryp
 	case len(live.Value) > 0:
 		say(out, "    ⚠  kip is replacing the volume encryption key: %s\n", installer.UnrecordedKeyAdvice(live))
 	case encrypted:
-		say(out, "    ✗  The Secret %s holds no key while kip is replacing the volume encryption key, and encrypted volumes exist. kip cannot tell which key they need. A volume created during replacement may need the replacement key, which was stored only in that Secret. kip leaves the volumes unchanged. To restore them, put a copy of the replacement key back in the Secret, for example from a k3s etcd snapshot taken while the key was live. Then run 'kip cluster volume-encryption enable' to record it. Until the key is restored, enable stops in this state\n", name)
+		say(out, "    ✗  The Secret %s holds no key while kip is replacing the volume encryption key, and encrypted volumes exist. kip cannot tell which key they need. A volume created during replacement may need the replacement key, which was stored only in that Secret. kip leaves the volumes unchanged. To restore them, import a copy of the replacement key with 'kip cluster volume-encryption key import --from <file>', which asks for confirmation in a terminal because kip cannot check it. Then run 'kip cluster volume-encryption enable' to record it. Until the key is restored, enable stops in this state\n", name)
 		return true
 	case unknown:
 		say(out, "    ✗  The Secret %s holds no key while kip is replacing the volume encryption key, and kip could not read the Longhorn volumes to tell whether one used the missing key. 'kip cluster volume-encryption enable' stops until kip can read the volumes\n", name)

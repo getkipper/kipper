@@ -208,7 +208,7 @@ func TestEstablishVolumeKeyAsksBeforeAdoptingAKeyEncryptedVolumesMayUse(t *testi
 	assert.Contains(t, note, "fingerprint "+testVolumeKeyFP)
 	assert.Contains(t, note, "2 encrypted Longhorn volumes exist (1 attached)")
 	assert.Contains(t, note, "cannot tell whether every one of them was created with this key")
-	assert.Contains(t, note, "k3s etcd snapshot")
+	assert.Contains(t, note, "copy of the server's disk")
 
 	s = &volumeKeyServer{secret: withLastApplied(keySecret(testVolumeKey)), volumes: encryptedVolumes}
 	rec, err = establishVolumeKey(s, nil, enableKeyOptions{Now: enableNow, Confirm: func(string) error { return nil }})
@@ -267,6 +267,10 @@ func TestEstablishVolumeKeyMintsNothingWhileEncryptedVolumesNeedAMissingKey(t *t
 		_, err := establishVolumeKey(s, nil, enableKeyOptions{Now: enableNow})
 		require.Error(t, err, name)
 		assert.Contains(t, err.Error(), "Nothing was changed", name)
+		if name != "volumes unreadable" {
+			assert.Contains(t, err.Error(), "copy of the server's disk taken while the key was live", name)
+			assert.Contains(t, err.Error(), "Import the key with 'kip cluster volume-encryption key import --from <file>'", name)
+		}
 		assert.Nil(t, s.record, name)
 		assert.NotContains(t, strings.Join(s.commands, "\n"), "/dev/urandom", name)
 	}
@@ -492,6 +496,9 @@ func TestEstablishVolumeKeyKeepsALostKeyWhileItMayStillBeNeeded(t *testing.T) {
 		_, err := establishFromRecord(t, c.server, enableKeyOptions{Now: enableNow})
 		require.Error(t, err, c.name)
 		assert.Contains(t, err.Error(), c.want, c.name)
+		if c.name == "encrypted volumes" {
+			assert.Contains(t, err.Error(), "or import it from a copy of the server's disk taken while it was live", c.name)
+		}
 		assert.Equal(t, before, c.server.record, "%s: the record is unchanged", c.name)
 		assert.Nil(t, c.server.secret, c.name)
 	}
@@ -625,6 +632,7 @@ func TestEstablishVolumeKeyFinishesAReplacementInterruptedAfterTheKeyWasWritten(
 	lost := &volumeKeyServer{record: maps.Clone(s.record), volumes: encryptedVolumes, generate: otherVolumeKey}
 	_, err = establishFromRecord(t, lost, enableKeyOptions{Now: enableNow})
 	require.ErrorContains(t, err, "encrypted volumes exist", "a volume may need the lost replacement key")
+	require.ErrorContains(t, err, "import a copy of the replacement key with 'kip cluster volume-encryption key import --from <file>', which asks for confirmation in a terminal")
 	assert.Equal(t, s.record, lost.record)
 	assert.NotContains(t, strings.Join(lost.commands, "\n"), "/dev/urandom")
 

@@ -271,7 +271,7 @@ func establishVolumeKey(client CommandRunner, rec *VolumeEncryptionRecord, opts 
 	switch {
 	case !live.Exists || len(live.Value) == 0:
 		if len(volumes) > 0 {
-			return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key, but encrypted volumes exist: %s. They need a key this cluster no longer holds, so kip leaves the Secret unchanged. Nothing was changed. Put the key back in the Secret, for example from a k3s etcd snapshot, and run this command again", name, volumeNames(volumes))
+			return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key, but encrypted volumes exist: %s. They need a key this cluster no longer holds, so kip leaves the Secret unchanged. Nothing was changed. Import the key with 'kip cluster volume-encryption key import --from <file>'. Use a saved key file or recover the key from a copy of the server's disk taken while the key was live. Then run this command again", name, volumeNames(volumes))
 		}
 		fingerprint, err = generateVolumeKey(client, live)
 	case CheckVolumeKey(live.Value) == nil:
@@ -342,7 +342,7 @@ func confirmAdoption(live LiveVolumeKey, volumes []EncryptedVolume, confirm func
 			attached++
 		}
 	}
-	return confirm(fmt.Sprintf("ConfigMap %s/%s, kip's record of the key, is missing. The Secret %s/%s holds a key with fingerprint %s, and %d encrypted Longhorn %s (%d attached). kip cannot tell whether every one of them was created with this key. Recording it makes kip trust it for new volumes and for key import and export, and import then refuses any other key. A volume created with another key will fail to attach, and the Secret no longer holds that key. A k3s etcd snapshot taken before the Secret changed may still hold it.",
+	return confirm(fmt.Sprintf("ConfigMap %s/%s, kip's record of the key, is missing. The Secret %s/%s holds a key with fingerprint %s. %d encrypted Longhorn %s (%d attached). kip cannot tell whether every one of them was created with this key. Recording it makes kip trust it for new volumes and for key import and export, and import then refuses any other key. A volume created with another key will fail to attach, and the Secret no longer holds that key. A copy of the server's disk taken before the Secret changed may still hold it.",
 		NodeRecordsNamespace, VolumeEncryptionConfigMap, VolumeKeyNamespace, VolumeKeySecret, VolumeKeyFingerprint(live.Value), len(volumes), plural(len(volumes), "volume exists", "volumes exist"), attached))
 }
 
@@ -389,7 +389,7 @@ func replaceLostVolumeKey(client CommandRunner, rec VolumeEncryptionRecord, live
 		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key, and kip could not read the Longhorn volumes to tell whether one needs it (%w). Nothing was changed. Run the command again once the volumes can be read", name, err)
 	}
 	if len(volumes) > 0 {
-		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key, and encrypted volumes exist: %s. They need the recorded key (fingerprint %s), so kip creates no new one. Nothing was changed. Restore it with 'kip cluster volume-encryption key import --from <file>' if it was saved, or put it back from a k3s etcd snapshot taken while it was live", name, volumeNames(volumes), rec.Fingerprint)
+		return VolumeEncryptionRecord{}, fmt.Errorf("the Secret %s holds no key, and encrypted volumes exist: %s. They need the recorded key (fingerprint %s), so kip creates no new one. Nothing was changed. Restore it with 'kip cluster volume-encryption key import --from <file>' if it was saved, or import it from a copy of the server's disk taken while it was live", name, volumeNames(volumes), rec.Fingerprint)
 	}
 	if err := patchVolumeEncryptionRecord(client, map[string]string{"replacingKey": "true"}); err != nil {
 		return VolumeEncryptionRecord{}, fmt.Errorf("recording that kip is replacing the volume encryption key failed: %w. Nothing else was changed", err)
