@@ -56,6 +56,7 @@ type Options struct {
 	ConfirmNetworkChange func(question string) bool
 	CredentialsFile      string
 	SkipMemoryFloor      bool
+	NoVolumeEncryption   bool
 }
 
 // Result contains installation outputs, including those available after a failure.
@@ -143,15 +144,18 @@ func previewAdoption(client CommandRunner, host string, audit FirewallAudit, mes
 	return p.Possible, p.Reason, p.Question(host), p.Fingerprint, err
 }
 
-// setUpLonghornStorage installs Longhorn, renders its storage classes and
-// records the host configuration inside the node lifecycle lease. This
-// serializes setup with other lease holders that change Longhorn or read the
-// volume encryption record. The lease is released before backup setup takes
-// its own. Host configuration recording failures are printed and allow
-// installation to continue.
-func setUpLonghornStorage(client CommandRunner, harden bool) error {
+// setUpLonghornStorage installs Longhorn, turns on volume encryption for new
+// storage when k3s Secrets encryption is enabled and plaintext is false,
+// renders its storage classes and records the host configuration inside the
+// node lifecycle lease. This serializes setup
+// with other lease holders that change Longhorn or read the volume encryption
+// record. The lease is released before backup setup takes its own. Host
+// configuration recording failures are printed and allow installation to
+// continue.
+func setUpLonghornStorage(client CommandRunner, harden, plaintext bool) error {
 	return WithNodeLease(client, "kip install", "Longhorn storage", func(c CommandRunner) error {
-		if err := InstallLonghornThen(c, hardenAfterStoragePackages(harden, c)); err != nil {
+		encrypt := func() error { return encryptNewStorage(c, plaintext, os.Stdout) }
+		if err := InstallLonghornThen(c, hardenAfterStoragePackages(harden, c), encrypt); err != nil {
 			return err
 		}
 		// Record the host configuration now that the node exists.
@@ -793,7 +797,7 @@ func Run(opts Options) (*Result, error) {
 			if storageMode == StorageLocal {
 				return checkLocalPathStorage(client)
 			}
-			return setUpLonghornStorage(client, opts.Harden)
+			return setUpLonghornStorage(client, opts.Harden, opts.NoVolumeEncryption)
 		}},
 		{"Installing KEDA autoscaler", func() error {
 			return InstallKEDA(client, effectivePlatform.Profile)

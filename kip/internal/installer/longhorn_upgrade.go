@@ -153,7 +153,7 @@ func (u LonghornUpgrade) Apply(client CommandRunner) error {
 		steps++
 	}
 	if steps == 0 {
-		if err := installLonghorn(client, host, nil); err != nil {
+		if err := installLonghorn(client, host, nil, nil); err != nil {
 			return err
 		}
 		u.pruneEngineImages(client)

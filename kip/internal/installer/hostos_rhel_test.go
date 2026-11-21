@@ -154,7 +154,7 @@ func TestK3sSELinuxConfigOnlyOnRHEL(t *testing.T) {
 
 func TestLonghornEnablesIscsidOnRHEL(t *testing.T) {
 	r := pinHost(nil)
-	require.NoError(t, installLonghorn(r, rhel10Host, nil))
+	require.NoError(t, installLonghorn(r, rhel10Host, nil, nil))
 	assert.Contains(t, r.commands[0], "for p in iscsi-initiator-utils nfs-utils fio cryptsetup; do rpm -q --quiet")
 	assert.Contains(t, r.commands[1], "dnf install -y -q --setopt=exit_on_lock=True --refresh iscsi-initiator-utils nfs-utils fio cryptsetup")
 	assert.Equal(t, "systemctl enable --now iscsid", r.commands[2])

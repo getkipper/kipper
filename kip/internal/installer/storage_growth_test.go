@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"strconv"
@@ -28,9 +29,15 @@ func TestStorageGrowthRefusesBeforeTouchingTheHost(t *testing.T) {
 			{contains: "{.spec.storage}", out: "local"},
 			{contains: "validatingadmissionpolicy", out: ""},
 		}, "kip upgrade"},
+		"platform without the volume encryption setting": {[]route{
+			{contains: "{.spec.storage}", out: "local"},
+			{contains: "validatingadmissionpolicy", out: platform.StorageMovePodsPolicy},
+			{contains: "volumeEncryption", out: "setting="},
+		}, "kip upgrade"},
 		"no CPU left for Longhorn": {[]route{
 			{contains: "{.spec.storage}", out: "local"},
 			{contains: "validatingadmissionpolicy", out: platform.StorageMovePodsPolicy},
+			{contains: "volumeEncryption", out: "setting=on"},
 			{contains: "get nodes", out: listJSON(t, cpuNode("server", "2"))},
 			{contains: "get pods", out: projectedPods(t, cpuPod("shop", "pg2-0", "server", "1000m"), cpuPod("kube-system", "platform", "server", "905m"))},
 			{contains: "get namespaces", out: `{"items":[]}`},
@@ -38,6 +45,7 @@ func TestStorageGrowthRefusesBeforeTouchingTheHost(t *testing.T) {
 		"no CPU left for Longhorn behind a kubectl warning": {[]route{
 			{contains: "{.spec.storage}", out: "local"},
 			{contains: "validatingadmissionpolicy", out: platform.StorageMovePodsPolicy},
+			{contains: "volumeEncryption", out: "setting=on"},
 			{contains: "get nodes", out: "Warning: v1 Node is deprecated\n" + listJSON(t, cpuNode("server", "2"))},
 			{contains: "get pods", out: projectedPods(t, cpuPod("shop", "pg2-0", "server", "1000m"), cpuPod("kube-system", "platform", "server", "905m"))},
 			{contains: "get namespaces", out: `{"items":[]}`},
@@ -49,7 +57,9 @@ func TestStorageGrowthRefusesBeforeTouchingTheHost(t *testing.T) {
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tc.want)
 			for _, c := range host.commands {
-				assert.NotContains(t, c, "patch platformconfig")
+				if !strings.Contains(c, "--dry-run=server") {
+					assert.NotContains(t, c, "patch platformconfig")
+				}
 				assert.NotContains(t, c, "longhorn.yaml")
 			}
 		})
@@ -399,4 +409,36 @@ func TestStorageGrowthLowersImageGCBeforeInstallingLonghorn(t *testing.T) {
 	assert.True(t, host.ran(imageGCDropIn), strings.Join(host.commands, "\n"))
 	assert.True(t, host.ran("systemctl restart k3s"))
 	assert.Contains(t, out.String(), "Restarting k3s")
+}
+
+// With the opt-out, growth needs no volume encryption setting on the platform.
+func TestStorageGrowthOptOutSkipsTheVolumeEncryptionCheck(t *testing.T) {
+	host := &routedRunner{routes: []route{
+		{contains: "{.spec.storage}", out: "local"},
+		{contains: "validatingadmissionpolicy", out: platform.StorageMovePodsPolicy},
+		{contains: "volumeEncryption", out: "setting="},
+		{contains: "get nodes", out: listJSON(t, cpuNode("server", "2"))},
+		{contains: "get pods", out: projectedPods(t, cpuPod("shop", "pg2-0", "server", "1000m"), cpuPod("kube-system", "platform", "server", "905m"))},
+		{contains: "get namespaces", out: `{"items":[]}`},
+	}}
+	err := StorageGrowth{Server: host, NoVolumeEncryption: true}.Run()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "240m", "the run reaches the CPU check")
+	for _, c := range host.commands {
+		assert.NotContains(t, c, "volumeEncryption")
+	}
+}
+
+// The growth hook passes the opt-out to the same default-on step kip install runs.
+func TestStorageGrowthEncryptsNewStorageUnlessOptedOut(t *testing.T) {
+	calls := fakeEnable(t, EnableResult{Fingerprint: testVolumeKeyFP}, nil)
+	var out bytes.Buffer
+	require.NoError(t, StorageGrowth{Server: newStorageHost(nil), Out: &out}.encryptNewStorage())
+	assert.Equal(t, 1, *calls)
+	assert.Contains(t, out.String(), "Volume encryption is on for new Longhorn volumes")
+
+	out.Reset()
+	require.NoError(t, StorageGrowth{Server: newStorageHost(nil), Out: &out, NoVolumeEncryption: true}.encryptNewStorage())
+	assert.Equal(t, 1, *calls, "the opt-out leaves the new storage plaintext")
+	assert.Contains(t, out.String(), "Volume encryption stays off because you passed --volume-encryption=false")
 }

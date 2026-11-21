@@ -644,7 +644,8 @@ func TestInClusterMinIOBackupsWarn(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.False(t, on)
-	assert.Contains(t, notice, "MinIO")
+	assert.Contains(t, notice, "MinIO stores Velero's own objects, including every Secret, without encrypting them itself")
+	assert.NotContains(t, notice, "disk", "MinIO's volume may itself be an encrypted Longhorn volume")
 }
 
 func TestAnUpgradeWithoutCredentialsStaysQuiet(t *testing.T) {

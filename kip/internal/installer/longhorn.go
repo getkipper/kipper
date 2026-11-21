@@ -60,18 +60,21 @@ var longhornSettingsAwk = func() string {
 // and waits for the driver deployer. Read, apply and readiness failures return
 // an error and may leave completed changes in place.
 func InstallLonghorn(client CommandRunner) error {
-	return InstallLonghornThen(client, nil)
+	return InstallLonghornThen(client, nil, nil)
 }
 
 // InstallLonghornThen installs Longhorn, calling afterPackages when non-nil
 // after ensuring host packages are installed and starting required services, before
-// configuring multipath or deploying Longhorn. A callback error stops installation.
-func InstallLonghornThen(client CommandRunner, afterPackages func() error) error {
+// configuring multipath or deploying Longhorn. beforeClasses, when non-nil, runs
+// after the driver deployer rolls out and the server is tagged, before kip
+// renders its storage classes. A callback error stops installation and leaves
+// completed changes in place.
+func InstallLonghornThen(client CommandRunner, afterPackages, beforeClasses func() error) error {
 	host, err := DetectHostOS(client)
 	if err != nil {
 		return fmt.Errorf("installing longhorn dependencies: %w", err)
 	}
-	return installLonghorn(client, host, afterPackages)
+	return installLonghorn(client, host, afterPackages, beforeClasses)
 }
 
 // installStorageDependencies prepares a host for Longhorn. afterPackages runs
@@ -131,7 +134,7 @@ func installStoragePackages(client CommandRunner, host HostOS, out io.Writer) er
 	return nil
 }
 
-func installLonghorn(client CommandRunner, host HostOS, afterPackages func() error) error {
+func installLonghorn(client CommandRunner, host HostOS, afterPackages, beforeClasses func() error) error {
 	if err := installStorageDependencies(client, host, afterPackages); err != nil {
 		return err
 	}
@@ -158,6 +161,11 @@ func installLonghorn(client CommandRunner, host HostOS, afterPackages func() err
 	// Use one replica on the server for databases, the registry and backup storage.
 	if _, err := tagServerStorage(client, serverStorageWait); err != nil {
 		return err
+	}
+	if beforeClasses != nil {
+		if err := beforeClasses(); err != nil {
+			return err
+		}
 	}
 	if err := ensureStorageClasses(client, serverStorageWait); err != nil {
 		return err
