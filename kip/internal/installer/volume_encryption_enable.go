@@ -627,8 +627,9 @@ func checkBackupsForEncryption(client CommandRunner, rec *VolumeEncryptionRecord
 
 // schedulesWithoutShareManagerExclusion returns namespace/name entries across
 // all namespaces for Velero schedules missing the share-manager exclusion
-// recognized by scheduleExcludesShareManagers. A missing Schedule resource
-// returns nil without an error. Read and JSON decoding failures return errors.
+// recognized by backupscope.SelectorsExcludeShareManagers. A missing Schedule
+// resource returns nil without an error. Read and JSON decoding failures return
+// errors.
 func schedulesWithoutShareManagerExclusion(client CommandRunner) ([]string, error) {
 	out, err := client.Run(backupSchedulesQuery)
 	if err != nil {
@@ -653,29 +654,11 @@ func schedulesWithoutShareManagerExclusion(client CommandRunner) ([]string, erro
 	}
 	var missing []string
 	for _, item := range list.Items {
-		if !scheduleExcludesShareManagers(item.Spec.Template) {
+		if !backupscope.SelectorsExcludeShareManagers(item.Spec.Template) {
 			missing = append(missing, item.Metadata.Namespace+"/"+item.Metadata.Name)
 		}
 	}
 	return missing, nil
-}
-
-// scheduleExcludesShareManagers reports whether a Schedule template's selector
-// contains the NotIn exclusion recognized by backupscope.ExcludesShareManagers.
-// Every branch of a nonempty orLabelSelectors must contain it. Otherwise,
-// labelSelector must contain it.
-func scheduleExcludesShareManagers(template map[string]any) bool {
-	if branches, ok := template["orLabelSelectors"].([]any); ok && len(branches) > 0 {
-		for _, b := range branches {
-			selector, _ := b.(map[string]any)
-			if !backupscope.ExcludesShareManagers(selector) {
-				return false
-			}
-		}
-		return true
-	}
-	selector, _ := template["labelSelector"].(map[string]any)
-	return backupscope.ExcludesShareManagers(selector)
 }
 
 // shareManagerPinDrift reads the live share-manager pin policy and binding and

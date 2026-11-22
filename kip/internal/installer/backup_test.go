@@ -159,6 +159,7 @@ func TestVeleroManifestSchedulesBackUpKipperClusterObjects(t *testing.T) {
 		assert.Equal(t, map[string]any{"matchExpressions": []any{map[string]any{
 			"key": backupscope.ShareManagerLabel, "operator": "NotIn", "values": []any{backupscope.ShareManagerComponent},
 		}}}, template["labelSelector"], "%s: share-manager pods stay out of scheduled backups", name)
+		assert.False(t, backupscope.LacksShareManagerExclusion(template), "%s: kip doctor accepts kip's own schedules", name)
 	}
 }
 

@@ -36,6 +36,13 @@ func TestWriteBackupHealth(t *testing.T) {
 	assert.Contains(t, out.String(), "⚠  the last velero-daily-apps backup velero-daily-apps-20261021030000 partially failed with 1 error")
 
 	out.Reset()
+	writeBackupHealth(&out, doctor.BackupState{Configured: true, ReadOnly: true, Schedules: []doctor.BackupSchedule{
+		{Name: "user-all", Cron: "0 4 * * *", Paused: true, LacksShareManagerExclusion: true},
+	}}, nil, now)
+	assert.Contains(t, out.String(), "⚠  no active backup schedules, and the backup storage is read-only")
+	assert.Contains(t, out.String(), "the Velero schedule user-all can back up longhorn-system without excluding Longhorn's share-manager pods")
+
+	out.Reset()
 	writeBackupHealth(&out, doctor.BackupState{}, errors.New("forbidden"), now)
 	assert.Contains(t, out.String(), "not checked (could not read the backups): forbidden")
 }
