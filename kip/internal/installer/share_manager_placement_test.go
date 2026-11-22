@@ -58,7 +58,7 @@ func TestOffServerShareManagersReadsThePodsAndServers(t *testing.T) {
 		"get pv ":                                         "driver.longhorn.io\tpvc-a\tlonghorn-replicated\n",
 		"get storageclasses ":                             "longhorn-replicated\tnode-role.kubernetes.io/control-plane:true\ncustom\t\n",
 	}}
-	got, err := offServerShareManagers(h)
+	got, err := ReadOffServerShareManagers(h)
 	require.NoError(t, err)
 	assert.Equal(t, []OffServerShareManager{{Pod: "share-manager-pvc-a", Node: "worker-1", Volume: "pvc-a", Class: "longhorn-replicated", Pinned: true}}, got)
 }
@@ -80,7 +80,7 @@ func TestShareManagerClassesComeFromTheVolumesAndClasses(t *testing.T) {
 
 func TestOffServerShareManagersReportsAFailedRead(t *testing.T) {
 	h := &drainHost{failures: map[string]string{"get pods -l longhorn.io/component=share-manager": "the server is unavailable"}}
-	_, err := offServerShareManagers(h)
+	_, err := ReadOffServerShareManagers(h)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "listing the Longhorn share-manager pods")
 }

@@ -136,7 +136,7 @@ func unreadSnapshot(cause error) doctor.Snapshot {
 	err := cause
 	missing := map[doctor.Part]error{}
 	for _, p := range []doctor.Part{doctor.PartNodes, doctor.PartWorkloads, doctor.PartHopCert, doctor.PartTraefikCopy,
-		doctor.PartTLSStores, doctor.PartClusterHost, doctor.PartProfile, doctor.PartStorage, doctor.PartHeartbeat, doctor.PartBackups} {
+		doctor.PartTLSStores, doctor.PartClusterHost, doctor.PartProfile, doctor.PartStorage, doctor.PartHeartbeat, doctor.PartBackups, doctor.PartVolumeEncryption} {
 		missing[p] = err
 	}
 	return doctor.Snapshot{Missing: missing}
@@ -151,6 +151,9 @@ func collectDoctorResults(ctx context.Context, cluster *config.Cluster, runner d
 	kube := kubernetesAPIChecks(ctx, cluster)
 	kube = append(kube, doctor.CheckNodes(snap))
 	if r, ok := checkLonghornHosts(snap); ok {
+		kube = append(kube, r)
+	}
+	if r, ok := doctor.CheckVolumeEncryption(snap); ok {
 		kube = append(kube, r)
 	}
 	kube = append(kube, doctor.CheckWorkloads(snap)...)

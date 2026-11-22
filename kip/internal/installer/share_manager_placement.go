@@ -137,10 +137,12 @@ func encryptedShareManager(spec corev1.PodSpec) bool {
 	return false
 }
 
-// offServerShareManagers reads the share-manager pods and the server nodes and
-// returns OffServerShareManagers for them. Read and decoding failures return
-// an error.
-func offServerShareManagers(client CommandRunner) ([]OffServerShareManager, error) {
+// ReadOffServerShareManagers reads Longhorn share-manager pods, server nodes,
+// persistent volumes and storage classes. It returns encrypted share managers
+// scheduled outside the servers, sorted by pod name, or nil if none qualify.
+// Unscheduled and terminating pods are skipped. Read and decoding failures
+// return an error.
+func ReadOffServerShareManagers(client CommandRunner) ([]OffServerShareManager, error) {
 	off, _, _, err := shareManagerPlacement(client)
 	return off, err
 }

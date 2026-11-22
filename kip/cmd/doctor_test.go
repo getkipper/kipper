@@ -254,3 +254,36 @@ func TestCheckLonghornHostsWarnsAboutHeldNodes(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, doctor.Skip, r.Status)
 }
+
+func TestAnUnreadClusterLeavesVolumeEncryptionUnchecked(t *testing.T) {
+	snap := unreadSnapshot(errors.New("no SSH connection and no API client"))
+
+	r, ok := doctor.CheckVolumeEncryption(snap)
+
+	require.True(t, ok)
+	assert.Equal(t, doctor.Skip, r.Status)
+	assert.Contains(t, r.Detail, "no SSH connection and no API client")
+}
+
+func TestDoctorFailsOnABrokenVolumeEncryptionCheck(t *testing.T) {
+	snap := doctor.Snapshot{Storage: installer.StorageLonghorn, Missing: map[doctor.Part]error{}, VolumeEncryption: doctor.VolumeEncryptionState{
+		Record: &installer.VolumeEncryptionRecord{State: "on", Fingerprint: "25134bdc72c5e564"},
+	}}
+
+	groups := collectDoctorResults(context.Background(), &config.Cluster{Kubeconfig: "/nonexistent/kubeconfig.yaml"}, nil, snap, doctor.Result{ID: "ssh", Status: doctor.Pass})
+
+	var got *doctor.Result
+	for _, g := range groups {
+		for i, r := range g.Results {
+			if r.ID == "volume-encryption" {
+				assert.Equal(t, "Kubernetes", g.Title)
+				got = &g.Results[i]
+			}
+		}
+	}
+	require.NotNil(t, got, "kip doctor runs the volume encryption check")
+	assert.Equal(t, doctor.Fail, got.Status)
+	var out bytes.Buffer
+	assert.Positive(t, renderDoctor(&out, "lab", groups), "a failed check sets kip doctor's exit status")
+	assert.Contains(t, out.String(), "longhorn-crypto is missing")
+}
