@@ -1,6 +1,8 @@
 package installer
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/client-go/util/jsonpath"
 )
 
 // drainHost matches command fragments, giving failures precedence over replies.
@@ -389,4 +392,93 @@ func TestDrainNodeKeepsAWebhookTimeoutAfterARetry(t *testing.T) {
 	require.Error(t, err)
 	assert.Len(t, h.commands, 1, "a webhook timeout is not the round running out")
 	assert.Equal(t, `draining worker-1: error when evicting pods/"a" -n "shop": Cannot evict pod as it would violate the pod's disruption budget and `+webhook, err.Error())
+}
+
+const instanceManagerBlocked = "error when evicting pods/\"instance-manager-d9c1527f\" -n \"longhorn-system\" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.\n" +
+	"error: unable to drain node \"worker-1\" due to error: global timeout reached: 2m0s\n"
+
+func TestDrainNodeNamesTheVolumeHoldingLonghornsInstanceManager(t *testing.T) {
+	h := &drainHost{
+		failures: map[string]string{"kubectl drain": instanceManagerBlocked},
+		replies: map[string]string{"volumes.longhorn.io": "pvc-6f7bd2f6\tworker-1\tdefault\tb3r-hold\t\t\tb3r-hold-x7k2 \n" +
+			"pvc-elsewhere\tworker-2\tshop\tdata\t\t\tshop-0 \n" +
+			"pvc-detached\t\tshop\tcache\t\t\t\n" +
+			"pvc-nopod\tworker-1\tblog\tuploads\t\t\t\n"},
+	}
+	err := DrainNode(h, "worker-1", 2*time.Minute)
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "instance-manager-d9c1527f", "the kubectl reason stays")
+	assert.Contains(t, msg, "pvc-6f7bd2f6 (claim default/b3r-hold, pod default/b3r-hold-x7k2)")
+	assert.Contains(t, msg, "pvc-nopod (claim blog/uploads)")
+	assert.NotContains(t, msg, "pvc-elsewhere")
+	assert.NotContains(t, msg, "pvc-detached")
+	for _, cmd := range h.commands[1:] {
+		assert.True(t, strings.HasPrefix(cmd, "kubectl -n longhorn-system get "), "naming the holders only reads: %s", cmd)
+	}
+}
+
+// renderAttachedVolumes runs attachedVolumesQuery's JSONPath over a volume list
+// the way kubectl does.
+func renderAttachedVolumes(t *testing.T, list string) string {
+	t.Helper()
+	_, quoted, ok := strings.Cut(attachedVolumesQuery, "-o jsonpath='")
+	require.True(t, ok)
+	parser := jsonpath.New("volumes").AllowMissingKeys(true)
+	require.NoError(t, parser.Parse(strings.TrimSuffix(quoted, "'")))
+	var obj map[string]any
+	require.NoError(t, json.Unmarshal([]byte(list), &obj))
+	var out bytes.Buffer
+	require.NoError(t, parser.Execute(&out, obj))
+	return out.String()
+}
+
+func TestDrainNodeLeavesOutClaimsAndPodsLonghornNoLongerSees(t *testing.T) {
+	volumes := renderAttachedVolumes(t, `{"items":[
+		{"metadata":{"name":"pvc-live"},"status":{"currentNodeID":"worker-1","kubernetesStatus":{"namespace":"shop","pvcName":"data",
+			"workloadsStatus":[{"podName":"shop-0"}]}}},
+		{"metadata":{"name":"pvc-podgone"},"status":{"currentNodeID":"worker-1","kubernetesStatus":{"namespace":"shop","pvcName":"web",
+			"lastPodRefAt":"2026-11-22T10:00:00Z","workloadsStatus":[{"podName":"web-0"}]}}},
+		{"metadata":{"name":"pvc-claimgone"},"status":{"currentNodeID":"worker-1","kubernetesStatus":{"namespace":"blog","pvcName":"old",
+			"lastPVCRefAt":"2026-11-22T10:00:00Z","lastPodRefAt":"2026-11-22T10:00:00Z","workloadsStatus":[{"podName":"blog-0"}]}}}]}`)
+	h := &drainHost{
+		failures: map[string]string{"kubectl drain": instanceManagerBlocked},
+		replies:  map[string]string{"volumes.longhorn.io": volumes},
+	}
+	err := DrainNode(h, "worker-1", 2*time.Minute)
+	require.Error(t, err)
+	msg := err.Error()
+	assert.Contains(t, msg, "pvc-live (claim shop/data, pod shop/shop-0)")
+	assert.Contains(t, msg, "pvc-podgone (claim shop/web);")
+	assert.Contains(t, msg, "pvc-claimgone.")
+	assert.NotContains(t, msg, "web-0", "Longhorn keeps the name of a pod that is gone")
+	assert.NotContains(t, msg, "blog", "Longhorn keeps the name of a claim that is gone")
+}
+
+func TestDrainNodeKeepsItsErrorWhenTheVolumesCannotBeRead(t *testing.T) {
+	h := &drainHost{failures: map[string]string{
+		"kubectl drain":       instanceManagerBlocked,
+		"volumes.longhorn.io": "pvc-partial\tworker-1\tdefault\tdata\t\nerror: the server was unable to return a response in the time allotted",
+	}}
+	err := DrainNode(h, "worker-1", 2*time.Minute)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "instance-manager-d9c1527f")
+	assert.NotContains(t, err.Error(), "pvc-partial", "a failed read may be cut short")
+}
+
+func TestDrainNodeReadsVolumesOnlyForLonghornsInstanceManager(t *testing.T) {
+	for name, out := range map[string]string{
+		"another pod":                      "error when evicting pods/\"drainme-0\" -n \"gate\" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.\n",
+		"same prefix in another namespace": "error when evicting pods/\"instance-manager-api-0\" -n \"apps\" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.\n",
+		"the two fragments on separate lines": "error when evicting pods/\"instance-manager-abc\" -n \"longhorn-system\": Internal error occurred: etcdserver: request timed out\n" +
+			"error when evicting pods/\"drainme-0\" -n \"gate\" (will retry after 5s): Cannot evict pod as it would violate the pod's disruption budget.\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &drainHost{failures: map[string]string{"kubectl drain": out + drainTimedOut}}
+			require.Error(t, DrainNode(h, "worker-1", 2*time.Minute))
+			for _, cmd := range h.commands {
+				assert.NotContains(t, cmd, "volumes.longhorn.io")
+			}
+		})
+	}
 }

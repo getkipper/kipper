@@ -313,7 +313,10 @@ const drainRound = 2 * time.Minute
 // Drain failures list recognized reasons from the last round in order of first
 // appearance, with attempt counts for repeated errors that include retry delays.
 // When the timeout budget is exhausted, the error ends with the total timeout.
-// Other failures wrap the command error if no reason is recognized.
+// Other failures wrap the command error if no reason is recognized. If a Longhorn
+// instance manager's disruption budget blocks eviction, the error also lists
+// attached volumes and any claims and pods Longhorn still sees when the volume
+// query succeeds.
 func DrainNode(master CommandRunner, node string, timeout time.Duration) error {
 	// kubectl reads a zero timeout as no limit.
 	if timeout < time.Second {
@@ -342,7 +345,7 @@ func DrainNode(master CommandRunner, node string, timeout time.Duration) error {
 	case msg == "":
 		return fmt.Errorf("draining %s: %w", node, err)
 	}
-	return fmt.Errorf("draining %s: %s", node, msg)
+	return fmt.Errorf("draining %s: %s%s", node, msg, instanceManagerHolders(master, node, out))
 }
 
 // roundTimedOut reports whether kubectl drain's output indicates a round timeout.
@@ -350,6 +353,53 @@ func DrainNode(master CommandRunner, node string, timeout time.Duration) error {
 func roundTimedOut(text string) bool {
 	return strings.Contains(text, "global timeout reached") || strings.Contains(text, "drain did not complete within") ||
 		strings.Contains(text, "to terminate: context deadline exceeded")
+}
+
+// instanceManagerBudget identifies eviction errors blocked by the disruption
+// budget of a Longhorn instance manager in longhorn-system.
+var instanceManagerBudget = regexp.MustCompile(`(?m)^\s*error when evicting pods/"instance-manager-[^"]*" -n "longhorn-system".*disruption budget`)
+
+// attachedVolumesQuery prints each Longhorn volume's name, node, claim namespace
+// and name, last-reference timestamps for its claim and pods, and pod names.
+// The timestamps distinguish current claims and pods from historical references.
+const attachedVolumesQuery = `kubectl -n longhorn-system get volumes.longhorn.io --request-timeout=30s -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.currentNodeID}{"\t"}{.status.kubernetesStatus.namespace}{"\t"}{.status.kubernetesStatus.pvcName}{"\t"}{.status.kubernetesStatus.lastPVCRefAt}{"\t"}{.status.kubernetesStatus.lastPodRefAt}{"\t"}{range .status.kubernetesStatus.workloadsStatus[*]}{.podName}{" "}{end}{"\n"}{end}'`
+
+// instanceManagerHolders names attached volumes that keep Longhorn's instance
+// manager protected by its disruption budget, with claim and pod names when
+// Longhorn still sees them. It returns an empty string if no matching budget
+// error or attached volumes are found, or if the volume query fails.
+func instanceManagerHolders(master CommandRunner, node, drainOut string) string {
+	if !instanceManagerBudget.MatchString(drainOut) {
+		return ""
+	}
+	out, err := master.Run(attachedVolumesQuery)
+	if err != nil {
+		return ""
+	}
+	var held []string
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Split(line, "\t")
+		if len(f) < 7 || f[1] != node {
+			continue
+		}
+		desc := f[0]
+		if f[2] != "" && f[3] != "" && f[4] == "" {
+			details := []string{"claim " + f[2] + "/" + f[3]}
+			if f[5] == "" {
+				for _, pod := range strings.Fields(f[6]) {
+					details = append(details, "pod "+f[2]+"/"+pod)
+				}
+			}
+			desc += " (" + strings.Join(details, ", ") + ")"
+		}
+		held = append(held, desc)
+	}
+	if len(held) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(". Longhorn keeps its instance manager on %s while a volume is attached there. Attached volumes: %s. Stop the %s using %s or move %s to another node",
+		node, strings.Join(held, "; "), plural(len(held), "workload", "workloads"),
+		plural(len(held), "this volume", "these volumes"), plural(len(held), "it", "them"))
 }
 
 // drainRetryNote matches kubectl's retry delay so errors with different delays
