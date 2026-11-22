@@ -268,7 +268,7 @@ func nodeWithFreeRAM(name, allocatable string) (*corev1.Node, *corev1.Pod) {
 // Fixtures and reactors satisfy InstallRAG's preflight, Helm Job and release
 // checks, embedding pull, and both workload readiness checks. Tests can
 // layer their own state on these defaults.
-func ragInstallerWithReadyPhase1(t *testing.T) (*Installer, *bytes.Buffer) {
+func ragInstallerWithReadyPhase1(t *testing.T, opts ...func(*fake.Clientset)) (*Installer, *bytes.Buffer) {
 	t.Helper()
 	node, ollamaPod := nodeWithFreeRAM("test-node", "16Gi")
 	clientset := fake.NewSimpleClientset( //nolint:staticcheck
@@ -281,6 +281,9 @@ func ragInstallerWithReadyPhase1(t *testing.T) (*Installer, *bytes.Buffer) {
 	)
 	autoSucceedHelmInstallJob(clientset)
 	autoSucceedEmbeddingPullJob(clientset)
+	for _, o := range opts {
+		o(clientset)
+	}
 	out := &bytes.Buffer{}
 	inst := &Installer{
 		Clientset:    clientset,
@@ -404,6 +407,38 @@ func TestInstallRAGSetsAnythingLLMToRecreate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, appsv1.RecreateDeploymentStrategyType, dep.Spec.Strategy.Type)
 	assert.Nil(t, dep.Spec.Strategy.RollingUpdate, "the API server refuses rollingUpdate settings on a Recreate Deployment")
+}
+
+func TestInstallRAGSwitchesAnExistingAnythingLLMToRecreateBeforeTheChart(t *testing.T) {
+	inst, _ := ragInstallerWithReadyPhase1(t)
+	deployments := inst.Clientset.AppsV1().Deployments(Namespace)
+	dep, err := deployments.Get(context.Background(), AnythingLLMDeploymentName, metav1.GetOptions{})
+	require.NoError(t, err)
+	quarter := intstr.FromString("25%")
+	dep.Spec.Strategy = appsv1.DeploymentStrategy{
+		Type:          appsv1.RollingUpdateDeploymentStrategyType,
+		RollingUpdate: &appsv1.RollingUpdateDeployment{MaxSurge: &quarter, MaxUnavailable: &quarter},
+	}
+	_, err = deployments.Update(context.Background(), dep, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	var atChartApply *appsv1.DeploymentStrategy
+	record := func(action k8stesting.Action) (bool, runtime.Object, error) {
+		create, ok := action.(k8stesting.CreateAction)
+		if !ok || create.GetObject().(*unstructured.Unstructured).GetName() != "anythingllm" {
+			return false, nil, nil
+		}
+		d, err := deployments.Get(context.Background(), AnythingLLMDeploymentName, metav1.GetOptions{})
+		require.NoError(t, err)
+		atChartApply = &d.Spec.Strategy
+		return false, nil, nil
+	}
+	inst.Dynamic.(*dynamicfake.FakeDynamicClient).PrependReactor("create", "helmcharts", record)
+
+	require.NoError(t, inst.InstallRAG(context.Background(), RAGOptions{Host: "ask.example.com"}))
+
+	require.NotNil(t, atChartApply, "the AnythingLLM chart was applied")
+	assert.Equal(t, appsv1.RecreateDeploymentStrategyType, atChartApply.Type)
+	assert.Nil(t, atChartApply.RollingUpdate)
 }
 
 // -------------------- UninstallRAG --------------------

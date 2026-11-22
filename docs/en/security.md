@@ -368,7 +368,14 @@ Volume backups are encrypted with the [backup repository key](/en/installation#b
 
 A new cluster that uses Longhorn encrypts every new volume on kip's two Longhorn StorageClasses, `longhorn-single` and `longhorn-replicated`, including the platform's own volumes. `kip install` turns encryption on before it creates those classes unless you pass `--volume-encryption=false`, and so does [`kip cluster storage longhorn`](/en/cli-reference#kip-cluster-storage-longhorn) when k3s already encrypts the cluster's Secrets. On a cluster whose Longhorn classes already exist, [`kip cluster volume-encryption enable`](/en/cli-reference#kip-cluster-volume-encryption-enable) turns it on. Longhorn's stock `longhorn` class stays unencrypted. Longhorn encrypts each volume with dm-crypt (LUKS, `aes-xts-plain64` with a 512-bit key), so the data in its replicas and their snapshots is stored as ciphertext on every node's disk. One key unlocks them all. It lives in the Secret `longhorn-system/longhorn-crypto`, which is why volume encryption needs [secrets encryption](#secrets-at-rest) first. A new cluster has secrets encryption from the start. Once kip has recorded the key, encryption cannot be turned off again.
 
-Existing volumes remain unencrypted, and `kip status` lists them. Volume encryption covers Longhorn only, so volumes on local storage continue to rely on disk encryption. Every volume of a [nano cluster](/en/nano) is on local storage, and so are the platform's own volumes (the registry, MinIO and Loki) on a cluster that grew onto Longhorn, the volumes of the [AI bundle](/en/ai), and any claim that names no storage class, because the cluster's default class is `local-path`. On a Longhorn cluster with volume encryption, `kip status` also counts the volumes on local storage.
+Existing volumes remain unencrypted, and `kip status` lists them. Volume encryption covers Longhorn only, so volumes on local storage continue to rely on disk encryption. Every volume of a [nano cluster](/en/nano) is on local storage. The following volumes also use local storage:
+
+- The platform's own volumes (the registry, MinIO, and Loki) on a cluster that grew onto Longhorn.
+- The model cache of the [AI bundle](/en/ai).
+- The data volumes of an AI bundle installed before the cluster grew onto Longhorn or installed by an older version of kip.
+- Any claim that names no storage class, because the cluster's default class is `local-path`.
+
+On a Longhorn cluster with volume encryption, `kip status` also counts the volumes on local storage.
 
 Encryption uses the CPU's AES instructions. `grep -m1 -ow aes /proc/cpuinfo` prints `aes` on a node that has them. Without them, encrypted volumes are noticeably slower. The cost depends on the hardware and the workload, so measure on the target machine before you install, because encryption cannot be turned off once kip has recorded the key.
 

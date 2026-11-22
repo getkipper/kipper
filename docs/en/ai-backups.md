@@ -51,6 +51,8 @@ kip ai uninstall
 kip ai restore --name pre-upgrade
 ```
 
+A restored volume keeps the storage class it was backed up with. A snapshot of data volumes using `longhorn-single` requires that class on the cluster where you restore it.
+
 After a restore, run `kip ai status` to confirm both Ollama and LibreChat are ready. Existing admin accounts come back with the snapshot, so `kip ai admin create` is only needed if the snapshot pre-dates that account.
 
 ### Repairing orphan backup state {#repairing-orphan-backup-state}

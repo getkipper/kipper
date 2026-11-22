@@ -179,6 +179,10 @@ func (i *Installer) Install(ctx context.Context, tier Tier, opts Options) error 
 	if err != nil {
 		return fmt.Errorf("preparing librechat credentials: %w", err)
 	}
+	classes, err := i.dataClaimClasses(ctx, LibreChatImagesClaimName, mongoDBClaim, meilisearchClaim)
+	if err != nil {
+		return err
+	}
 
 	// Closed-over state from the apply step, threaded into the
 	// matching wait step so both chart installs can be kicked off in
@@ -201,12 +205,17 @@ func (i *Installer) Install(ctx context.Context, tier Tier, opts Options) error 
 			ollamaState = state
 			return err
 		}},
-		{"Preparing LibreChat image storage", func() error { return i.ensureLibreChatImagesClaim(ctx) }},
+		{"Preparing LibreChat image storage", func() error { return i.ensureLibreChatImagesClaim(ctx, classes[0]) }},
 		{"Installing LibreChat", func() error {
+			if err := i.useRecreateStrategyIfPresent(ctx, LibreChatDeploymentName, mongoDBDeploymentName); err != nil {
+				return err
+			}
 			state, err := i.applyHelmChart(ctx, LibreChatManifest(LibreChatConfig{
-				Host:        opts.Host,
-				Model:       model,
-				Credentials: creds,
+				Host:             opts.Host,
+				Model:            model,
+				Credentials:      creds,
+				MongoDBClass:     classes[1],
+				MeilisearchClass: classes[2],
 			}), "librechat")
 			libreChatState = state
 			return err
@@ -215,7 +224,7 @@ func (i *Installer) Install(ctx context.Context, tier Tier, opts Options) error 
 		{"Waiting for Ollama to be ready", func() error { return i.waitForDeployment(ctx, "ollama") }},
 		{"Verifying Ollama loaded the model", func() error { return i.waitForModelLoaded(ctx, model) }},
 		{"Waiting for LibreChat chart job", func() error { return i.waitForHelmChartJobFromState(ctx, libreChatState) }},
-		{"Checking LibreChat image storage", func() error { return i.ensureLibreChatImagesClaim(ctx) }},
+		{"Checking LibreChat image storage", func() error { return i.ensureLibreChatImagesClaim(ctx, classes[0]) }},
 		{"Waiting for LibreChat to be ready", func() error { return i.waitForDeployment(ctx, LibreChatDeploymentName) }},
 		{"Recording bundle state", func() error { return i.writeBundleState(ctx, model, opts.Host) }},
 	}
@@ -549,7 +558,9 @@ func (i *Installer) newestRelease(ctx context.Context, name, namespace string) (
 // the upgrade removes it from the chart, preserving uploaded images. A reinstall
 // from a release recorded before adoption still deletes the claim, so Install
 // calls this again after the chart job. Foreign or terminating claims are refused.
-func (i *Installer) ensureLibreChatImagesClaim(ctx context.Context) error {
+// A new claim uses class, or the cluster's default class when class is empty;
+// an existing claim keeps its class, which cannot change.
+func (i *Installer) ensureLibreChatImagesClaim(ctx context.Context, class string) error {
 	claims := i.Clientset.CoreV1().PersistentVolumeClaims(Namespace)
 	existing, err := claims.Get(ctx, LibreChatImagesClaimName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -566,6 +577,9 @@ func (i *Installer) ensureLibreChatImagesClaim(ctx context.Context) error {
 					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse(libreChatImagesClaimSize)},
 				},
 			},
+		}
+		if class != "" {
+			claim.Spec.StorageClassName = &class
 		}
 		if _, err := claims.Create(ctx, claim, metav1.CreateOptions{}); err != nil {
 			return fmt.Errorf("creating volume claim %s: %w", LibreChatImagesClaimName, err)

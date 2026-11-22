@@ -49,17 +49,13 @@ type OllamaConfig struct {
 	NodeName string
 }
 
-// LibreChatConfig parameterises the LibreChat HelmChart manifest.
+// LibreChatConfig parameterizes the LibreChat HelmChart manifest.
 type LibreChatConfig struct {
-	// Host is the external hostname for the chat UI, e.g.
-	// "chat.example.com". Required for the Ingress.
-	Host string
-	// Model is the default Ollama model exposed in the LibreChat picker.
-	Model string
-	// Credentials carry the four required LibreChat secrets. Caller
-	// generates them; we store them in a Kubernetes Secret and point the
-	// chart at it via existingSecretName.
-	Credentials LibreChatCredentials
+	Host             string
+	Model            string
+	Credentials      LibreChatCredentials
+	MongoDBClass     string
+	MeilisearchClass string
 }
 
 // LibreChatCredentials are the five random values LibreChat needs to run.
@@ -179,6 +175,10 @@ const LibreChatCredentialsSecretName = "librechat-credentials" //nolint:gosec //
 // "librechat-librechat" (verified against the chart's _helpers.tpl).
 const LibreChatDeploymentName = "librechat-librechat"
 
+// mongoDBDeploymentName is the MongoDB subchart's Deployment in the
+// librechat release.
+const mongoDBDeploymentName = "librechat-mongodb"
+
 // LibreChatConfigMapName holds the LibreChat librechat.yaml config we
 // generate ourselves and reference via `existingConfigYaml`. The chart's
 // own configmap.yaml template runs the value through `toYaml | indent`,
@@ -224,7 +224,11 @@ func libreChatConfigHash(cfg LibreChatConfig) string {
 // LibreChatManifest renders credentials, an Ollama-connected HelmChart, and
 // a Kipper-managed TLS Ingress. The chart reads credentials through
 // global.librechat.existingSecretName and meilisearch.auth.existingMasterKeySecret.
-// MongoDB uses the pinned bitnamilegacy image repository.
+// MongoDB uses the pinned bitnamilegacy image repository. Empty storage class
+// values omit the corresponding chart settings, leaving chart defaults in effect.
+// LibreChat and MongoDB update with Recreate because each mounts a
+// ReadWriteOnce volume, which a replacement pod on another node cannot attach
+// while the old pod holds it.
 func LibreChatManifest(cfg LibreChatConfig) string {
 	ollamaURL := fmt.Sprintf("http://ollama.%s.svc.cluster.local:11434/v1", Namespace)
 	return fmt.Sprintf(`apiVersion: v1
@@ -289,6 +293,8 @@ spec:
         existingSecretName: %[2]s
     podAnnotations:
       kipper.run/config-hash: %[15]q
+    updateStrategy:
+      type: Recreate
     librechat:
       configEnv:
         DOMAIN_CLIENT: "https://%[10]s"
@@ -317,7 +323,7 @@ spec:
         repository: bitnamilegacy/mongodb
       # Keeps the database when the Helm controller reinstalls a failed release.
       persistence:
-        resourcePolicy: keep
+        resourcePolicy: keep%[17]s
       # Apply the global mongosh settings to the MongoDB container.
       extraVolumes:
         - name: mongosh-config
@@ -330,10 +336,12 @@ spec:
         - name: mongosh-config
           mountPath: /etc/mongosh.conf
           subPath: mongosh.conf
+      updateStrategy:
+        type: Recreate
     meilisearch:
       auth:
         existingMasterKeySecret: %[2]s
-      persistence:
+      persistence:%[18]s
         annotations:
           helm.sh/resource-policy: keep
 ---
@@ -381,6 +389,8 @@ spec:
 		LibreChatConfigMapName,           // 14
 		libreChatConfigHash(cfg),         // 15
 		LibreChatImagesClaimName,         // 16
+		valuesLine(8, "storageClass", cfg.MongoDBClass),     // 17
+		valuesLine(8, "storageClass", cfg.MeilisearchClass), // 18
 	)
 }
 
