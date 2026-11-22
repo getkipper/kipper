@@ -246,6 +246,51 @@ func VolumeKeyFromSecret(labels, annotations map[string]string, data map[string]
 	}
 }
 
+// volumeKeyMetadataTemplate prints presence markers so the key and annotation
+// values stay out of command output.
+const volumeKeyMetadataTemplate = `{{"secret\n"}}` +
+	`{{range $k, $v := .metadata.labels}}{{if and (eq $k "velero.io/exclude-from-backup") (eq $v "true")}}{{"labeled\n"}}{{end}}{{end}}` +
+	`{{range $k, $v := .metadata.annotations}}{{if eq $k "` + lastAppliedAnnotation + `"}}{{"last-applied\n"}}{{end}}{{end}}` +
+	`{{range $k, $v := .data}}{{if and (eq $k "` + volumeKeyField + `") $v}}{{"key\n"}}{{end}}{{end}}`
+
+// VolumeKeyMetadataQuery is a kubectl command that prints Secret metadata and
+// key presence markers for ParseVolumeKeyMetadata, keeping key and annotation
+// values out of its output. It prints nothing when the Secret is missing and
+// limits the server request to 30 seconds.
+const VolumeKeyMetadataQuery = "kubectl -n " + VolumeKeyNamespace + " get secret " + VolumeKeySecret +
+	" --ignore-not-found --request-timeout=30s -o go-template='" + volumeKeyMetadataTemplate + "'"
+
+// VolumeKeyMetadata records Secret metadata and key presence. Its zero value
+// represents a missing Secret. HoldsKey reports a nonempty key field without
+// validating it. Labeled requires velero.io/exclude-from-backup to be true.
+// LastApplied reports the annotation's presence, even when its value is empty.
+type VolumeKeyMetadata struct {
+	Exists      bool
+	HoldsKey    bool
+	Labeled     bool
+	LastApplied bool
+}
+
+// ParseVolumeKeyMetadata reads the presence markers from VolumeKeyMetadataQuery.
+// It trims whitespace and ignores unrecognized lines, including kubectl warnings.
+// Empty output means the Secret is missing.
+func ParseVolumeKeyMetadata(out string) VolumeKeyMetadata {
+	var m VolumeKeyMetadata
+	for _, line := range strings.Split(out, "\n") {
+		switch strings.TrimSpace(line) {
+		case "secret":
+			m.Exists = true
+		case "labeled":
+			m.Labeled = true
+		case "last-applied":
+			m.LastApplied = true
+		case "key":
+			m.HoldsKey = true
+		}
+	}
+	return m
+}
+
 // wellFormedVolumeKey returns the key from a Secret's decoded data when every
 // setting is as kip writes it and the key is valid, and nil otherwise.
 func wellFormedVolumeKey(data map[string][]byte) []byte {

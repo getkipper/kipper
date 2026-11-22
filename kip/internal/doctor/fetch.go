@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/getkipper/kipper/controller/pkg/hopca"
+	"github.com/getkipper/kipper/kip/internal/installer"
 	"github.com/getkipper/kipper/kip/internal/readfailure"
 )
 
@@ -25,15 +26,16 @@ type Runner interface {
 type Part string
 
 const (
-	PartNodes       Part = "nodes"
-	PartWorkloads   Part = "core workloads"
-	PartHopCert     Part = "hop certificate"
-	PartTLSStores   Part = "TLS stores"
-	PartClusterHost Part = "cluster identity"
-	PartProfile     Part = "platform profile"
-	PartStorage     Part = "storage mode"
-	PartHeartbeat   Part = "gateway heartbeat log"
-	PartTraefikCopy Part = "Traefik's copy of the hop certificate"
+	PartNodes            Part = "nodes"
+	PartWorkloads        Part = "core workloads"
+	PartHopCert          Part = "hop certificate"
+	PartTLSStores        Part = "TLS stores"
+	PartClusterHost      Part = "cluster identity"
+	PartProfile          Part = "platform profile"
+	PartStorage          Part = "storage mode"
+	PartHeartbeat        Part = "gateway heartbeat log"
+	PartTraefikCopy      Part = "Traefik's copy of the hop certificate"
+	PartVolumeEncryption Part = "volume encryption state"
 )
 
 // Workload identifies a Deployment to check for availability.
@@ -65,18 +67,19 @@ type TLSStore struct {
 // Snapshot holds cluster observations. Missing records read failures by part.
 // A failed part may contain partial data, which checks must treat as incomplete.
 type Snapshot struct {
-	Nodes           []corev1.Node
-	Workloads       map[string]*appsv1.Deployment
-	HopCert         string
-	HopCandidate    string
-	TraefikCopyCert string
-	TLSStores       []TLSStore
-	ClusterHost     string
-	Profile         string
-	Storage         string
-	Heartbeat       []string
-	Backups         BackupState
-	Missing         map[Part]error
+	Nodes            []corev1.Node
+	Workloads        map[string]*appsv1.Deployment
+	HopCert          string
+	HopCandidate     string
+	TraefikCopyCert  string
+	TLSStores        []TLSStore
+	ClusterHost      string
+	Profile          string
+	Storage          string
+	Heartbeat        []string
+	Backups          BackupState
+	VolumeEncryption VolumeEncryptionState
+	Missing          map[Part]error
 }
 
 const (
@@ -173,6 +176,14 @@ func FetchOverSSH(r Runner) Snapshot {
 		snap.Missing[PartStorage] = commandError(out, err)
 	} else {
 		snap.Storage = withoutWarnings(out)
+	}
+
+	if snap.Storage == "" || snap.Storage == installer.StorageLonghorn {
+		if state, err := fetchVolumeEncryptionOverSSH(r); err != nil {
+			snap.Missing[PartVolumeEncryption] = err
+		} else {
+			snap.VolumeEncryption = state
+		}
 	}
 
 	// Filter locally so a failed kubectl command remains distinguishable from an empty log.

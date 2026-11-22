@@ -42,11 +42,11 @@ func TestVolumeEncryptionReadsKeepCommandOutputOutOfErrors(t *testing.T) {
 		"share-manager pods": {read: func(c CommandRunner) error { _, err := shareManagerPods(c); return err }},
 		"persistent volume classes": {
 			ok:   map[string]string{shareManagerPodsQuery: "", serverNodesQuery: ""},
-			read: func(c CommandRunner) error { _, err := offServerShareManagers(c); return err },
+			read: func(c CommandRunner) error { _, err := ReadOffServerShareManagers(c); return err },
 		},
 		"storage classes for share managers": {
 			ok:   map[string]string{shareManagerPodsQuery: "", serverNodesQuery: "", shareManagerVolumeClassQuery: ""},
-			read: func(c CommandRunner) error { _, err := offServerShareManagers(c); return err },
+			read: func(c CommandRunner) error { _, err := ReadOffServerShareManagers(c); return err },
 		},
 		"pending claims": {read: func(c CommandRunner) error { _, err := pendingClaimsOn(c, singleCopyClass); return err }},
 		"pin policy":     {read: shareManagerPinBound},

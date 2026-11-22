@@ -77,7 +77,7 @@ func clusterEnableSteps(client CommandRunner, opts EnableOptions) enableSteps {
 		preconditions: func() error { return enablePreconditions(client) },
 		ready:         func() error { return refuseEncryptionBlockers(client) },
 		pin:           func() error { return verifyShareManagerPin(client) },
-		shareManagers: func() ([]OffServerShareManager, error) { return offServerShareManagers(client) },
+		shareManagers: func() ([]OffServerShareManager, error) { return ReadOffServerShareManagers(client) },
 		key: func(rec *VolumeEncryptionRecord) (VolumeEncryptionRecord, error) {
 			return establishVolumeKey(client, rec, enableKeyOptions{Displaced: opts.Displaced, Confirm: opts.Confirm, Now: time.Now()})
 		},

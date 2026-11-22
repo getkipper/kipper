@@ -7,10 +7,13 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/getkipper/kipper/kip/internal/installer"
 )
 
 // routedRunner answers each command with the output of the first route whose
-// key it contains, and records every command it was asked to run.
+// key it contains, and records every command it was asked to run. An output
+// given as a func(string) string is called with the command.
 type routedRunner struct {
 	routes   [][3]any // Each route holds a command substring, output and error.
 	commands []string
@@ -26,6 +29,9 @@ func (r *routedRunner) Run(command string) (string, error) {
 	for _, rt := range r.routes {
 		if strings.Contains(command, rt[0].(string)) {
 			err, _ := rt[2].(error)
+			if answer, ok := rt[1].(func(string) string); ok {
+				return answer(command), err
+			}
 			return rt[1].(string), err
 		}
 	}
@@ -88,14 +94,14 @@ func TestFetchOverSSH_RecordsAFailedPartAndReadsTheRest(t *testing.T) {
 }
 
 func TestFetchOverSSH_NeverReadsAPrivateKey(t *testing.T) {
-	runner := healthyRunner()
+	runner := encryptedRunner(t)
 	FetchOverSSH(runner)
 
 	require.NotEmpty(t, runner.commands)
 	for _, cmd := range runner.commands {
 		assert.NotContains(t, cmd, "tls.key")
 		assert.NotContains(t, cmd, `tls\.key`)
-		if strings.Contains(cmd, "secret") {
+		if strings.Contains(cmd, "secret") && cmd != installer.VolumeKeyMetadataQuery {
 			assert.Contains(t, cmd, "jsonpath", "a Secret is only ever read one public key at a time: %s", cmd)
 		}
 	}
