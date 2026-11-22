@@ -83,6 +83,20 @@ kip backup list
 
 `all except system` means the system-namespace exclusion was applied. `all` means `--include-system` was passed, so no namespace was skipped. A namespace name means the backup was scoped via `--project`. DUMPS reports the status of [consistent database dumps](#consistent-database-dumps) and counts their volumes: `pending` while the backup runs, `complete (n)` when the backup completed, all recorded dump volumes were copied, and hook attempts were recorded without failures. `failed` means the backup, a hook or a volume copy failed, or hook attempts are missing. `-` means validation failed or a completed backup has no dump records or hook failures. `unknown` means a failed backup has neither dump records nor hook failures, or kip cannot read the volume copy records.
 
+### Delete a backup
+
+```bash
+kip backup delete manual-20260318-153000
+```
+
+Velero deletes the backup's data in the backup storage, the records of restores made from it, and then the backup. Until it has finished, `kip backup list` shows the backup as `Deleting`. A backup also stays in `Deleting` when the deletion fails, for example because the storage could not be reached. Velero can also refuse a request before it starts, and then the backup keeps its earlier phase. In both cases, run `kip backup delete` again to see Velero's error and retry the deletion. If Velero restarted during the deletion, run `kip backup delete <name> --retry` to replace the unfinished request. Velero does not resume interrupted deletions.
+
+kip refuses to submit a deletion request when Velero is stopped, as during a backup storage move or a repository key reset, or when the backup's storage is read-only, as it is on recovery installs. kip asks for confirmation before deleting. Pass `--yes` to skip the question.
+
+A new backup, including one waiting in Velero's queue, holds no data, so kip deletes it directly. If Velero is about to start the backup or is already running it, wait until it completes or fails before deleting it.
+
+Delete backups of the [AI bundle](/en/ai) with `kip ai backup delete`, which removes the bundle's paired backups together.
+
 ### Consistent database dumps {#consistent-database-dumps}
 
 A volume backup copies a running database's files, so restoring it requires crash recovery. New Postgres services therefore also put a `pg_dump` of every database into each backup. Before Velero copies the service's volumes, a hook in the Postgres container dumps each database from one snapshot, counts every table's rows in that same snapshot, and dumps the roles. The dumps go to a separate dump volume of the same size as the data volume, which the backup copies along with the data, and a hook removes them once the copy is done. A manifest next to the dumps lists each database with its dump's size, SHA-256 checksum and `pg_dump` exit code, and ends with `complete true` when all dump and row-count sessions succeed.
