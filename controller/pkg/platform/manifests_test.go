@@ -368,3 +368,13 @@ func TestLokiHelmChart_RetainsTheLogVolume(t *testing.T) {
 	assert.Equal(t, "Retain", valueAt(t, values, "singleBinary", "persistence", "whenDeleted"))
 	assert.Equal(t, "Retain", valueAt(t, values, "singleBinary", "persistence", "whenScaled"))
 }
+
+func TestMonitoringSidecarsReadSecretsOnlyInTheMonitoringNamespace(t *testing.T) {
+	grafana := seededValues(t, KubePrometheusStackHelmChart(ResourcesForProfile(ProfileMedium)))["grafana"].(map[string]interface{})
+	assert.Equal(t, true, grafana["rbac"].(map[string]interface{})["namespaced"], "Grafana's sidecars get only a namespaced Role.")
+	dashboards := grafana["sidecar"].(map[string]interface{})["dashboards"].(map[string]interface{})
+	assert.Equal(t, MonitoringNamespace, dashboards["searchNamespace"], "The chart's default of ALL requires a ClusterRole.")
+
+	loki := seededValues(t, LokiHelmChart(ResourcesForProfile(ProfileMedium), LokiDefaultStorage, nil))
+	assert.Equal(t, true, loki["rbac"].(map[string]interface{})["namespaced"], "Loki's rules sidecar gets only a namespaced Role.")
+}

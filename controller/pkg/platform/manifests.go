@@ -151,6 +151,10 @@ spec:
         whenScaled: Retain
     minio:
       enabled: false
+    # The rules sidecar watches only Loki's namespace, so a Role there
+    # provides all the Secret access it needs.
+    rbac:
+      namespaced: true
     gateway:
       # Allow the gateway to roll out on a single control-plane node by
       # removing the old pod before scheduling its replacement.
@@ -452,6 +456,14 @@ spec:
           memory: 192Mi
         limits:
           memory: 512Mi
+      # The dashboard and data source sidecars watch only monitoring, where
+      # the stack installs all dashboards and data sources. A Role there
+      # provides all the Secret access they need.
+      rbac:
+        namespaced: true
+      sidecar:
+        dashboards:
+          searchNamespace: `+MonitoringNamespace+`
       additionalDataSources:
         - name: Loki
           type: loki
