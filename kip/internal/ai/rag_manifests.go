@@ -68,23 +68,13 @@ const (
 	componentValueRAG = "rag"
 )
 
-// QdrantConfig parameterises the Qdrant HelmChart manifest.
+// QdrantConfig parameterizes the Qdrant HelmChart manifest.
 type QdrantConfig struct {
-	// PVCSize sizes the Qdrant data volume that holds vectors and
-	// collection metadata. Tier-aware default in the installer.
-	PVCSize string
-	// MemoryRequest is the Qdrant container's memory request. The
-	// chart ships with resources unset, so the scheduler treats the
-	// pod as best-effort; we set request and limit so it competes
-	// honestly for capacity.
+	PVCSize       string
 	MemoryRequest string
-	// MemoryLimit caps Qdrant memory growth. Qdrant scales gently
-	// with vector count under mmap mode (~135 MiB at 1M vectors), so
-	// the limit can stay modest.
-	MemoryLimit string
-	// NodeName pins Qdrant to the same node Phase 1 pinned Ollama to.
-	// Embedding traffic stays node-local.
-	NodeName string
+	MemoryLimit   string
+	NodeName      string
+	StorageClass  string
 }
 
 // AnythingLLMCredentials are the four random values AnythingLLM
@@ -112,40 +102,25 @@ type AnythingLLMCredentials struct {
 	AuthToken string
 }
 
-// AnythingLLMConfig parameterises the AnythingLLM manifest set: a
+// AnythingLLMConfig parameterizes the AnythingLLM manifest set: a
 // Secret carrying the boot credentials, the HelmChart, and a
 // Kipper-owned Ingress.
 type AnythingLLMConfig struct {
-	// Host is the external hostname for the Ask UI, e.g.
-	// "ask.example.com". Required for the Ingress.
-	Host string
-	// NodeName pins AnythingLLM to the same node as Qdrant and Ollama
-	// for fast in-cluster traffic.
-	NodeName string
-	// OllamaModel is the chat model AnythingLLM defaults to. The
-	// installer reads this from Phase 1's bundle state ConfigMap so
-	// users do not have to retype it.
-	OllamaModel string
-	// EmbeddingModel is the Ollama tag used for embeddings. Defaults
-	// to DefaultEmbeddingModel when empty.
+	Host           string
+	NodeName       string
+	OllamaModel    string
 	EmbeddingModel string
-	// PVCSize sizes AnythingLLM's persistent storage at
-	// /app/server/storage. Tier-aware default in the installer.
-	PVCSize string
-	// MemoryRequest and MemoryLimit. AnythingLLM is OOM-prone above
-	// 2 GiB under agent workloads; size accordingly.
-	MemoryRequest string
-	MemoryLimit   string
-	// Credentials carry the three random values AnythingLLM requires
-	// at boot. Caller generates them; the manifest stores them in a
-	// Kubernetes Secret and references each value from chart `env:`
-	// with valueFrom.secretKeyRef.
-	Credentials AnythingLLMCredentials
+	PVCSize        string
+	MemoryRequest  string
+	MemoryLimit    string
+	Credentials    AnythingLLMCredentials
+	StorageClass   string
 }
 
 // QdrantManifest returns the YAML for the Qdrant HelmChart resource.
 // The chart is reconciled by k3s helm-controller into the kipper-ai
-// namespace. Service is exposed cluster-internally only on port 6333.
+// namespace. Service is exposed cluster-internally only on port 6333. An empty
+// StorageClass omits the chart setting, leaving the chart default in effect.
 //
 // The Qdrant chart renders a StatefulSet (not a Deployment) and
 // hardcodes RollingUpdate as the update strategy, with no value to
@@ -185,7 +160,7 @@ spec:
         app.kubernetes.io/part-of: kipper-ai
         app.kubernetes.io/managed-by: kipper
     persistence:
-      size: %[5]s
+      size: %[5]s%[9]s
       additionalLabels:
         app.kubernetes.io/component: rag
         app.kubernetes.io/part-of: kipper-ai
@@ -210,11 +185,14 @@ spec:
 		cfg.MemoryRequest,  // 6
 		cfg.MemoryLimit,    // 7
 		cfg.NodeName,       // 8
+		valuesLine(6, "storageClassName", cfg.StorageClass), // 9
 	)
 }
 
 // AnythingLLMManifest renders credentials, an Ollama/Qdrant-connected HelmChart,
-// and a Kipper-managed TLS Ingress. AUTH_TOKEN protects initial setup.
+// and a Kipper-managed TLS Ingress. AUTH_TOKEN protects initial setup. An empty
+// StorageClass omits the chart setting, leaving the chart default in effect.
+// An empty EmbeddingModel uses DefaultEmbeddingModel.
 //
 // The strategy value is null to omit the invalid pod spec field rendered by
 // chart 1.0.0. InstallRAG sets Recreate on the Deployment after the chart job.
@@ -280,7 +258,7 @@ spec:
       app.kubernetes.io/managed-by: kipper
     persistentVolume:
       enabled: true
-      size: %[13]s
+      size: %[13]s%[21]s
       mountPath: /app/server/storage
       # Keeps workspaces and documents when the Helm controller reinstalls a failed release.
       annotations:
@@ -390,5 +368,6 @@ spec:
 		cfg.Host,                         // 18
 		AnythingLLMServiceName,           // 19
 		cfg.Credentials.AuthToken,        // 20
+		valuesLine(6, "storageClass", cfg.StorageClass), // 21
 	)
 }

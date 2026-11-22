@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
@@ -178,6 +179,55 @@ func TestInstallHappyPath(t *testing.T) {
 
 	assert.Contains(t, out.String(), "✔   Installing Ollama")
 	assert.Contains(t, out.String(), "✔   Waiting for LibreChat to be ready")
+}
+
+func TestInstallSwitchesAnExistingBundleToRecreateBeforeTheChart(t *testing.T) {
+	quarter := intstr.FromString("25%")
+	rolling := func(name string) *appsv1.Deployment {
+		d := readyDeployment(name)
+		d.Spec.Strategy = appsv1.DeploymentStrategy{
+			Type:          appsv1.RollingUpdateDeploymentStrategyType,
+			RollingUpdate: &appsv1.RollingUpdateDeployment{MaxSurge: &quarter, MaxUnavailable: &quarter},
+		}
+		return d
+	}
+	clientset := fake.NewSimpleClientset( //nolint:staticcheck
+		readyDeployment("ollama"),
+		rolling(LibreChatDeploymentName),
+		rolling(mongoDBDeploymentName),
+	)
+	autoSucceedProbeJob(clientset)
+	autoSucceedHelmInstallJob(clientset)
+	dyn := newDynamicFake(t)
+	strategyAtChartApply := map[string]appsv1.DeploymentStrategy{}
+	recordStrategies := func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if obj, ok := action.(k8stesting.CreateAction); ok && obj.GetObject().(*unstructured.Unstructured).GetName() != "librechat" {
+			return false, nil, nil
+		}
+		for _, name := range []string{LibreChatDeploymentName, mongoDBDeploymentName} {
+			d, err := clientset.AppsV1().Deployments(Namespace).Get(context.Background(), name, metav1.GetOptions{})
+			require.NoError(t, err)
+			strategyAtChartApply[name] = d.Spec.Strategy
+		}
+		return false, nil, nil
+	}
+	dyn.PrependReactor("create", "helmcharts", recordStrategies)
+	inst := &Installer{
+		Clientset:    clientset,
+		Dynamic:      dyn,
+		Metadata:     deployedReleases(t),
+		Out:          &bytes.Buffer{},
+		PollInterval: time.Millisecond,
+		PollTimeout:  100 * time.Millisecond,
+	}
+
+	require.NoError(t, inst.Install(context.Background(), TierOne, Options{Host: "chat.example.com", NodeName: "test-node"}))
+
+	require.Len(t, strategyAtChartApply, 2)
+	for name, strategy := range strategyAtChartApply {
+		assert.Equal(t, appsv1.RecreateDeploymentStrategyType, strategy.Type, name)
+		assert.Nil(t, strategy.RollingUpdate, "%s: the API server rejects rollingUpdate settings with Recreate", name)
+	}
 }
 
 func TestInstallTier3EnablesGPUValue(t *testing.T) {
@@ -1195,7 +1245,7 @@ func TestEnsureLibreChatImagesClaimCreatesAKeptClaim(t *testing.T) {
 	clientset := fake.NewSimpleClientset() //nolint:staticcheck
 	inst := &Installer{Clientset: clientset}
 
-	require.NoError(t, inst.ensureLibreChatImagesClaim(context.Background()))
+	require.NoError(t, inst.ensureLibreChatImagesClaim(context.Background(), ""))
 
 	claim, err := clientset.CoreV1().PersistentVolumeClaims(Namespace).Get(context.Background(), LibreChatImagesClaimName, metav1.GetOptions{})
 	require.NoError(t, err)
@@ -1206,6 +1256,34 @@ func TestEnsureLibreChatImagesClaimCreatesAKeptClaim(t *testing.T) {
 	size := claim.Spec.Resources.Requests[corev1.ResourceStorage]
 	assert.Equal(t, "10G", size.String(), "the chart's default size, so new and adopted claims match")
 	assert.Nil(t, claim.Spec.StorageClassName, "the cluster's default class, as the chart used")
+}
+
+func TestEnsureLibreChatImagesClaimCreatesTheClaimOnTheGivenClass(t *testing.T) {
+	clientset := fake.NewSimpleClientset() //nolint:staticcheck
+	inst := &Installer{Clientset: clientset}
+
+	require.NoError(t, inst.ensureLibreChatImagesClaim(context.Background(), "longhorn-single"))
+
+	claim, err := clientset.CoreV1().PersistentVolumeClaims(Namespace).Get(context.Background(), LibreChatImagesClaimName, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, claim.Spec.StorageClassName)
+	assert.Equal(t, "longhorn-single", *claim.Spec.StorageClassName)
+}
+
+func TestEnsureLibreChatImagesClaimLeavesAnExistingClaimsClass(t *testing.T) {
+	// A claim's class is immutable, so an existing claim keeps the class it has.
+	existing := claimWithClass(LibreChatImagesClaimName, "local-path")
+	existing.Labels = map[string]string{managedByLabel: managedByValue}
+	clientset := fake.NewSimpleClientset(existing) //nolint:staticcheck
+	clientset.ClearActions()
+	inst := &Installer{Clientset: clientset}
+
+	require.NoError(t, inst.ensureLibreChatImagesClaim(context.Background(), "longhorn-single"))
+
+	claim, err := clientset.CoreV1().PersistentVolumeClaims(Namespace).Get(context.Background(), LibreChatImagesClaimName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "local-path", *claim.Spec.StorageClassName)
+	assert.Empty(t, writeActions(clientset.Actions()))
 }
 
 // libreChatChartFake holds the librechat HelmChart, labeled as kip's when
@@ -1226,7 +1304,7 @@ func TestEnsureLibreChatImagesClaimTakesOverTheChartClaim(t *testing.T) {
 	clientset := fake.NewSimpleClientset(helmOwnedImagesClaim()) //nolint:staticcheck
 	inst := &Installer{Clientset: clientset, Dynamic: libreChatChartFake(t, true)}
 
-	require.NoError(t, inst.ensureLibreChatImagesClaim(context.Background()))
+	require.NoError(t, inst.ensureLibreChatImagesClaim(context.Background(), ""))
 
 	claim, err := clientset.CoreV1().PersistentVolumeClaims(Namespace).Get(context.Background(), LibreChatImagesClaimName, metav1.GetOptions{})
 	require.NoError(t, err)
@@ -1254,7 +1332,7 @@ func TestEnsureLibreChatImagesClaimRefusesAForeignClaim(t *testing.T) {
 			clientset := fake.NewSimpleClientset(tc.claim) //nolint:staticcheck
 			inst := &Installer{Clientset: clientset, Dynamic: tc.dyn}
 
-			err := inst.ensureLibreChatImagesClaim(context.Background())
+			err := inst.ensureLibreChatImagesClaim(context.Background(), "")
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "not managed by kipper")
@@ -1275,7 +1353,7 @@ func TestEnsureLibreChatImagesClaimRefusesAClaimBeingDeleted(t *testing.T) {
 	terminating.DeletionTimestamp = &now
 	inst := &Installer{Clientset: fake.NewSimpleClientset(terminating)} //nolint:staticcheck
 
-	err := inst.ensureLibreChatImagesClaim(context.Background())
+	err := inst.ensureLibreChatImagesClaim(context.Background(), "")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "being deleted")

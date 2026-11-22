@@ -264,6 +264,15 @@ func (i *Installer) InstallRAG(ctx context.Context, opts RAGOptions) error {
 		anyllmPVC = defaultRAGAnythingLLMPVCSize
 	}
 
+	qdrantClass, err := i.qdrantClaimClass(ctx)
+	if err != nil {
+		return err
+	}
+	anyllmClass, err := i.dataClaimClass(ctx, anythingLLMClaim)
+	if err != nil {
+		return err
+	}
+
 	var qdrantState, anyllmState helmApplyState
 
 	steps := []struct {
@@ -276,11 +285,15 @@ func (i *Installer) InstallRAG(ctx context.Context, opts RAGOptions) error {
 				MemoryRequest: defaultRAGQdrantMemoryRequest,
 				MemoryLimit:   defaultRAGQdrantMemoryLimit,
 				NodeName:      report.TargetNode,
+				StorageClass:  qdrantClass,
 			}), "qdrant")
 			qdrantState = state
 			return err
 		}},
 		{"Installing AnythingLLM", func() error {
+			if err := i.useRecreateStrategyIfPresent(ctx, AnythingLLMDeploymentName); err != nil {
+				return err
+			}
 			state, err := i.applyHelmChart(ctx, AnythingLLMManifest(AnythingLLMConfig{
 				Host:           opts.Host,
 				NodeName:       report.TargetNode,
@@ -290,6 +303,7 @@ func (i *Installer) InstallRAG(ctx context.Context, opts RAGOptions) error {
 				MemoryRequest:  defaultRAGAnythingLLMMemoryReq,
 				MemoryLimit:    defaultRAGAnythingLLMMemoryLimit,
 				Credentials:    creds,
+				StorageClass:   anyllmClass,
 			}), "anythingllm")
 			anyllmState = state
 			return err
@@ -323,6 +337,19 @@ func (i *Installer) useRecreateStrategy(ctx context.Context, name string) error 
 	_, err := i.Clientset.AppsV1().Deployments(Namespace).Patch(ctx, name, types.MergePatchType, patch, metav1.PatchOptions{FieldManager: "kip"})
 	if err != nil {
 		return fmt.Errorf("setting deployment %s/%s to Recreate: %w", Namespace, name, err)
+	}
+	return nil
+}
+
+// useRecreateStrategyIfPresent switches existing Deployments to Recreate before
+// a chart upgrade. It clears rollingUpdate settings, including API server
+// defaults, because the API server rejects them with Recreate. Missing
+// Deployments are skipped. Other errors stop processing at the first failure.
+func (i *Installer) useRecreateStrategyIfPresent(ctx context.Context, names ...string) error {
+	for _, name := range names {
+		if err := i.useRecreateStrategy(ctx, name); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
 	}
 	return nil
 }

@@ -37,7 +37,11 @@ The AI bundle's PVCs are typically dominated by the Ollama model cache:
 | qwen2.5:14b-instruct-q4_K_M | ~10 GB |
 | qwen2.5:32b-instruct-q4_K_M | ~22 GB |
 
-`kip ai install` requests model-cache storage through the cluster’s default storage class, `local-path`, which keeps one copy on the node that runs the pod. The bundle's other volumes also use the default class. These local volumes remain unencrypted even on a Longhorn cluster, because [volume encryption](/en/security#volume-encryption) covers Longhorn volumes only. Previously installed bundles keep their PVCs’ existing storage classes, so their disk usage also depends on the replication and snapshot settings for that storage. `--pvc-size` defaults to 10 GiB for tier 1, 30 GiB for tier 2, and 60 GiB for tiers 3 and 4.
+`kip ai install` requests model-cache storage through the cluster’s default storage class, `local-path`, which keeps one copy on the node that runs the pod. The cache holds only downloaded models and stays on local storage, outside the scope of [volume encryption](/en/security#volume-encryption).
+
+On a cluster with Longhorn storage, new volumes that hold your data use `longhorn-single`: LibreChat's MongoDB, Meilisearch, and uploaded images, and the RAG bundle's Qdrant and AnythingLLM volumes. Volumes created after volume encryption is turned on are encrypted. During updates, LibreChat and MongoDB stop the old pod before starting the new one. This lets a replacement pod on another node attach the volume, which remains in use until the old pod stops. Chat is briefly unavailable during an update. On a cluster using local storage, or when the `longhorn-single` class is missing, new data volumes use the default class too.
+
+A volume's storage class cannot change, so existing volumes keep their original class. Volumes created on local storage by an earlier installation stay on local storage. `--pvc-size` defaults to 10 GiB for tier 1, 30 GiB for tier 2, and 60 GiB for tiers 3 and 4.
 
 If you intend to back up the AI bundle to MinIO, allow roughly three times the model cache size for a snapshot and headroom. Fresh Kipper installs request a 10 GiB MinIO volume. Existing larger volumes keep their size. Expand MinIO to at least 30 GiB for the default tier 1 cache, 90 GiB for tier 2 or 180 GiB for tier 3 and above. `kip ai install` reports an error if the existing MinIO volume is too small.
 
