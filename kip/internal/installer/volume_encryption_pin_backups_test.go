@@ -414,7 +414,7 @@ func TestRefuseUnfinishedBackupsExplainsABackupVeleroHasNotStarted(t *testing.T)
 		"Velero has not started them",
 		"backup storage move or a repository key reset",
 		"'kip backup storage set'", "'kip backup repository-key reset'",
-		"console's Backups page",
+		"delete the backups with 'kip backup delete manual-1', 'kip backup delete nightly-2'",
 	} {
 		assert.Contains(t, err.Error(), want)
 	}
@@ -425,7 +425,14 @@ func TestRefuseUnfinishedBackupsExplainsABackupVeleroHasNotStarted(t *testing.T)
 	err = refuseUnfinishedBackups(c)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "Velero has not started velero/manual-1")
+	assert.Contains(t, err.Error(), "delete the backup with 'kip backup delete manual-1'")
 	assert.Contains(t, err.Error(), "Wait until velero/daily-3 completes or fails")
+
+	c = pinFor(t)
+	c.backups = "other/half\tNew\n"
+	err = refuseUnfinishedBackups(c)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "kip backup delete", "kip backup delete only reaches the velero namespace")
 
 	c = pinFor(t)
 	c.backups = "velero/daily-3\tInProgress\n"

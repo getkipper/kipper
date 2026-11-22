@@ -126,7 +126,17 @@ func refuseUnfinishedBackups(client CommandRunner) error {
 	if len(running) > 0 {
 		which = strings.Join(unstarted, ", ")
 	}
-	msg += fmt.Sprintf(" Velero has not started %s, which can happen while kip keeps Velero stopped for a backup storage move or a repository key reset. Finish the move or reset by running the same 'kip backup storage set' command or 'kip backup repository-key reset' again, or delete the backup on the console's Backups page.", which)
+	var deletes []string
+	for _, b := range unstarted {
+		if name, ok := strings.CutPrefix(b, "velero/"); ok {
+			deletes = append(deletes, "'kip backup delete "+name+"'")
+		}
+	}
+	orDelete := ""
+	if len(deletes) > 0 {
+		orDelete = fmt.Sprintf(", or delete %s with %s", plural(len(deletes), "the backup", "the backups"), strings.Join(deletes, ", "))
+	}
+	msg += fmt.Sprintf(" Velero has not started %s, which can happen while kip keeps Velero stopped for a backup storage move or a repository key reset. Finish the move or reset by running the same 'kip backup storage set' command or 'kip backup repository-key reset' again%s.", which, orDelete)
 	if len(running) > 0 {
 		return fmt.Errorf("%s Wait until %s %s, then run this command again", msg, strings.Join(running, ", "), plural(len(running), "completes or fails", "complete or fail"))
 	}

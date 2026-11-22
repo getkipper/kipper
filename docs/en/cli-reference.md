@@ -369,7 +369,7 @@ Turns on encryption for new volumes on kip's two Longhorn StorageClasses.
 kip cluster volume-encryption enable [--displaced <file>] [--claim-timeout <duration>] [--yes] [--ssh-key <path>]
 ```
 
-The command holds the node lifecycle lease and needs SSH access to the server. It first checks, without changing anything, that k3s secrets encryption is on ([`kip cluster encrypt-secrets`](#kip-cluster-encrypt-secrets)), that Longhorn runs v1.12.2 or later and has finished rolling out, that every node is prepared for encrypted volumes, that no claim on kip's Longhorn classes is Pending, that the PlatformConfig definition has `spec.volumeEncryption`, that every Velero schedule excludes Longhorn share-manager pods, and that no backup is unfinished. A backup that Velero has not started counts as unfinished. This can happen while kip keeps Velero stopped for a backup storage move or a repository key reset. Finish the move or reset by rerunning the same `kip backup storage set` command or `kip backup repository-key reset`, or delete the backup on the console's Backups page. Each refusal names the command or change that fixes it.
+The command holds the node lifecycle lease and needs SSH access to the server. It first checks, without changing anything, that k3s secrets encryption is on ([`kip cluster encrypt-secrets`](#kip-cluster-encrypt-secrets)), that Longhorn runs v1.12.2 or later and has finished rolling out, that every node is prepared for encrypted volumes, that no claim on kip's Longhorn classes is Pending, that the PlatformConfig definition has `spec.volumeEncryption`, that every Velero schedule excludes Longhorn share-manager pods, and that no backup is unfinished. A backup that Velero has not started counts as unfinished. This can happen while kip keeps Velero stopped for a backup storage move or a repository key reset. Finish the move or reset by rerunning the same `kip backup storage set` command or `kip backup repository-key reset`, or delete the backup with [`kip backup delete`](#kip-backup). Each refusal names the command or change that fixes it.
 
 It then applies kip's admission policies, replacing a share-manager pin policy that differs from the one kip ships, and proves with two server-side dry runs that the pin keeps encrypted share-manager pods on the server. It creates the key in Secret `longhorn-system/longhorn-crypto` or records the key that Secret already holds, replaces both StorageClasses with encrypted ones, waits up to `--claim-timeout` (5 minutes by default) for Pending claims on them to bind, and sets `spec.volumeEncryption` to `on`. Once kip has recorded the key, encryption cannot be turned off again. Existing volumes stay as they are, and the command lists the ones that are not encrypted. [`kip status`](#kip-status) keeps listing them.
 
@@ -1545,7 +1545,7 @@ CLI credential reads require Kubernetes permission to read the relevant Secret. 
 
 ## kip backup {#kip-backup}
 
-Create, list, and restore cluster backups using Velero. Velero's resources live in the `velero` namespace, outside the scope of project roles. The `kip backup` commands therefore require cluster admin rights or access granted to that namespace. A drill also creates and deletes its own namespace, so it requires permission to create and delete namespaces.
+Create, list, restore, and delete cluster backups using Velero. Velero's resources live in the `velero` namespace, outside the scope of project roles. The `kip backup` commands therefore require cluster admin rights or access granted to that namespace. A drill also creates and deletes its own namespace, so it requires permission to create and delete namespaces.
 
 ```bash
 kip backup create                                                   # backup user namespaces (system namespaces excluded by default)
@@ -1556,6 +1556,7 @@ kip backup list
 kip backup describe velero-daily-apps-20260413030000                # how a backup ended, its volume backups, errors and warnings
 kip backup restore weekly-20260413
 kip backup restore weekly-20260413 --namespace blog-prod      # restore one namespace
+kip backup delete weekly-20260413                                  # delete a backup and its data in the backup storage
 kip backup schedules                                                # list scheduled backups
 kip backup storage show                                             # bucket, region, endpoint and encryption of the backup location
 kip backup storage resize --size 30Gi                               # grow the in-cluster MinIO volume
@@ -1569,6 +1570,8 @@ kip backup mirror add uploads --source s3://... --target s3://... ...  # copy an
 kip backup mirror status uploads                                    # last run, preflight result and copy totals
 kip backup mirror remove uploads                                    # stop the mirror. Both buckets stay as they are
 ```
+
+`kip backup delete <name>` asks Velero to delete a backup in the `velero` namespace, the same way `velero backup delete` does. Velero deletes the backup's data in the backup storage, the records of restores made from it, and then the backup, which `kip backup list` shows as `Deleting` until it is gone. Velero keeps a backup in `Deleting` when its deletion fails. A request Velero refuses before starting leaves the backup in its earlier phase. Either way, running the command again shows Velero's error and asks it to try again. While an earlier deletion request is unfinished, kip reports when it started and changes nothing. If Velero restarted during the deletion, pass `--retry` to replace that request with a new one because Velero does not resume interrupted deletions. kip refuses to submit a deletion request when Velero is stopped, as during a backup storage move or a repository key reset, or when the backup's storage location is read-only. A backup Velero has not started holds no data, so kip deletes it directly. A backup can be waiting to start while kip keeps Velero stopped for a backup storage move or a repository key reset. The command refuses to delete a backup that Velero is still running. For AI bundle backups, use `kip ai backup delete`. It asks for confirmation, which you can skip with `--yes`.
 
 `kip backup drill` estimates the Longhorn or local storage it needs, counting each restored volume once per estimated copy on this cluster. It warns about restored volumes with fewer copies than configured.
 
