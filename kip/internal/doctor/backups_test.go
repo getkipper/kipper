@@ -14,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/getkipper/kipper/kip/internal/backuplocation"
 )
 
 var backupNow = time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
@@ -206,4 +208,116 @@ func TestReadBackupsViaAPIWithoutVelero(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.False(t, state.Configured)
+}
+
+func TestCheckBackupsWarnsAboutAScheduleWithoutTheShareManagerExclusion(t *testing.T) {
+	ran := backupNow.Add(-9 * time.Hour)
+	unscoped := dailySchedule(ran)
+	unscoped.Name, unscoped.LacksShareManagerExclusion = "nightly-all", true
+	paused := BackupSchedule{Name: "old-all", Cron: "0 2 * * *", Paused: true, LacksShareManagerExclusion: true}
+	state := BackupState{Configured: true, Schedules: []BackupSchedule{dailySchedule(ran), unscoped, paused}}
+
+	r := CheckBackups(Snapshot{Backups: state}, backupNow)
+
+	assert.Equal(t, Warn, r.Status, r.Message)
+	assert.Contains(t, r.Message, "the Velero schedules nightly-all and old-all can back up longhorn-system without excluding Longhorn's share-manager pods")
+	assert.Contains(t, r.Message, "longhorn.io/component NotIn (share-manager)")
+	assert.NotContains(t, r.Message, "velero-daily-apps")
+}
+
+func TestCheckBackupsSaysTheStorageIsReadOnly(t *testing.T) {
+	r := CheckBackups(Snapshot{Backups: BackupState{Configured: true, ReadOnly: true}}, backupNow)
+	assert.Equal(t, Warn, r.Status)
+	assert.Contains(t, r.Message, "no active backup schedules")
+	assert.Contains(t, r.Message, "read-only")
+
+	ran := backupNow.Add(-9 * time.Hour)
+	failed := BackupState{Configured: true, ReadOnly: true, Schedules: []BackupSchedule{dailySchedule(ran)},
+		Runs: []BackupRun{dailyRun("velero-daily-apps-20261021030000", "Failed", ran)}}
+	r = CheckBackups(Snapshot{Backups: failed}, backupNow)
+	assert.Equal(t, Fail, r.Status)
+	assert.Contains(t, r.Message, "read-only")
+	assert.Contains(t, r.Message, "velero-daily-apps-20261021030000 failed")
+
+	r = CheckBackups(Snapshot{Backups: BackupState{Configured: true}}, backupNow)
+	assert.Equal(t, Pass, r.Status)
+	assert.Equal(t, "no active backup schedules", r.Message)
+}
+
+const scopedSchedulesJSON = `{"items":[
+ {"kind":"Schedule","metadata":{"name":"kip-scoped"},"spec":{"schedule":"0 3 * * *","template":{"excludedNamespaces":["longhorn-system"]}}},
+ {"kind":"Schedule","metadata":{"name":"user-all"},"spec":{"schedule":"0 4 * * *","template":{"includedNamespaces":["*"]}}}]}`
+
+func veleroRunner() *routedRunner {
+	return (&routedRunner{}).
+		on("get crd backups.velero.io", "customresourcedefinition.apiextensions.k8s.io/backups.velero.io\n", nil).
+		on("get backups.velero.io,schedules.velero.io", scopedSchedulesJSON, nil)
+}
+
+func TestFetchOverSSHReadsTheScheduleScopeAndStorageMode(t *testing.T) {
+	r := veleroRunner()
+	r.routes = append([][3]any{{"get backupstoragelocations.velero.io default", "ReadOnly", nil}}, r.routes...)
+
+	snap := FetchOverSSH(r)
+
+	require.NotContains(t, snap.Missing, PartBackups)
+	require.Len(t, snap.Backups.Schedules, 2)
+	assert.False(t, snap.Backups.Schedules[0].LacksShareManagerExclusion)
+	assert.True(t, snap.Backups.Schedules[1].LacksShareManagerExclusion)
+	assert.True(t, snap.Backups.ReadOnly)
+}
+
+func TestFetchOverSSHJudgesBackupsWithoutTheStorageLocationKind(t *testing.T) {
+	r := veleroRunner()
+	r.routes = append([][3]any{{"get backupstoragelocations.velero.io default",
+		`error: the server doesn't have a resource type "backupstoragelocations"`, errors.New("exit status 1")}}, r.routes...)
+
+	snap := FetchOverSSH(r)
+
+	require.NotContains(t, snap.Missing, PartBackups)
+	assert.Len(t, snap.Backups.Schedules, 2)
+	assert.False(t, snap.Backups.ReadOnly)
+}
+
+func TestFetchOverSSHReportsAFailedStorageLocationRead(t *testing.T) {
+	r := veleroRunner()
+	r.routes = append([][3]any{{"get backupstoragelocations.velero.io default",
+		"The connection to the server 127.0.0.1:6443 was refused", errors.New("exit status 1")}}, r.routes...)
+
+	snap := FetchOverSSH(r)
+
+	assert.Contains(t, snap.Missing, PartBackups)
+}
+
+func TestReadBackupsViaAPIReadsTheStorageMode(t *testing.T) {
+	location := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "velero.io/v1", "kind": "BackupStorageLocation",
+		"metadata": map[string]any{"name": "default", "namespace": "velero"},
+		"spec":     map[string]any{"accessMode": "ReadOnly"},
+	}}
+	schedule := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "velero.io/v1", "kind": "Schedule",
+		"metadata": map[string]any{"name": "user-all", "namespace": "velero"},
+		"spec":     map[string]any{"schedule": "0 4 * * *", "template": map[string]any{}},
+	}}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{veleroBackupGVR: "BackupList", veleroScheduleGVR: "ScheduleList", backuplocation.GVR: "BackupStorageLocationList"}, location, schedule)
+
+	state, err := ReadBackupsViaAPI(context.Background(), dyn)
+
+	require.NoError(t, err)
+	assert.True(t, state.ReadOnly)
+	require.Len(t, state.Schedules, 1)
+	assert.True(t, state.Schedules[0].LacksShareManagerExclusion)
+}
+
+func TestReadBackupsViaAPIWithoutAStorageLocation(t *testing.T) {
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{veleroBackupGVR: "BackupList", veleroScheduleGVR: "ScheduleList", backuplocation.GVR: "BackupStorageLocationList"})
+
+	state, err := ReadBackupsViaAPI(context.Background(), dyn)
+
+	require.NoError(t, err)
+	assert.True(t, state.Configured)
+	assert.False(t, state.ReadOnly)
 }

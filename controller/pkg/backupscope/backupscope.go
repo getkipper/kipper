@@ -5,6 +5,8 @@ package backupscope
 
 import (
 	"path"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/getkipper/kipper/controller/pkg/labels"
@@ -141,6 +143,49 @@ func ExcludesShareManagers(selector map[string]interface{}) bool {
 		}
 	}
 	return false
+}
+
+// SelectorsExcludeShareManagers reports whether a Backup or Schedule template
+// spec contains the exclusion recognized by ExcludesShareManagers. Every branch
+// of a nonempty orLabelSelectors must contain it. Otherwise, labelSelector must
+// contain it. The spec must use Kubernetes unstructured maps and slices.
+// A nil spec or a missing selector returns false.
+func SelectorsExcludeShareManagers(spec map[string]interface{}) bool {
+	if branches, ok := spec["orLabelSelectors"].([]interface{}); ok && len(branches) > 0 {
+		for _, b := range branches {
+			selector, _ := b.(map[string]interface{})
+			if !ExcludesShareManagers(selector) {
+				return false
+			}
+		}
+		return true
+	}
+	selector, _ := spec["labelSelector"].(map[string]interface{})
+	return ExcludesShareManagers(selector)
+}
+
+// literalNamespace matches a namespace name with no pattern characters.
+var literalNamespace = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
+// LacksShareManagerExclusion reports whether a Backup or Schedule template spec
+// needs the share-manager exclusion under kip's backup admission policy and
+// lacks it. The exclusion is required unless excludedNamespaces contains the
+// exact name longhorn-system or includedNamespaces is a nonempty list of literal
+// namespace names other than longhorn-system. SelectorsExcludeShareManagers
+// checks the selectors. The spec must use Kubernetes unstructured maps and slices.
+// A nil spec returns true.
+func LacksShareManagerExclusion(spec map[string]interface{}) bool {
+	included, _ := spec["includedNamespaces"].([]interface{})
+	excluded, _ := spec["excludedNamespaces"].([]interface{})
+	if slices.Contains(excluded, interface{}("longhorn-system")) {
+		return false
+	}
+	outside := len(included) > 0
+	for _, n := range included {
+		name, _ := n.(string)
+		outside = outside && name != "longhorn-system" && literalNamespace.MatchString(name)
+	}
+	return !outside && !SelectorsExcludeShareManagers(spec)
 }
 
 // ShareManagerSelector returns a label selector holding only the

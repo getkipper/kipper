@@ -287,3 +287,24 @@ func TestDoctorFailsOnABrokenVolumeEncryptionCheck(t *testing.T) {
 	assert.Positive(t, renderDoctor(&out, "lab", groups), "a failed check sets kip doctor's exit status")
 	assert.Contains(t, out.String(), "longhorn-crypto is missing")
 }
+
+func TestDoctorWarnsAboutReadOnlyStorageAndUnscopedSchedules(t *testing.T) {
+	snap := doctor.Snapshot{Storage: installer.StorageLocal, Missing: map[doctor.Part]error{}, Backups: doctor.BackupState{
+		Configured: true, ReadOnly: true,
+		Schedules: []doctor.BackupSchedule{{Name: "user-all", Cron: "0 4 * * *", Paused: true, LacksShareManagerExclusion: true}},
+	}}
+	groups := collectDoctorResults(context.Background(), &config.Cluster{Kubeconfig: "/nonexistent/kubeconfig.yaml"}, nil, snap, doctor.Result{ID: "ssh", Status: doctor.Pass})
+
+	var out bytes.Buffer
+	renderDoctor(&out, "lab", groups)
+
+	assert.Contains(t, out.String(), "the backup storage is read-only")
+	assert.Contains(t, out.String(), "the Velero schedule user-all can back up longhorn-system")
+	for _, g := range groups {
+		for _, r := range g.Results {
+			if r.ID == "backups" {
+				assert.Equal(t, doctor.Warn, r.Status, "a warning leaves kip doctor's exit status alone")
+			}
+		}
+	}
+}

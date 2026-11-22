@@ -244,3 +244,31 @@ func TestExcludesShareManagers(t *testing.T) {
 		map[string]interface{}{"key": ShareManagerLabel, "operator": "NotIn", "values": []interface{}{"engine", ShareManagerComponent}},
 	}}))
 }
+
+func TestLacksShareManagerExclusionFollowsTheAdmissionPolicy(t *testing.T) {
+	notIn := map[string]interface{}{"matchExpressions": []interface{}{
+		map[string]interface{}{"key": ShareManagerLabel, "operator": "NotIn", "values": []interface{}{ShareManagerComponent}},
+	}}
+	other := map[string]interface{}{"matchLabels": map[string]interface{}{"app": "shop"}}
+	for name, tc := range map[string]struct {
+		spec map[string]interface{}
+		want bool
+	}{
+		"no selection at all":                      {map[string]interface{}{}, true},
+		"labelSelector with the exclusion":         {map[string]interface{}{"labelSelector": notIn}, false},
+		"labelSelector without it":                 {map[string]interface{}{"labelSelector": other}, true},
+		"every orLabelSelectors branch has it":     {map[string]interface{}{"orLabelSelectors": []interface{}{notIn, notIn}}, false},
+		"one orLabelSelectors branch lacks it":     {map[string]interface{}{"orLabelSelectors": []interface{}{notIn, other}}, true},
+		"longhorn-system excluded":                 {map[string]interface{}{"excludedNamespaces": []interface{}{"velero", "longhorn-system"}}, false},
+		"a pattern that matches longhorn-system":   {map[string]interface{}{"excludedNamespaces": []interface{}{"longhorn-*"}}, true},
+		"only literal names of other namespaces":   {map[string]interface{}{"includedNamespaces": []interface{}{"shop", "db-1"}}, false},
+		"longhorn-system included":                 {map[string]interface{}{"includedNamespaces": []interface{}{"shop", "longhorn-system"}}, true},
+		"an included pattern":                      {map[string]interface{}{"includedNamespaces": []interface{}{"shop", "long*"}}, true},
+		"an empty inclusion list":                  {map[string]interface{}{"includedNamespaces": []interface{}{}}, true},
+		"included literal names and the exclusion": {map[string]interface{}{"includedNamespaces": []interface{}{"shop"}, "labelSelector": notIn}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, LacksShareManagerExclusion(tc.spec))
+		})
+	}
+}

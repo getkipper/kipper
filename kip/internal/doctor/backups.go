@@ -11,6 +11,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
+
+	"github.com/getkipper/kipper/controller/pkg/backupscope"
+	"github.com/getkipper/kipper/kip/internal/backuplocation"
 )
 
 const PartBackups Part = "backups"
@@ -20,10 +23,14 @@ var (
 	veleroScheduleGVR = schema.GroupVersionResource{Group: "velero.io", Version: "v1", Resource: "schedules"}
 )
 
+const readOnlyStorage = "the backup storage is read-only, as it is on recovery installs, so this cluster saves no new backups there. Restores and drills work as usual"
+
 // BackupState holds the cluster's Velero backups and schedules. Configured
-// reports whether the Velero backup resource is available.
+// reports whether the Velero backup resource is available, and ReadOnly
+// whether the default backup storage location has the ReadOnly access mode.
 type BackupState struct {
 	Configured bool
+	ReadOnly   bool
 	Runs       []BackupRun
 	Schedules  []BackupSchedule
 }
@@ -39,13 +46,15 @@ type BackupRun struct {
 }
 
 // BackupSchedule is one Velero schedule. LastBackup is zero when its last run
-// time is missing or invalid.
+// time is missing or invalid. LacksShareManagerExclusion is the result of
+// backupscope.LacksShareManagerExclusion for the schedule's template.
 type BackupSchedule struct {
-	Name       string
-	Cron       string
-	Paused     bool
-	Created    time.Time
-	LastBackup time.Time
+	Name                       string
+	Cron                       string
+	Paused                     bool
+	Created                    time.Time
+	LastBackup                 time.Time
+	LacksShareManagerExclusion bool
 }
 
 // finishedBackupPhases identifies terminal backup phases.
@@ -58,10 +67,13 @@ var finishedBackupPhases = map[string]bool{"Completed": true, "PartiallyFailed":
 // run use their creation time for this grace period. Other cadences are checked
 // only for backup failures. Manual backups are excluded.
 //
-// Missing backup data or an unavailable Velero backup resource skips the check.
-// Otherwise, the result uses the highest severity, with problems ordered by
-// schedule name. No active schedules or no detected problems returns Pass, even
-// if no backup has finished yet.
+// Read-only storage and schedules flagged by LacksShareManagerExclusion warn,
+// including paused schedules. Missing backup data or an unavailable Velero
+// backup resource skips the check. Otherwise, the result uses the highest
+// severity. The storage warning comes first, followed by backup problems ordered
+// by schedule name, then the selector warning with schedule names in order.
+// With no detected problems, the result is Pass, even if no schedules are active
+// or no backup has finished yet.
 func CheckBackups(snap Snapshot, now time.Time) Result {
 	const id, label = "backups", "Backups"
 	if err, ok := snap.Missing[PartBackups]; ok {
@@ -75,6 +87,7 @@ func CheckBackups(snap Snapshot, now time.Time) Result {
 	status := Pass
 	var problems []string
 	active := 0
+	var unscoped []string
 	raise := func(s Status, problem string) {
 		if s > status {
 			status = s
@@ -84,6 +97,9 @@ func CheckBackups(snap Snapshot, now time.Time) Result {
 	schedules := append([]BackupSchedule(nil), state.Schedules...)
 	sort.Slice(schedules, func(i, j int) bool { return schedules[i].Name < schedules[j].Name })
 	for _, s := range schedules {
+		if s.LacksShareManagerExclusion {
+			unscoped = append(unscoped, s.Name)
+		}
 		if s.Paused {
 			continue
 		}
@@ -107,13 +123,34 @@ func CheckBackups(snap Snapshot, now time.Time) Result {
 			raise(Warn, fmt.Sprintf("%s has not run since %s", s.Name, s.LastBackup.UTC().Format("2006-01-02 15:04 UTC")))
 		}
 	}
-	if active == 0 {
+	if n := len(unscoped); n > 0 {
+		raise(Warn, fmt.Sprintf("the Velero %s %s can back up longhorn-system without excluding Longhorn's share-manager pods. "+
+			"Run 'kip upgrade' to rewrite the schedules kip installed, and add the label selector requirement longhorn.io/component NotIn (share-manager) to the template of any other schedule",
+			plural(n, "schedule", "schedules"), joinNames(unscoped)))
+	}
+	if state.ReadOnly {
+		note := readOnlyStorage
+		if active == 0 {
+			note = "no active backup schedules, and " + note
+		}
+		problems = append([]string{note}, problems...)
+		status = max(status, Warn)
+	}
+	switch {
+	case len(problems) > 0:
+		return Result{ID: id, Label: label, Status: status, Message: strings.Join(problems, ". ")}
+	case active == 0:
 		return Result{ID: id, Label: label, Status: Pass, Message: "no active backup schedules"}
 	}
-	if len(problems) == 0 {
-		return Result{ID: id, Label: label, Status: Pass, Message: "no problems found in scheduled backups"}
+	return Result{ID: id, Label: label, Status: Pass, Message: "no problems found in scheduled backups"}
+}
+
+// joinNames lists names as "a", "a and b" or "a, b and c".
+func joinNames(names []string) string {
+	if len(names) < 2 {
+		return strings.Join(names, "")
 	}
-	return Result{ID: id, Label: label, Status: status, Message: strings.Join(problems, ". ")}
+	return strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
 }
 
 // latestFinishedRun selects the named schedule's terminal backup with the latest
@@ -153,7 +190,8 @@ func scheduleInterval(cron string) time.Duration {
 	return 24 * time.Hour
 }
 
-// fetchBackupsOverSSH reads Velero's backups and schedules with kubectl.
+// fetchBackupsOverSSH reads Velero's backups, schedules and default storage
+// location with kubectl.
 func fetchBackupsOverSSH(r Runner) (BackupState, error) {
 	out, err := r.Run("kubectl get crd backups.velero.io -o name --ignore-not-found " + requestTimeout)
 	if err != nil {
@@ -178,13 +216,22 @@ func fetchBackupsOverSSH(r Runner) (BackupState, error) {
 			state.Schedules = append(state.Schedules, backupScheduleFrom(u))
 		}
 	}
+	// A cluster without the storage location kind still has backups to judge.
+	mode, err := r.Run("kubectl -n velero get backupstoragelocations.velero.io default --ignore-not-found -o jsonpath='{.spec.accessMode}' " + requestTimeout)
+	switch {
+	case err != nil && !strings.Contains(mode, "doesn't have a resource type"):
+		return BackupState{}, commandError(mode, err)
+	case err == nil:
+		state.ReadOnly = withoutWarnings(mode) == "ReadOnly"
+	}
 	return state, nil
 }
 
-// ReadBackupsViaAPI reads backups and schedules from the velero namespace.
-// A missing backup resource returns an unconfigured state and no error. A missing
-// schedule resource leaves the schedules empty and the state configured. Other
-// API errors return an empty state and the error.
+// ReadBackupsViaAPI reads backups, schedules and the default storage location
+// from the velero namespace. A missing backup resource returns an unconfigured
+// state and no error. A missing schedule resource leaves the schedules empty and
+// the state configured, and a missing storage location leaves ReadOnly false.
+// Other API errors return an empty state and the error.
 func ReadBackupsViaAPI(ctx context.Context, dyn dynamic.Interface) (BackupState, error) {
 	backups, err := dyn.Resource(veleroBackupGVR).Namespace("velero").List(ctx, metav1.ListOptions{})
 	if isNotFound(err) {
@@ -197,7 +244,11 @@ func ReadBackupsViaAPI(ctx context.Context, dyn dynamic.Interface) (BackupState,
 	if err != nil && !isNotFound(err) {
 		return BackupState{}, err
 	}
-	state := BackupState{Configured: true}
+	location, err := dyn.Resource(backuplocation.GVR).Namespace("velero").Get(ctx, "default", metav1.GetOptions{})
+	if err != nil && !isNotFound(err) {
+		return BackupState{}, err
+	}
+	state := BackupState{Configured: true, ReadOnly: err == nil && backuplocation.IsReadOnly(location)}
 	for _, b := range backups.Items {
 		state.Runs = append(state.Runs, backupRunFrom(b))
 	}
@@ -250,7 +301,9 @@ func statusCount(u unstructured.Unstructured, field string) int64 {
 func backupScheduleFrom(u unstructured.Unstructured) BackupSchedule {
 	cron, _, _ := unstructured.NestedString(u.Object, "spec", "schedule")
 	paused, _, _ := unstructured.NestedBool(u.Object, "spec", "paused")
-	s := BackupSchedule{Name: u.GetName(), Cron: cron, Paused: paused, Created: u.GetCreationTimestamp().UTC()}
+	template, _, _ := unstructured.NestedMap(u.Object, "spec", "template")
+	s := BackupSchedule{Name: u.GetName(), Cron: cron, Paused: paused, Created: u.GetCreationTimestamp().UTC(),
+		LacksShareManagerExclusion: backupscope.LacksShareManagerExclusion(template)}
 	if last, ok, _ := unstructured.NestedString(u.Object, "status", "lastBackup"); ok {
 		if t, err := time.Parse(time.RFC3339, last); err == nil {
 			s.LastBackup = t.UTC()
