@@ -40,7 +40,7 @@ Click a table in the sidebar to open it in **Browse** mode.
 - Header indicator shows `<n> cols · <m> rows · <ms>` so you can see at a glance whether the table has data and how long the query took.
 - **Sort:** click a column header → menu → Sort. The toolbar gets a sort indicator.
 - **Filter:** column header → Filter, type a value, hit Enter. Esc cancels. Empty values do nothing (so a `bigint` column doesn't get queried with `''`).
-- **Edit a cell:** double-click. Inline input opens. Enter to commit, Esc to cancel. Edited cells get an amber tint until you Save them.
+- **Edit a cell:** double-click to open an inline input. Press Enter to commit the edit or Esc to cancel. Clearing a cell in a nullable numeric column sets it to NULL when you save your changes. Edited cells have an amber tint until you save them.
 - **Insert a row:** click `+ Insert row`. Inline form auto-builds from column metadata, with `(default)` markers on server-generated columns (sequences, GENERATED ALWAYS).
 - **Delete rows:** check the boxes on the rows you want, click `Delete N`. Runs in a single transaction; rolls back on any failure.
 - **Foreign keys** render as clickable chips (`→ 42`). Click to navigate to the referenced row.
