@@ -55,6 +55,10 @@ const healthyCount = computed(() =>
 )
 const totalCount = computed(() => data.value?.components.length ?? 0)
 
+const unhealthyNames = computed(() =>
+  data.value?.components.filter(c => !c.healthy).map(c => c.name) ?? [],
+)
+
 const overallHealth = computed(() => {
   if (!data.value) return 'unknown'
   if (healthyCount.value === totalCount.value) return 'healthy'
@@ -351,6 +355,13 @@ onUnmounted(() => {
             {{ overallHealth }}
           </span>
         </div>
+        <p
+          v-if="unhealthyNames.length"
+          data-testid="unhealthy-components"
+          class="mt-2 text-sm text-amber-700 dark:text-orange-300"
+        >
+          Not healthy: {{ unhealthyNames.join(', ') }}
+        </p>
       </div>
 
       <!-- Components -->
@@ -404,7 +415,7 @@ onUnmounted(() => {
           />
           <div class="min-w-0">
             <p class="text-sm font-medium text-slate-900 dark:text-slate-50">{{ component.name }}</p>
-            <p class="truncate text-xs text-slate-500 dark:text-slate-400">{{ component.message }}</p>
+            <p class="truncate text-xs text-slate-500 dark:text-slate-400" :title="component.message">{{ component.message }}</p>
           </div>
         </div>
       </div>

@@ -27,7 +27,9 @@ The dashboard monitors up to 13 infrastructure components that make up a Kipper 
 Each component shows a green or red indicator:
 
 - **Green** means a Deployment has at least one available replica, a StatefulSet has all its desired replicas ready, or a DaemonSet has at least one ready pod. For k3s, at least one node must be Ready.
-- **Red** means the component could not be found or checked, or it does not meet its readiness condition.
+- **Red** means the component does not meet its readiness condition, could not be found, or could not be read. The message below its name shows the replica count (or node count for k3s), `not found` when the API server reports the object as missing, or `could not be read` with the reason, such as an API server timeout.
+
+The **Cluster Health** card at the top shows `healthy` when every listed component is green. Otherwise, it shows `degraded` and lists the unhealthy components.
 
 ### Node information
 

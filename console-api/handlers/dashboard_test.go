@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -342,4 +344,42 @@ func TestDashboard_MemoryHeadroomJSONNames(t *testing.T) {
 	raw, err = json.Marshal(dashboardNode{Name: "n"})
 	require.NoError(t, err)
 	assert.NotContains(t, string(raw), "memory_available_percent")
+}
+
+func dashboardComponents(t *testing.T, h *Dashboard) map[string]componentStatus {
+	t.Helper()
+	w := httptest.NewRecorder()
+	h.Status(w, httptest.NewRequest("GET", "/api/v1/dashboard", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp dashboardResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	byName := map[string]componentStatus{}
+	for _, c := range resp.Components {
+		byName[c.Name] = c
+	}
+	return byName
+}
+
+// TestDashboard_TellsAReadFailureFromAMissingComponent covers a memory-stall
+// regression where every check timed out and the dashboard reported each
+// component as "not found".
+func TestDashboard_TellsAReadFailureFromAMissingComponent(t *testing.T) {
+	client := fake.NewClientset()
+	client.PrependReactor("get", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "dex" {
+			return true, nil, fmt.Errorf("get dex: %w", context.DeadlineExceeded)
+		}
+		return false, nil, nil
+	})
+	client.PrependReactor("get", "statefulsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("etcdserver: leader changed")
+	})
+
+	components := dashboardComponents(t, &Dashboard{Client: client})
+
+	assert.Equal(t, "could not be read: the API server did not answer in time", components["Dex"].Message)
+	assert.False(t, components["Dex"].Healthy)
+	assert.Equal(t, "could not be read: etcdserver: leader changed", components["Loki"].Message)
+	assert.Equal(t, "not found", components["Traefik"].Message)
+	assert.Equal(t, "not found", components["Promtail"].Message)
 }

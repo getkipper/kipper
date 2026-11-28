@@ -178,7 +178,7 @@ func (d *Dashboard) checkOne(ctx context.Context, ch componentCheck, nodes []cor
 
 func checkK3s(label string, nodes []corev1.Node, nodeErr error) componentStatus {
 	if nodeErr != nil {
-		return componentStatus{Name: label, Healthy: false, Message: nodeErr.Error()}
+		return componentStatus{Name: label, Healthy: false, Message: platform.ComponentReadFailure(nodeErr)}
 	}
 	healthy := false
 	for i := range nodes {
@@ -194,7 +194,7 @@ func checkK3s(label string, nodes []corev1.Node, nodeErr error) componentStatus 
 func (d *Dashboard) checkDeployment(ctx context.Context, ch componentCheck) componentStatus {
 	deploy, err := d.Client.AppsV1().Deployments(ch.namespace).Get(ctx, ch.name, metav1.GetOptions{})
 	if err != nil {
-		return componentStatus{Name: ch.label, Healthy: false, Message: "not found"}
+		return componentStatus{Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err)}
 	}
 	desired := int32(1)
 	if deploy.Spec.Replicas != nil {
@@ -208,7 +208,7 @@ func (d *Dashboard) checkDeployment(ctx context.Context, ch componentCheck) comp
 func (d *Dashboard) checkStatefulSet(ctx context.Context, ch componentCheck) componentStatus {
 	ss, err := d.Client.AppsV1().StatefulSets(ch.namespace).Get(ctx, ch.name, metav1.GetOptions{})
 	if err != nil {
-		return componentStatus{Name: ch.label, Healthy: false, Message: "not found"}
+		return componentStatus{Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err)}
 	}
 	desired := int32(1)
 	if ss.Spec.Replicas != nil {
@@ -222,7 +222,7 @@ func (d *Dashboard) checkStatefulSet(ctx context.Context, ch componentCheck) com
 func (d *Dashboard) checkDaemonSet(ctx context.Context, ch componentCheck) componentStatus {
 	ds, err := d.Client.AppsV1().DaemonSets(ch.namespace).Get(ctx, ch.name, metav1.GetOptions{})
 	if err != nil {
-		return componentStatus{Name: ch.label, Healthy: false, Message: "not found"}
+		return componentStatus{Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err)}
 	}
 	healthy := ds.Status.NumberReady > 0
 	msg := fmt.Sprintf("%d/%d ready", ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
