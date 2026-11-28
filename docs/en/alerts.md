@@ -17,9 +17,9 @@ Each alert shows:
 ## What triggers alerts
 
 Alerts come from the resource controller. Failure alerts (crash loops, read-only
-volumes, unready nodes, failed jobs, stalled rollouts) and the autoscaling
-warnings run whether the controller is in auto or expert mode, because an
-operator needs to know about those either way. The alerts about resource changes below only appear in auto mode, since
+volumes, unready nodes, failed jobs, stalled rollouts), node memory pressure and
+the autoscaling warnings run whether the controller is in auto or expert mode,
+because an operator needs to know about those either way. The alerts about resource changes below only appear in auto mode, since
 expert mode makes no such changes.
 
 ### Resource adjustments
@@ -44,7 +44,7 @@ When a rollout exceeds its Kubernetes progress deadline, the controller raises a
 
 ### Node resource pressure
 
-When total memory usage across all pods reaches 80% of the combined allocatable memory of all nodes, the controller generates a warning alert naming up to three workloads using the most memory. At 90% or higher, the alert is marked critical.
+When a node's memory use stays at or above 80% of its allocatable memory for 15 minutes, the controller generates an alert that names the node. The alert is a warning below 90% and critical at 90% or higher. Memory use is the node's working set from metrics-server, which the kubelet also uses to calculate available memory for pod evictions. It covers k3s itself, system components, and the kernel's active page cache along with your apps. Each node is checked independently. The 15-minute wait matches the node-exporter alert rules. It tolerates gaps of up to 5 minutes in metrics-server readings, matching Prometheus’s default lookback period. A longer gap restarts the wait if it was incomplete at the last reading. Alerts already due or sent retain their state across gaps. After a warning, the first rise to critical triggers another alert immediately. Reminders repeat at most every 4 hours while usage is at or above 80%. Memory falling below 75% ends the episode, so a later rise alerts again. The alert runs in both auto and expert mode. In auto mode, when pod metrics are available, it also names up to three Kipper workloads using the most memory across the cluster.
 
 ### Nodes that are down
 

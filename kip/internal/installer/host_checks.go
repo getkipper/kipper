@@ -44,6 +44,7 @@ var hostCheckCommands = []string{
 	accessStateCommand(""),
 	opsStateCommand(""),
 	kernelStateCheck,
+	memoryStateCheck,
 }
 
 // CaptureHostChecks runs every host check command on client as one remote

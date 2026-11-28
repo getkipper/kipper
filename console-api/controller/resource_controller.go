@@ -119,6 +119,11 @@ type ResourceController struct {
 	// loop can be told apart from a volume that went read-only underneath one.
 	// It is a field so a test can supply a log without an API server.
 	readPreviousLog func(ctx context.Context, namespace, pod, container string) string
+	// fetchNodeMetricsRaw and fetchPodMetricsRaw list node and pod usage from
+	// metrics-server. They are fields so a test can supply usage without an
+	// API server.
+	fetchNodeMetricsRaw func(ctx context.Context) ([]byte, error)
+	fetchPodMetricsRaw  func(ctx context.Context) ([]byte, error)
 	// listReplicas reads Longhorn's replicas, so the node alert can say where
 	// a current copy of a stranded service's data is.
 	listReplicas     func(ctx context.Context) ([]stranded.Replica, error)
@@ -158,8 +163,7 @@ type ResourceController struct {
 	mu               sync.Mutex
 	leader           leader.Worker
 	oomCapBytes      int64
-	nodePressureAt   time.Time // last node-pressure alert time
-	nodePressureSev  string    // severity of the last node-pressure alert
+	nodePressure     map[string]*nodePressure
 }
 
 // NewResourceController creates a controller that manages resources automatically.
@@ -175,6 +179,7 @@ func NewResourceController(client kubernetes.Interface, crClient crclient.Client
 		jobFailAlerted:   make(map[string]time.Time),
 		nodeReadyAlerted: make(map[string]time.Time),
 		quotaBlockAlert:  make(map[string]time.Time),
+		nodePressure:     make(map[string]*nodePressure),
 		updateFailAlert:  make(map[string]time.Time),
 		cpuPinned:        make(map[string]pinnedWindow),
 		atMaxAlerted:     make(map[string]time.Time),
@@ -258,22 +263,66 @@ func (rc *ResourceController) tick(ctx context.Context) {
 	}
 
 	mode := rc.getMode(ctx)
-	if mode != modeAuto || deployErr != nil {
-		return
+	auto := mode == modeAuto && deployErr == nil
+	var logEntries []ResourceLogEntry
+	var podMetrics map[string][]podMetricsEntry
+	tuned := false
+	if auto {
+		podMetrics, logEntries, tuned = rc.tuneWorkloads(ctx, nodes, deployments)
 	}
 
+	// Memory pressure needs attention in expert mode too. Top consumers are
+	// included only when the tuning pass supplies pod metrics.
+	pressureEntries, commitPressure := rc.checkNodePressure(ctx, time.Now(), rc.nodeWorkingSet(ctx), podMetrics, nodes)
+
+	stored := true
+	if len(logEntries) > 0 {
+		rc.appendLogEntries(ctx, logEntries)
+		if err := rc.createAlerts(ctx, alertable(logEntries)); err != nil {
+			log.Printf("resource controller: failed to persist tuning alerts: %v", err)
+			stored = false
+		}
+	}
+	rc.commitStagedAcks(ctx, stored)
+
+	// Separate writes give memory and tuning alerts independent per-write caps.
+	if len(pressureEntries) > 0 {
+		if err := rc.createAlerts(ctx, pressureEntries); err != nil {
+			log.Printf("resource controller: failed to persist node memory alerts. Will retry next tick: %v", err)
+		} else {
+			commitPressure()
+			// Reserve the resource log for auto mode, where the controller tunes
+			// workloads. Logging after a successful alert write avoids duplicate log
+			// entries when that write is retried.
+			if mode == modeAuto {
+				rc.appendLogEntries(ctx, pressureEntries)
+			}
+		}
+	}
+
+	// Preserve recommendations when tuning inputs are unavailable.
+	if tuned {
+		rc.detectAndRecommend(ctx)
+	}
+}
+
+// tuneWorkloads resizes managed deployments and statefulsets from their
+// usage and records HPA scaling. It returns the pod metrics, log entries, and
+// true after completing the pass. Failure to read statefulsets or pod metrics
+// returns nil, nil, and false.
+func (rc *ResourceController) tuneWorkloads(ctx context.Context, nodes []corev1.Node, deployments []appsv1.Deployment) (map[string][]podMetricsEntry, []ResourceLogEntry, bool) {
 	rc.refreshOOMCap(nodes)
 
 	statefulsets, err := rc.listManagedStatefulSets(ctx)
 	if err != nil {
 		log.Printf("resource controller: failed to list statefulsets: %v", err)
-		return
+		return nil, nil, false
 	}
 
 	podMetrics, err := rc.fetchPodMetrics(ctx)
 	if err != nil {
 		log.Printf("resource controller: failed to fetch metrics: %v", err)
-		return
+		return nil, nil, false
 	}
 
 	// Resolve each autoscaled app's sizing rule once, rather than per deployment.
@@ -294,22 +343,7 @@ func (rc *ResourceController) tick(ctx context.Context) {
 	// Check HPA scaling events
 	hpaEntries := rc.checkHPAScaling(ctx)
 	logEntries = append(logEntries, hpaEntries...)
-
-	// Check node pressure and generate alerts
-	pressureEntries := rc.checkNodePressure(ctx, podMetrics, nodes)
-	logEntries = append(logEntries, pressureEntries...)
-
-	stored := true
-	if len(logEntries) > 0 {
-		rc.appendLogEntries(ctx, logEntries)
-		if err := rc.createAlerts(ctx, alertable(logEntries)); err != nil {
-			log.Printf("resource controller: failed to persist tuning alerts: %v", err)
-			stored = false
-		}
-	}
-	rc.commitStagedAcks(ctx, stored)
-
-	rc.detectAndRecommend(ctx)
+	return podMetrics, logEntries, true
 }
 
 // tuningPaused reports whether the workload carries an unexpired
@@ -411,13 +445,47 @@ type podMetricsEntry struct {
 	Synthetic bool
 }
 
+// nodeWorkingSet returns each node's working set in bytes from metrics-server.
+// It returns nil when the metrics cannot be read, which checkNodePressure
+// treats as a gap in readings. Nodes with invalid memory quantities are skipped.
+func (rc *ResourceController) nodeWorkingSet(ctx context.Context) map[string]int64 {
+	fetch := rc.fetchNodeMetricsRaw
+	if fetch == nil {
+		fetch = func(ctx context.Context) ([]byte, error) { return handlers.FetchNodeMetricsRaw(ctx, rc.client) }
+	}
+	raw, err := fetch(ctx)
+	if err != nil {
+		log.Printf("resource controller: failed to fetch node metrics: %v", err)
+		return nil
+	}
+	usage, err := handlers.ParseNodeMetrics(raw)
+	if err != nil {
+		log.Printf("resource controller: failed to parse node metrics: %v", err)
+		return nil
+	}
+	workingSet := make(map[string]int64, len(usage))
+	for name, u := range usage {
+		q, err := resource.ParseQuantity(u.Memory)
+		if err != nil {
+			continue
+		}
+		workingSet[name] = q.Value()
+	}
+	return workingSet
+}
+
 func (rc *ResourceController) fetchPodMetrics(ctx context.Context) (map[string][]podMetricsEntry, error) {
 	result := make(map[string][]podMetricsEntry)
 
-	// Fetch pod metrics from metrics-server via the raw API
-	data, err := rc.client.Discovery().RESTClient().Get().
-		AbsPath("/apis/metrics.k8s.io/v1beta1/pods").
-		DoRaw(ctx)
+	fetch := rc.fetchPodMetricsRaw
+	if fetch == nil {
+		fetch = func(ctx context.Context) ([]byte, error) {
+			return rc.client.Discovery().RESTClient().Get().
+				AbsPath("/apis/metrics.k8s.io/v1beta1/pods").
+				DoRaw(ctx)
+		}
+	}
+	data, err := fetch(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("querying metrics-server: %w", err)
 	}
@@ -2164,7 +2232,7 @@ func (rc *ResourceController) createAlerts(ctx context.Context, entries []Resour
 			Reason:    entry.Reason,
 		})
 	}
-	// One conflict-retried write for the whole tick instead of one per alert.
+	// Batch these alerts into one write with conflict retries to reduce API calls.
 	return handlers.AddAlerts(ctx, rc.client, alerts)
 }
 

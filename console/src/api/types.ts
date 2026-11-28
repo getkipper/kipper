@@ -79,6 +79,8 @@ export interface DashboardNode {
   cpu_usage: string
   memory_usage: string
   disk_usage: string
+  memory_available_percent?: number
+  memory_low: boolean
 }
 
 export interface OOMKill {

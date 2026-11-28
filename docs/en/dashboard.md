@@ -35,10 +35,14 @@ The nodes table shows every node in your cluster with:
 
 - **Status:** whether the node is Ready or NotReady.
 - **CPU usage:** current CPU consumption reported by metrics-server.
-- **Memory usage:** current memory consumption reported by metrics-server.
+- **Memory usage:** the node's working set reported by metrics-server, followed by the memory still available, which is the node's capacity minus that working set as a share of the capacity. Kubernetes uses the same measure for evictions. The value turns amber when less than 10% is available.
 - **Disk usage:** shown as "n/a" because disk usage is not collected.
 
 CPU and memory values require metrics-server to be installed (it is included in a standard Kipper installation). If metrics-server is unavailable, the values display as "n/a".
+
+### Low memory
+
+An amber banner names every node with less than 10% of its memory available. Restarts and deploys can stall the cluster and sign-ins at that point, because the kernel spends its time reclaiming memory. Admins get a link to the [Platform](/en/platform-resources) page, where turning monitoring off frees memory. A smaller sizing profile (`kip platform profile set`), a memory limit on large apps, or a larger server helps as well. `kip status` checks each node on the host instead, using the kernel's `MemAvailable` estimate and memory pressure figure. The two measures count the page cache and the kernel's own memory differently, so the percentages can differ in either direction and one may warn while the other does not. On a small, busy node the kernel's figure is often the lower one, so `kip status` can warn before the dashboard does.
 
 ### OOM-killed pods
 
@@ -52,15 +56,15 @@ If the kill is on a Kipper-managed app, OOM kills typically indicate that the ap
 
 If the kill is on a pod in the `monitoring` namespace (Prometheus or Loki), the row links to the [Platform](/en/platform-resources) page. Kipper's auto-bump controller doubles the memory limit on system-component OOMs automatically, so you usually do not need to do anything. Open the Platform page to see the bump history, the current limit, and whether the component has hit its ceiling.
 
-### Node resource pressure
+### App usage over the last hour
 
-Two cards show real-time memory and CPU utilization for the cluster:
+The **App memory, last hour** and **App CPU, last hour** cards show what Kipper-managed apps in projects you can access use, as a share of the allocatable capacity of all nodes. They exclude k3s, system components, and the kernel. Check the node table and the low memory banner above for node memory usage. Each card shows:
 
 - **Utilization bar:** color-coded green (<70%), amber (70% to below 90%), or red (90% and above)
 - **Sparkline chart:** a trend line showing the last hour of usage at a glance
 - **Totals:** current usage vs allocatable capacity
 
-When memory exceeds 80%, the resource controller generates a warning alert with the top consumers and any anomalies. At 90%+, alerts are marked critical.
+The resource controller's memory alert uses each node's full working set instead. See [Node resource pressure](/en/alerts#node-resource-pressure).
 
 A **Metrics are unavailable** banner means Prometheus could not be reached. Treat the charts as stale or incomplete until monitoring recovers.
 
