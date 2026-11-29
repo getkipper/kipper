@@ -30,7 +30,6 @@ import (
 	"github.com/getkipper/kipper/console-api/internal/workloadname"
 	"github.com/getkipper/kipper/console-api/middleware"
 	"github.com/getkipper/kipper/controller/pkg/capability"
-	kipperlabels "github.com/getkipper/kipper/controller/pkg/labels"
 	"github.com/getkipper/kipper/controller/pkg/platform"
 )
 
@@ -900,13 +899,16 @@ func (p *Projects) CopyPreview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Preview uses current App identities. Copying checks again against the
+	// Apps actually created, since the source may change after this preview.
+	appUIDs := copyenv.AppUIDs(apps.Items)
 	secrets, err := p.Client.CoreV1().Secrets(sourceNs).List(ctx, metav1.ListOptions{
 		LabelSelector: "app.kubernetes.io/managed-by=kipper",
 	})
 	if err == nil {
 		for i := range secrets.Items {
 			s := &secrets.Items[i]
-			if shouldOmitSecretFromPreview(s) {
+			if copyenv.SkipsSecret(s, appUIDs) {
 				continue
 			}
 			keys := make([]string, 0, len(s.Data))
@@ -919,30 +921,6 @@ func (p *Projects) CopyPreview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, resp)
-}
-
-// shouldOmitSecretFromPreview hides reconciler-managed secrets from the
-// wizard. Showing them would be misleading — the user can't act on them
-// (they regenerate automatically) and they clutter the secrets step.
-func shouldOmitSecretFromPreview(s *corev1.Secret) bool {
-	if _, ok := s.Labels["kipper.run/service-type"]; ok {
-		return true
-	}
-	if _, ok := s.Labels[kipperlabels.TLSFor]; ok {
-		return true
-	}
-	if s.Labels[kipperlabels.Binding] == "true" {
-		return true
-	}
-	if s.Labels["kipper.run/registry"] == "true" {
-		return true
-	}
-	for _, ref := range s.OwnerReferences {
-		if ref.Controller != nil && *ref.Controller {
-			return true
-		}
-	}
-	return false
 }
 
 // defaultHostFor builds the per-env hostname the way copyenv does. Kept

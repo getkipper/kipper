@@ -107,8 +107,9 @@ Each app supports up to 64 links. Omitting an existing link removes it and requi
 `route` is the largest block an app can carry. Every field is optional, and the manifest is the only
 place several of them can be set at all. `kip app deploy` covers `group` and `path` through `--route`,
 plus `redirectFrom`, `rateLimit`, `noSecurityHeaders`, `internalPaths` and `publicPaths`.
-Use `kip app update --closed` to close a route. Set the remaining fields, including `host`,
-in the manifest or console.
+Use `kip app update --closed` to close a route, `kip app route set` for `host`, and
+`kip app route basic-auth` for `basicAuth` and its users. Set the remaining fields in the
+manifest or console.
 
 | Field | What it does |
 |---|---|

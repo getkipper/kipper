@@ -24,21 +24,16 @@ type Settings struct {
 }
 
 type appSettings struct {
-	SecurityHeaders bool           `json:"security_headers"`
-	InstanceHeader  bool           `json:"instance_header"`
-	RateLimit       int            `json:"rate_limit"`
-	RequireAPIKey   bool           `json:"require_api_key"`
-	CSPAllowlist    []string       `json:"csp_allowlist"`
-	Redirects       []redirectRule `json:"redirects"`
-	BasicAuth       bool           `json:"basic_auth"`
-	// Pointers distinguish an omitted list (preserve) from an empty list (clear),
-	// so older console bundles preserve the existing policy on unrelated saves.
-	InternalPaths *[]string `json:"internal_paths,omitempty"`
-	PublicPaths   *[]string `json:"public_paths,omitempty"`
-	// APIKeyGatePending is true when RequireAPIKey is on but the forwardAuth
-	// gate has not been confirmed in place, so the console can warn the route
-	// may still be reachable without a key.
-	APIKeyGatePending bool `json:"api_key_gate_pending"`
+	SecurityHeaders   bool           `json:"security_headers"`
+	InstanceHeader    bool           `json:"instance_header"`
+	RateLimit         int            `json:"rate_limit"`
+	RequireAPIKey     bool           `json:"require_api_key"`
+	CSPAllowlist      []string       `json:"csp_allowlist"`
+	Redirects         []redirectRule `json:"redirects"`
+	BasicAuth         bool           `json:"basic_auth"`
+	InternalPaths     *[]string      `json:"internal_paths,omitempty"`
+	PublicPaths       *[]string      `json:"public_paths,omitempty"`
+	APIKeyGatePending bool           `json:"api_key_gate_pending"`
 }
 
 type redirectRule struct {
@@ -153,8 +148,9 @@ func (s *Settings) Update(w http.ResponseWriter, r *http.Request) {
 	appCR.Spec.Route.RateLimit = req.RateLimit
 	appCR.Spec.Route.RequireAPIKey = req.RequireAPIKey
 	appCR.Spec.Route.CSPAllowlist = req.CSPAllowlist
-	appCR.Spec.Route.BasicAuth = req.BasicAuth
-	// Validate before Clean so invalid entries produce an error instead of being dropped.
+	// Validation above rejects invalid entries before Clean can drop them.
+	// Omitted lists preserve existing policies for older console bundles,
+	// while explicit empty lists clear them.
 	if req.InternalPaths != nil {
 		appCR.Spec.Route.InternalPaths = internalpath.Clean(*req.InternalPaths)
 	}
@@ -174,6 +170,9 @@ func (s *Settings) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The basic-auth endpoints own this setting. Return its stored value so
+	// saving settings from a stale tab preserves the current access policy.
+	req.BasicAuth = appCR.Spec.Route.BasicAuth
 	respondJSON(w, http.StatusOK, req)
 }
 

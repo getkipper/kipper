@@ -4,15 +4,19 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 )
@@ -248,12 +252,87 @@ func TestCopier_SecretFiltering(t *testing.T) {
 			},
 			copied: false,
 		},
+		{
+			name: "an app's basic-auth users are copied though the app owns them (the copy belongs to the target app)",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web-basic-auth",
+					Namespace: "demo-test",
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: "kipper.run/v1alpha1",
+							Kind:       "App",
+							Name:       "web",
+							UID:        "abc",
+							Controller: ptrBool(true),
+						},
+					},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: true,
+		},
+		{
+			name: "basic-auth users being deleted are skipped",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "web-basic-auth",
+					Namespace:         "demo-test",
+					Labels:            map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+					DeletionTimestamp: &metav1.Time{Time: time.Unix(1700000000, 0)},
+					Finalizers:        []string{"example.com/hold"},
+					OwnerReferences: []metav1.OwnerReference{
+						{APIVersion: "kipper.run/v1alpha1", Kind: "App", Name: "web", UID: "abc", Controller: ptrBool(true)},
+					},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: false,
+		},
+		{
+			name: "a Secret named like basic-auth users but owned by another API's App is skipped",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web-basic-auth",
+					Namespace: "demo-test",
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+					OwnerReferences: []metav1.OwnerReference{
+						{APIVersion: "argoproj.io/v1alpha1", Kind: "App", Name: "web", UID: "abc", Controller: ptrBool(true)},
+					},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: false,
+		},
+		{
+			name: "basic-auth users still owned by an earlier app with the name are skipped",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web-basic-auth",
+					Namespace: "demo-test",
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: "kipper.run/v1alpha1",
+							Kind:       "App",
+							Name:       "web",
+							UID:        "uid-earlier",
+							Controller: ptrBool(true),
+						},
+					},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: false,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client := fake.NewClientset(tt.secret)
-			crClient := crfake.NewClientBuilder().WithScheme(testScheme()).Build()
+			web := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "abc"}}
+			crClient := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(web).WithInterceptorFuncs(assignTargetUIDs).Build()
 			c := &Copier{CRClient: crClient, Client: client}
 
 			summary, err := c.Run(context.Background(), Options{
@@ -612,4 +691,120 @@ func TestCopier_AStoppedAppArrivesStopped(t *testing.T) {
 	assert.Equal(t, "parked", copied.Spec.Stopped.Reason)
 	assert.Equal(t, int32(3), *copied.Spec.Replicas, "the override applies when it is started")
 	assert.Contains(t, strings.Join(summary.Warnings, "\n"), "web is stopped")
+}
+
+func TestCopier_LeavesUsersOfAnAppCreatedAgainDuringTheCopy(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewClientset(usersSecret("uid-a"))
+	web := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "uid-a"}, Spec: kipperv1.AppSpec{Image: "web:1", Port: 80}}
+	replaced := false
+	crClient := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(web).
+		WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.CreateOption) error {
+			if err := assignTargetUIDs.Create(ctx, c, obj, opts...); err != nil {
+				return err
+			}
+			if _, isApp := obj.(*kipperv1.App); isApp && obj.GetNamespace() == "demo-prod" && !replaced {
+				// Another operator replaces the source app and its users once
+				// the target copy of the original exists.
+				replaced = true
+				require.NoError(t, c.Delete(ctx, &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test"}}))
+				require.NoError(t, c.Create(ctx, &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "uid-b"}, Spec: kipperv1.AppSpec{Image: "other:1", Port: 80}}))
+				require.NoError(t, client.CoreV1().Secrets("demo-test").Delete(ctx, "web-basic-auth", metav1.DeleteOptions{}))
+				_, err := client.CoreV1().Secrets("demo-test").Create(ctx, usersSecret("uid-b"), metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			return nil
+		}}).Build()
+	c := &Copier{CRClient: crClient, Client: client}
+
+	_, err := c.Run(ctx, Options{Source: "demo-test", Target: "demo-prod", TargetEnv: "prod", ClusterDomain: "example.com"})
+
+	require.NoError(t, err)
+	require.True(t, replaced)
+	_, err = client.CoreV1().Secrets("demo-prod").Get(ctx, "web-basic-auth", metav1.GetOptions{})
+	assert.True(t, errors.IsNotFound(err), "the replacement's users must not reach the copy of the original")
+}
+
+// usersSecret is web's basic-auth users, owned by the source App with uid.
+func usersSecret(uid string) *corev1.Secret {
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "web-basic-auth", Namespace: "demo-test",
+			Labels:          map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "kipper.run/v1alpha1", Kind: "App", Name: "web", UID: types.UID(uid), Controller: ptrBool(true)}},
+		},
+		Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+	}
+}
+
+// assignTargetUIDs gives each App the copy creates a UID, as the API server does.
+var assignTargetUIDs = interceptor.Funcs{Create: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.CreateOption) error {
+	if obj.GetUID() == "" {
+		obj.SetUID(types.UID("uid-target-" + obj.GetName()))
+	}
+	return c.Create(ctx, obj, opts...)
+}}
+
+func TestCopier_CopiedUsersBelongToTheTargetApp(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewClientset(usersSecret("uid-a"))
+	web := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "uid-a"}, Spec: kipperv1.AppSpec{Image: "web:1", Port: 80}}
+	crClient := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(web).WithInterceptorFuncs(assignTargetUIDs).Build()
+	c := &Copier{CRClient: crClient, Client: client}
+
+	_, err := c.Run(ctx, Options{Source: "demo-test", Target: "demo-prod", TargetEnv: "prod", ClusterDomain: "example.com"})
+
+	require.NoError(t, err)
+	copied, err := client.CoreV1().Secrets("demo-prod").Get(ctx, "web-basic-auth", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Len(t, copied.OwnerReferences, 1, "an App created again in the target cannot adopt users owned by the copied one")
+	assert.Equal(t, types.UID("uid-target-web"), copied.OwnerReferences[0].UID)
+	assert.Equal(t, "App", copied.OwnerReferences[0].Kind)
+	assert.Equal(t, "kipper.run/v1alpha1", copied.OwnerReferences[0].APIVersion)
+}
+
+func TestCopier_LeavesUsersOfAnAppTheCopyDidNotCreate(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewClientset(usersSecret("uid-a"))
+	web := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "uid-a"}, Spec: kipperv1.AppSpec{Image: "web:1", Port: 80}}
+	existing := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-prod", UID: "uid-existing"}, Spec: kipperv1.AppSpec{Image: "other:1", Port: 80}}
+	crClient := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(web, existing).WithInterceptorFuncs(assignTargetUIDs).Build()
+	c := &Copier{CRClient: crClient, Client: client}
+
+	_, err := c.Run(ctx, Options{Source: "demo-test", Target: "demo-prod", TargetEnv: "prod", ClusterDomain: "example.com"})
+
+	require.NoError(t, err)
+	_, err = client.CoreV1().Secrets("demo-prod").Get(ctx, "web-basic-auth", metav1.GetOptions{})
+	assert.True(t, errors.IsNotFound(err), "the users of web do not reach an app with that name the copy did not create")
+}
+
+func TestCopier_LeavesUsersWhenTheTargetAppHasNoUID(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewClientset(usersSecret("uid-a"))
+	web := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "uid-a"}, Spec: kipperv1.AppSpec{Image: "web:1", Port: 80}}
+	c := &Copier{CRClient: crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(web).Build(), Client: client}
+
+	_, err := c.Run(ctx, Options{Source: "demo-test", Target: "demo-prod", TargetEnv: "prod", ClusterDomain: "example.com"})
+
+	require.NoError(t, err)
+	_, err = client.CoreV1().Secrets("demo-prod").Get(ctx, "web-basic-auth", metav1.GetOptions{})
+	assert.True(t, errors.IsNotFound(err), "users are never copied without an owner to hold them")
+}
+
+func TestCopier_GivesTheTargetAppOnlyUsersCarryingItsAppLabel(t *testing.T) {
+	ctx := context.Background()
+	handLabeled := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-basic-auth", Namespace: "demo-test", Labels: map[string]string{"app.kubernetes.io/managed-by": "kipper"}},
+		Data:       map[string][]byte{"users": []byte("ana:hash-a\n")},
+	}
+	client := fake.NewClientset(handLabeled)
+	web := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "uid-a"}, Spec: kipperv1.AppSpec{Image: "web:1", Port: 80}}
+	c := &Copier{CRClient: crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(web).WithInterceptorFuncs(assignTargetUIDs).Build(), Client: client}
+
+	_, err := c.Run(ctx, Options{Source: "demo-test", Target: "demo-prod", TargetEnv: "prod", ClusterDomain: "example.com"})
+
+	require.NoError(t, err)
+	copied, err := client.CoreV1().Secrets("demo-prod").Get(ctx, "web-basic-auth", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, copied.OwnerReferences, "a Secret without the app label is copied as it is, like on main")
 }

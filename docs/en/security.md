@@ -555,13 +555,24 @@ Open the app's **Settings** tab and scroll to **Basic authentication**. Enter a 
 
 Enabling basic auth before adding users, for example with `basicAuth: true` in a manifest, locks access to the app. Visitors see a login prompt; add a user to allow access. Until then, the App's `BasicAuthReady` condition is `False` with reason `NoUsers`.
 
-You can add multiple users. Each one gets their own credentials.
+You can add multiple users. Each one gets their own credentials. Removing the last user keeps basic auth on, so the app refuses every visitor until you add a user.
 
 To remove basic auth entirely, click **Remove all**. The password prompt disappears and the app is publicly accessible again.
 
+### Managing users from the CLI
+
+```bash
+kip app route basic-auth add docs ana        # Prompts for the password. Adding ana again changes it.
+kip app route basic-auth list docs
+kip app route basic-auth remove docs ana
+kip app route basic-auth remove docs --all   # Turns basic auth off, making the app public again.
+```
+
+As in the console, removing the last user keeps the app locked, and only `--all` turns basic auth off. See [`kip app route basic-auth`](/en/cli-reference#kip-app-route-basic-auth).
+
 ### How it works
 
-Kipper creates a Traefik `basicAuth` middleware that checks credentials before requests reach your app. Usernames and bcrypt-hashed passwords are stored in a Kubernetes Secret named `{app}-basic-auth` in the app's namespace.
+Kipper creates a Traefik `basicAuth` middleware that checks credentials before requests reach your app. Usernames and bcrypt-hashed passwords are stored in a Kubernetes Secret named `{app}-basic-auth` in the app's namespace. A username cannot contain a colon, whitespace or control characters, because each user is one `name:hash` line.
 
 Your app never sees the authentication. Traefik handles it at the ingress level.
 

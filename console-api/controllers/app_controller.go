@@ -1179,25 +1179,22 @@ func bytesMapEqual(a, b map[string][]byte) bool {
 	return true
 }
 
-// adoptWriterSecrets sets the App as controller of the credential Secrets that
-// CLI and console writers create out-of-band — `app-<app>-secrets`, and
-// the app's own git credential when spec.git references one — so deleting the
-// App garbage-collects them instead of leaving
-// plaintext credentials behind in the namespace. Data is untouched: these
-// Secrets have no spec-side source of truth.
+// adoptWriterSecrets gives the App ownership of credentials created by CLI and
+// console writers: app-<app>-secrets, basic-auth users, and the app's own git
+// credential referenced by spec.git. Garbage collection then removes these
+// credentials with the App. Their data is preserved because it has no source
+// of truth in the spec.
 //
-// Adoption requires the writer's labels, not just the conventional name.
-// Secret names are namespace-global, and a name collision with an object
-// created by GitOps, an operator, or a human must not convert that object
-// into an App child that dies with the App. Every Kipper writer stamps
-// `app.kubernetes.io/managed-by: kipper` plus a per-app label, so anything
-// without those markers is foreign and stays untouched, as does a Secret
-// anything else already owns and a git credentialsSecret that is not this
-// app's own (which the builder resolves as a shared credential, or rejects).
+// Adoption requires app.kubernetes.io/managed-by: kipper and the per-app label.
+// Names alone could collide with Secrets created by GitOps, operators, or users.
+// Secrets with other owners and git credentials that are not this app's own
+// remain unchanged. The builder resolves the latter as shared credentials or
+// rejects them.
 func (r *AppReconciler) adoptWriterSecrets(ctx context.Context, app *kipperv1.App) error {
-	// name → the label that must carry the app's name alongside managed-by.
+	// Both labels are required to distinguish Kipper credentials from name collisions.
 	candidates := map[string]string{
 		secretname.Secrets(secretname.KindApp, app.Name): "app",
+		basicAuthUsersName(app.Name):                     "app",
 	}
 	if app.Spec.Git != nil && secretname.IsGitCredentialOf(app.Name, app.Spec.Git.CredentialsSecret) {
 		candidates[app.Spec.Git.CredentialsSecret] = "kipper.run/app"
@@ -1239,11 +1236,12 @@ func (r *AppReconciler) adoptWriterSecrets(ctx context.Context, app *kipperv1.Ap
 
 // sweepWriterSecrets removes the app's credential Secrets during deletion.
 // Adoption normally lets Kubernetes garbage-collect them with the App, but
-// an app deleted before its first successful reconcile has adopted nothing —
-// without this sweep those plaintext Secrets would outlive it silently.
+// an app deleted before its first successful reconcile may have unadopted
+// Secrets. This sweep prevents those credentials from outliving the App.
 func (r *AppReconciler) sweepWriterSecrets(ctx context.Context, app *kipperv1.App) error {
 	candidates := map[string]string{
 		secretname.Secrets(secretname.KindApp, app.Name): "app",
+		basicAuthUsersName(app.Name):                     "app",
 	}
 	// Every generation of the credential, not only the one the spec names and
 	// not only the name credentials used to have. Each is a plaintext token,

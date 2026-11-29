@@ -595,21 +595,41 @@ export async function updateHealthCheck(project: string, app: string, health: He
 export interface BasicAuthStatus {
   enabled: boolean
   users: string[]
+  problem?: string
 }
 
+/**
+ * Returns the auth setting and stored users, including users retained while auth is off.
+ * An unsupported Secret format returns an empty user list and a problem message.
+ * A missing app returns auth disabled and an empty list. Other read failures reject.
+ */
 export async function fetchBasicAuth(project: string, app: string): Promise<BasicAuthStatus> {
   const { data } = await client.get<BasicAuthStatus>(`/projects/${project}/apps/${encodeURIComponent(app)}/basic-auth`)
   return data
 }
 
+/**
+ * Saves a user with a hashed password, then enables basic auth.
+ * Rejects invalid credentials and unsupported Secret formats. If enabling auth
+ * fails after saving, the user remains saved and the request rejects.
+ */
 export async function setBasicAuthUser(project: string, app: string, username: string, password: string): Promise<void> {
   await client.put(`/projects/${project}/apps/${encodeURIComponent(app)}/basic-auth`, { username, password })
 }
 
+/**
+ * Disables basic auth, then deletes all stored users.
+ * Rejects on failure. If deletion fails, auth stays off and the users remain.
+ */
 export async function deleteBasicAuth(project: string, app: string): Promise<void> {
   await client.delete(`/projects/${project}/apps/${encodeURIComponent(app)}/basic-auth`)
 }
 
+/**
+ * Removes a user while preserving the auth setting. With auth enabled, removing
+ * the last user locks the route until a user is added or auth is disabled.
+ * Rejects missing users, unsupported Secret formats, and failed writes.
+ */
 export async function deleteBasicAuthUser(project: string, app: string, username: string): Promise<void> {
   await client.delete(`/projects/${project}/apps/${encodeURIComponent(app)}/basic-auth/${encodeURIComponent(username)}`)
 }

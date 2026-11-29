@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -22,6 +23,7 @@ func reconcileBasicAuthApp(t *testing.T, objs ...*corev1.Secret) (*AppReconciler
 	t.Helper()
 	scheme := testScheme()
 	app := newTestApp()
+	app.UID = "uid-app"
 	app.Spec.Route = &kipperv1.AppRoute{BasicAuth: true}
 	b := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(app).WithStatusSubresource(app)
 	for _, s := range objs {
@@ -150,4 +152,61 @@ func TestAUsersSecretWithoutLabelsStillReachesTheApp(t *testing.T) {
 
 	assert.Equal(t, []ctrl.Request{{NamespacedName: types.NamespacedName{Name: "my-app", Namespace: "project-test"}}},
 		r.enqueueForBasicAuthUsers(context.Background(), unlabelled))
+}
+
+const testBcryptLine = "alice:$2a$10$abcdefghijklmnopqrstuuOtXm3P1Q0vG2s0eJ8YpF1hJxQy2wq6\n"
+
+func TestBasicAuthIgnoresUsersOwnedByAnEarlierApp(t *testing.T) {
+	stale := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-app-basic-auth", Namespace: "project-test",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "kipper.run/v1alpha1", Kind: "App", Name: "my-app", UID: "uid-earlier"}}},
+		Data: map[string][]byte{"users": []byte(testBcryptLine)},
+	}
+	r, _ := reconcileBasicAuthApp(t, stale)
+
+	assert.NotEqual(t, "my-app-basic-auth", basicAuthSecretOf(t, r), "users that belong to a deleted app must not open the new one")
+}
+
+func TestReconcileAdoptsAnUnownedUsersSecret(t *testing.T) {
+	users := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-app-basic-auth", Namespace: "project-test",
+			Labels: map[string]string{"app": "my-app", kipperLabel: kipperValue}},
+		Data: map[string][]byte{"users": []byte(testBcryptLine)},
+	}
+	r, app := reconcileBasicAuthApp(t, users)
+
+	var got corev1.Secret
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "my-app-basic-auth", Namespace: "project-test"}, &got))
+	assert.True(t, metav1.IsControlledBy(&got, app), "users written before ownership existed go with the app from now on")
+	assert.Equal(t, "my-app-basic-auth", basicAuthSecretOf(t, r))
+}
+
+func TestSweepRemovesAnUnadoptedUsersSecret(t *testing.T) {
+	scheme := testScheme()
+	app := newTestApp()
+	app.UID = "uid-app"
+	users := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-app-basic-auth", Namespace: "project-test",
+			Labels: map[string]string{"app": "my-app", kipperLabel: kipperValue}},
+		Data: map[string][]byte{"users": []byte(testBcryptLine)},
+	}
+	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(app, users).WithStatusSubresource(app).Build()
+	r := &AppReconciler{Client: c, Scheme: scheme}
+
+	require.NoError(t, r.sweepWriterSecrets(context.Background(), app))
+
+	var got corev1.Secret
+	err := c.Get(context.Background(), types.NamespacedName{Name: "my-app-basic-auth", Namespace: "project-test"}, &got)
+	assert.True(t, apierrors.IsNotFound(err), "an app created again under this name must start without these users")
+}
+
+func TestBasicAuthUsesUsersAnotherControllerManages(t *testing.T) {
+	sealed := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-app-basic-auth", Namespace: "project-test",
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "bitnami.com/v1alpha1", Kind: "SealedSecret", Name: "my-app-basic-auth", UID: "uid-sealed"}}},
+		Data: map[string][]byte{"users": []byte(testBcryptLine)},
+	}
+	r, _ := reconcileBasicAuthApp(t, sealed)
+
+	assert.Equal(t, "my-app-basic-auth", basicAuthSecretOf(t, r), "a Secret from Sealed Secrets or External Secrets is the operator's choice")
 }

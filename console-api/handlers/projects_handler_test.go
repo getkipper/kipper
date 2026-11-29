@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -21,6 +23,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/utils/ptr"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -2339,4 +2342,37 @@ func TestAddEnvironmentRefusesAStaleClaimOverARecreatedNamespace(t *testing.T) {
 	if len(apps.Items) != 0 {
 		t.Errorf("the copy wrote %d apps into a namespace the project never claimed", len(apps.Items))
 	}
+}
+
+func TestProjectsHandler_CopyPreviewListsTheBasicAuthUsersTheCopyCarries(t *testing.T) {
+	web := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "uid-web"}, Spec: kipperv1.AppSpec{Image: "nginx:1.27", Port: 80}}
+	api := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "demo-test", UID: "uid-api"}, Spec: kipperv1.AppSpec{Image: "api:v1", Port: 80}}
+	users := func(app, uid string) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: app + "-basic-auth", Namespace: "demo-test",
+				Labels: map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": app},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "kipper.run/v1alpha1", Kind: "App", Name: app, UID: types.UID(uid), Controller: ptr.To(true),
+				}},
+			},
+			Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+		}
+	}
+	client := fake.NewClientset(users("web", "uid-web"), users("api", "uid-earlier"), newKipperNamespace("demo-test", "demo", "test", "0"))
+	handler := &Projects{Client: client, CRClient: crClientOwning(t, client, web, api), Domain: "example.com"}
+	r := chi.NewRouter()
+	r.Get("/api/v1/projects/{name}/copy-preview", handler.CopyPreview)
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/projects/demo/copy-preview?from=test&target=prod", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp copyPreviewResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	names := []string{}
+	for _, s := range resp.Secrets {
+		names = append(names, s.Name)
+	}
+	assert.Equal(t, []string{"web-basic-auth"}, names, "the current app's users travel, an earlier app's stay behind")
 }

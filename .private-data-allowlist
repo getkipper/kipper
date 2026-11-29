@@ -50,6 +50,7 @@ cert-manager.io
 keda.sh
 argoproj.io
 fluxcd.io
+bitnami.com
 opentelemetry.io
 apache.org
 npmjs.org

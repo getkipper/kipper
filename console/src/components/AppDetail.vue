@@ -1902,6 +1902,10 @@ const internalPaths = ref('')
 const publicPaths = ref('')
 const redirects = ref<Array<{ source: string; target: string; permanent: boolean }>>([])
 const basicAuthEnabled = ref(false)
+const basicAuthProblem = ref('')
+// A successful read is required to distinguish an empty user list from a read failure.
+const basicAuthLoaded = ref(false)
+const basicAuthReadFailed = ref(false)
 const basicAuthUsers = ref<string[]>([])
 const basicAuthUsername = ref('')
 const basicAuthPassword = ref('')
@@ -2255,6 +2259,7 @@ async function saveSettings() {
         ? cspAllowlist.value.split(',').map((s: string) => s.trim()).filter(Boolean)
         : [],
       redirects: redirects.value,
+      // Keep older console-api versions working. The current API ignores this value.
       basic_auth: basicAuthEnabled.value,
       internal_paths: splitPaths(internalPaths.value),
       public_paths: splitPaths(publicPaths.value),
@@ -2282,12 +2287,18 @@ function removeRedirect(index: number) {
 }
 
 async function loadBasicAuth() {
+  basicAuthLoaded.value = false
+  basicAuthReadFailed.value = false
   try {
     const status = await api.fetchBasicAuth(project.value, props.appName)
     basicAuthUsers.value = status.users || []
     basicAuthEnabled.value = status.enabled
+    basicAuthProblem.value = status.problem || ''
+    basicAuthLoaded.value = true
   } catch {
     basicAuthUsers.value = []
+    basicAuthProblem.value = ''
+    basicAuthReadFailed.value = true
   }
 }
 
@@ -2300,8 +2311,8 @@ async function handleAddBasicAuthUser() {
     basicAuthPassword.value = ''
     toast.success('User added')
     await loadBasicAuth()
-  } catch {
-    toast.error('Failed to add user')
+  } catch (e) {
+    toast.error(apiErrorDetail(e) || 'Failed to add user')
   } finally {
     basicAuthSaving.value = false
   }
@@ -2310,12 +2321,11 @@ async function handleAddBasicAuthUser() {
 async function handleDeleteBasicAuth() {
   try {
     await api.deleteBasicAuth(project.value, props.appName)
-    basicAuthUsers.value = []
-    basicAuthEnabled.value = false
     toast.success('Basic auth removed')
-  } catch {
-    toast.error('Failed to remove basic auth')
+  } catch (e) {
+    toast.error(apiErrorDetail(e) || 'Failed to remove basic auth')
   }
+  await loadBasicAuth()
 }
 
 async function handleDeleteBasicAuthUser(username: string) {
@@ -2323,8 +2333,8 @@ async function handleDeleteBasicAuthUser(username: string) {
     await api.deleteBasicAuthUser(project.value, props.appName, username)
     await loadBasicAuth()
     toast.success(`User ${username} removed`)
-  } catch {
-    toast.error('Failed to remove user')
+  } catch (e) {
+    toast.error(apiErrorDetail(e) || 'Failed to remove user')
   }
 }
 
@@ -4229,12 +4239,24 @@ function openOptimise() {
                 </div>
               </div>
               <button
-                v-if="canWriteApp && basicAuthEnabled"
+                v-if="canWriteApp && (basicAuthEnabled || basicAuthProblem || basicAuthUsers.length)"
                 @click="handleDeleteBasicAuth"
                 class="text-xs text-red-500 hover:text-red-700"
               >Remove all</button>
             </div>
 
+            <p v-if="basicAuthReadFailed" data-testid="basic-auth-read-failed" class="mb-3 text-xs text-red-600 dark:text-red-400">
+              The user list could not be loaded, so we cannot tell whether anyone can sign in. Reload the page to try again.
+            </p>
+            <p v-else-if="basicAuthLoaded && basicAuthProblem" data-testid="basic-auth-problem" class="mb-3 text-xs text-amber-700 dark:text-amber-400">
+              The users are kept in {{ basicAuthProblem }}.
+            </p>
+            <p v-else-if="basicAuthLoaded && basicAuthEnabled && !basicAuthUsers.length" data-testid="basic-auth-no-users" class="mb-3 text-xs text-amber-700 dark:text-amber-400">
+              No users are configured, so the app refuses every visitor. Add a user, or click Remove all to make the app public.
+            </p>
+            <p v-else-if="basicAuthLoaded && !basicAuthEnabled && basicAuthUsers.length" data-testid="basic-auth-stored-users" class="mb-3 text-xs text-amber-700 dark:text-amber-400">
+              Basic auth is off. These stored users can sign in again once it is turned on. Click Remove all to delete them.
+            </p>
             <div v-if="basicAuthUsers.length" class="mb-3 space-y-1">
               <div v-for="user in basicAuthUsers" :key="user" class="flex items-center justify-between rounded-md bg-white px-3 py-1.5 text-xs dark:bg-slate-900">
                 <span class="font-mono text-slate-700 dark:text-slate-300">{{ user }}</span>

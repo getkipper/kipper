@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 )
@@ -103,5 +105,45 @@ func TestSettings_RefusesAPathItCannotExpress(t *testing.T) {
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+}
+
+func TestSettings_ASaveLeavesBasicAuthToItsOwnEndpoints(t *testing.T) {
+	for name, tc := range map[string]struct {
+		stored bool
+		sent   string
+	}{
+		"a stale tab cannot make a locked route public": {stored: true, sent: "false"},
+		"a stale tab cannot lock a public route":        {stored: false, sent: "true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			app := &kipperv1.App{
+				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "shop"},
+				Spec:       kipperv1.AppSpec{Route: &kipperv1.AppRoute{BasicAuth: tc.stored}},
+			}
+			s := &Settings{Client: fake.NewClientset(), CRClient: testCRClient(app)}
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/projects/shop/apps/web/settings",
+				strings.NewReader(`{"security_headers":true,"basic_auth":`+tc.sent+`}`))
+			rec := httptest.NewRecorder()
+			settingsRouter(s).ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("PUT status = %d, body %s", rec.Code, rec.Body)
+			}
+
+			var got kipperv1.App
+			if err := s.CRClient.Get(context.Background(), crclient.ObjectKey{Namespace: "shop", Name: "web"}, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Spec.Route.BasicAuth != tc.stored {
+				t.Errorf("basicAuth = %v after a settings save, want %v", got.Spec.Route.BasicAuth, tc.stored)
+			}
+			var answered appSettings
+			if err := json.Unmarshal(rec.Body.Bytes(), &answered); err != nil {
+				t.Fatal(err)
+			}
+			if answered.BasicAuth != tc.stored {
+				t.Errorf("the response says basic_auth = %v, want the stored %v", answered.BasicAuth, tc.stored)
+			}
+		})
 	}
 }

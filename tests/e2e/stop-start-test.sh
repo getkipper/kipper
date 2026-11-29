@@ -101,7 +101,7 @@ if $KIP apply -f "$WORK/kipper.yaml" > "$WORK/apply-clear.out" 2>&1; then bad "k
 wait_ready "0/2" 30 && ok "the app is still stopped" || bad "the app is still stopped"
 
 # The API-key gate stands in for every gate here: it answers 401 without any
-# credentials set up, which kip cannot do for basic auth.
+# credentials set up.
 echo ""
 echo "Case: the route's gates answer before the stopped page"
 manifest true "    stopped:

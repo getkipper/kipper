@@ -11,6 +11,8 @@
 package appowner
 
 import (
+	"strings"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -74,8 +76,21 @@ func OnlyOwnedBy(refs []metav1.OwnerReference, uid types.UID) bool {
 	return true
 }
 
+// OwnedByAnotherApp reports whether refs include a kipper.run App with a
+// different UID, such as a previous App awaiting garbage collection.
+// Only App references in the kipper.run API group count, so owners such as
+// Sealed Secrets controllers are ignored.
+func OwnedByAnotherApp(refs []metav1.OwnerReference, uid types.UID) bool {
+	for _, ref := range refs {
+		if ref.Kind == Kind && strings.HasPrefix(ref.APIVersion, "kipper.run/") && ref.UID != uid {
+			return true
+		}
+	}
+	return false
+}
+
 // Unowned permits use only when an object has no owner references. Even a
-// stale reference can trigger garbage collection; removing it cannot recall
+// stale reference can trigger garbage collection. Removing it cannot recall
 // a deletion already issued. Writers with a live App can use Take.
 func Unowned(refs []metav1.OwnerReference) bool {
 	return len(refs) == 0

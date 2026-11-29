@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/controller/pkg/appowner"
 )
 
 func basicAuthUsersName(app string) string { return app + "-basic-auth" }
@@ -30,7 +31,9 @@ func (r *AppReconciler) basicAuthSecret(ctx context.Context, app *kipperv1.App) 
 	var users corev1.Secret
 	err := r.Get(ctx, types.NamespacedName{Name: basicAuthUsersName(app.Name), Namespace: app.Namespace}, &users)
 	switch {
-	case err == nil && usableBasicAuthUsers(&users):
+	// Reject another App's users to keep a replacement App locked while
+	// the previous App's Secret awaits garbage collection.
+	case err == nil && !appowner.OwnedByAnotherApp(users.OwnerReferences, app.UID) && usableBasicAuthUsers(&users):
 		apimeta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
 			Type: kipperv1.ConditionBasicAuthReady, Status: metav1.ConditionTrue, Reason: "UsersConfigured",
 			Message: "basic auth users are configured", ObservedGeneration: app.Generation,
@@ -45,7 +48,7 @@ func (r *AppReconciler) basicAuthSecret(ctx context.Context, app *kipperv1.App) 
 	}
 	apimeta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
 		Type: kipperv1.ConditionBasicAuthReady, Status: metav1.ConditionFalse, Reason: "NoUsers",
-		Message:            "basic auth is enabled; add a user to allow access",
+		Message:            "basic auth is enabled. Add a user to allow access",
 		ObservedGeneration: app.Generation,
 	})
 	return basicAuthLockName(app.Name), nil
@@ -83,7 +86,7 @@ func (r *AppReconciler) ensureBasicAuthLock(ctx context.Context, app *kipperv1.A
 	found := err == nil
 	switch {
 	case found && !metav1.IsControlledBy(&existing, app):
-		return fmt.Errorf("cannot lock basic auth: secret %s/%s is not controlled by this app; rename or delete it", app.Namespace, existing.Name)
+		return fmt.Errorf("cannot lock basic auth: secret %s/%s is not controlled by this app. Rename or delete it", app.Namespace, existing.Name)
 	case found && usableBasicAuthUsers(&existing):
 		return nil
 	case !found && !errors.IsNotFound(err):
@@ -146,8 +149,8 @@ func (r *AppReconciler) deleteBasicAuthLock(ctx context.Context, app *kipperv1.A
 }
 
 // enqueueForBasicAuthUsers maps Secret changes to apps by the middleware's
-// naming convention. The API creates users Secrets without owner references,
-// so they need an explicit watch.
+// naming convention. Manually created or not-yet-adopted users Secrets may
+// lack an App owner reference, so they need an explicit watch.
 func (r *AppReconciler) enqueueForBasicAuthUsers(_ context.Context, obj client.Object) []ctrl.Request {
 	app, ok := strings.CutSuffix(obj.GetName(), "-basic-auth")
 	if !ok || app == "" {
