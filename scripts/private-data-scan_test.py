@@ -1,4 +1,4 @@
-"""Behavioural tests for scripts/private-data-scan.py.
+"""Behavioral tests for scripts/private-data-scan.py.
 
 Every test builds a throwaway git repository, plants one kind of private data,
 and runs the scanner as a subprocess the way the hook and the workflow do. The
@@ -7,6 +7,7 @@ scanner's exit code and output are the contract under test, not its internals.
 Run with:  python3 scripts/private-data-scan_test.py
 """
 import os
+import py_compile
 import shutil
 import subprocess
 import sys
@@ -82,6 +83,14 @@ class ScannerTest(unittest.TestCase):
     def plant(self, path, content, message="change", binary=False):
         self.repo.write(path, content, binary=binary)
         return self.repo.commit(message)
+
+    def names_file(self, content):
+        d = tempfile.mkdtemp(prefix="pds-names-")
+        self.addCleanup(shutil.rmtree, d, True)
+        path = os.path.join(d, "names.txt")
+        with open(path, "w") as f:
+            f.write(content)
+        return path
 
     def assertFinding(self, out, kind, needle=None):
         self.assertIn(kind, out, out)
@@ -180,6 +189,113 @@ class ScannerTest(unittest.TestCase):
     def test_require_pattern_fails_when_unset(self):
         self.plant("ok.md", "nothing here\n")
         rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--require-pattern")
+        self.assertEqual(rc, 2, out)
+
+    def test_pattern_file_names_are_checked(self):
+        names = self.names_file("# client names\n\\bacmecorp\\b\n\n\\bothername\\b\n")
+        self.plant("svc.go", "// deployed for othername\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", names)
+        self.assertEqual(rc, 1, out)
+        self.assertFinding(out, "name", "svc.go:1")
+
+    def test_pattern_file_with_a_byte_order_mark_still_checks_its_first_name(self):
+        names = self.names_file("")
+        with open(names, "wb") as f:
+            f.write(b"\xef\xbb\xbf\\bacmecorp\\b\r\n")
+        self.plant("svc.go", "// deployed for acmecorp\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", names)
+        self.assertEqual(rc, 1, out)
+        self.assertFinding(out, "name", "svc.go:1")
+
+    def test_pattern_file_with_only_a_byte_order_mark_and_a_comment_is_a_scan_error(self):
+        names = self.names_file("")
+        with open(names, "wb") as f:
+            f.write(b"\xef\xbb\xbf# nothing yet\n")
+        self.plant("ok.md", "nothing here\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", names)
+        self.assertEqual(rc, 2, out)
+
+    def test_a_byte_order_mark_inside_a_pattern_file_does_not_disable_its_pattern(self):
+        names = self.names_file("")
+        with open(names, "wb") as f:
+            f.write(b"\\bothername\\b\n\xef\xbb\xbf\\bacmecorp\\b\n")
+        self.plant("svc.go", "// deployed for acmecorp\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", names)
+        self.assertEqual(rc, 1, out)
+        self.assertFinding(out, "name", "svc.go:1")
+
+    def test_an_unexpected_failure_is_a_scan_error(self):
+        with open(os.path.join(self.repo.dir, ".private-data-allowlist"), "wb") as f:
+            f.write(b"m\xfcller\n")
+        self.plant("ok.md", "nothing here\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", env={"PRIVATE_NAME_PATTERN": r"\bacmecorp\b"})
+        self.assertEqual(rc, 2, out)
+        self.assertNotIn("m\\xfcller", out)
+        self.assertRegex(out, r"UnicodeDecodeError in \w+ \([\w.-]+\.py:\d+\)")
+
+    def test_an_unexpected_failure_in_a_compiled_scanner_is_a_scan_error(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out)
+        compiled = os.path.join(out, "scan-compiled.pyc")
+        py_compile.compile(SCANNER, cfile=compiled, doraise=True)
+        with open(os.path.join(self.repo.dir, ".private-data-allowlist"), "wb") as f:
+            f.write(b"m\xfcller\n")
+        self.plant("ok.md", "nothing here\n")
+        e = dict(os.environ, PRIVATE_NAME_PATTERN=r"\bacmecorp\b")
+        p = subprocess.run([sys.executable, compiled, "--range", f"{self.base}..HEAD"],
+                           cwd=self.repo.dir, capture_output=True, text=True, env=e)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertRegex(p.stderr, r"UnicodeDecodeError in \w+ \(private-data-scan\.py:\d+\)")
+
+    def test_pattern_file_adds_to_the_environment_pattern(self):
+        names = self.names_file("\\bothername\\b\n")
+        self.plant("svc.go", "// acmecorp and othername\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", names,
+                       env={"PRIVATE_NAME_PATTERN": r"\bacmecorp\b"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("acmecorp", out)
+        self.assertIn("othername", out)
+
+    def test_file_and_environment_patterns_keep_their_own_flags_and_groups(self):
+        names = self.names_file("(other)\\1\n")
+        self.plant("svc.go", "// acmecorp and otherother\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", names,
+                       env={"PRIVATE_NAME_PATTERN": r"(?i)(acme)corp"})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("acmecorp", out)
+        self.assertIn("otherother", out)
+
+    def test_invalid_pattern_in_file_names_its_line(self):
+        names = self.names_file("\\bacmecorp\\b\n\\b(unclosed\n")
+        self.plant("ok.md", "nothing here\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", names)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("names.txt:2", out)
+
+    def test_pattern_file_that_is_not_utf8_is_a_scan_error(self):
+        names = self.names_file("")
+        with open(names, "wb") as f:
+            f.write(b"m\xfcller\n")
+        self.plant("ok.md", "nothing here\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", names)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("UTF-8", out)
+
+    def test_empty_pattern_file_argument_is_a_scan_error(self):
+        self.plant("ok.md", "nothing here\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", "")
+        self.assertEqual(rc, 2, out)
+
+    def test_missing_pattern_file_is_a_scan_error(self):
+        self.plant("ok.md", "nothing here\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", os.path.join(self.repo.dir, "absent.txt"))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("absent.txt", out)
+
+    def test_pattern_file_without_names_is_a_scan_error(self):
+        names = self.names_file("# nothing yet\n\n")
+        self.plant("ok.md", "nothing here\n")
+        rc, out = scan(self.repo, "--range", f"{self.base}..HEAD", "--pattern-file", names)
         self.assertEqual(rc, 2, out)
 
     def test_malformed_pattern_is_a_scan_error(self):
@@ -352,6 +468,100 @@ class ScannerTest(unittest.TestCase):
                         "-annotate", "+10+50", "Connecting to 203.0.113.10 ...", img], check=True)
         self.repo.commit("add screenshot")
         rc, out = scan(self.repo, "--range", f"{self.base}..HEAD")
+        self.assertEqual(rc, 0, out)
+
+
+class HookTest(unittest.TestCase):
+    """Run a copy of scripts/hooks/pre-push in a temporary repository with Git's arguments and input format."""
+
+    def setUp(self):
+        self.repo = Repo()
+        self.addCleanup(self.repo.cleanup)
+        os.makedirs(os.path.join(self.repo.dir, "scripts", "hooks"))
+        shutil.copy(SCANNER, os.path.join(self.repo.dir, "scripts", "private-data-scan.py"))
+        shutil.copy(os.path.join(HERE, "hooks", "pre-push"), os.path.join(self.repo.dir, "scripts", "hooks", "pre-push"))
+        self.base = self.repo.commit("scripts")
+        d = tempfile.mkdtemp(prefix="pds-names-")
+        self.addCleanup(shutil.rmtree, d, True)
+        self.names = os.path.join(d, "names.txt")
+
+    def push(self, lines=None):
+        e = dict(os.environ)
+        e.pop("PRIVATE_NAME_PATTERN", None)
+        e.update({"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+        lines = lines or f"refs/heads/main {self.repo.head()} refs/heads/main {self.base}\n"
+        p = subprocess.run(["sh", "scripts/hooks/pre-push", "origin", "unused"], cwd=self.repo.dir,
+                           input=lines, capture_output=True, text=True, env=e)
+        return p.returncode, p.stdout + p.stderr
+
+    def test_a_review_command_that_reads_stdin_does_not_skip_later_refs(self):
+        with open(self.names, "w") as f:
+            f.write("\\bacmecorp\\b\n")
+        git(self.repo.dir, "config", "kipper.privateNamePatternFile", self.names)
+        review = os.path.join(os.path.dirname(self.names), "review.sh")
+        with open(review, "w") as f:
+            f.write("#!/bin/sh\ncat > /dev/null\n")
+        os.chmod(review, 0o755)
+        git(self.repo.dir, "config", "kipper.pushReview", review)
+        self.repo.write("ok.md", "nothing here\n")
+        clean = self.repo.commit("clean")
+        self.repo.write("svc.go", "// for acmecorp\n")
+        leak = self.repo.commit("leak")
+        rc, out = self.push(f"refs/heads/a {clean} refs/heads/a {self.base}\n"
+                            f"refs/heads/b {leak} refs/heads/b {clean}\n")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("svc.go:1", out)
+
+    def test_a_scan_that_cannot_run_says_so(self):
+        git(self.repo.dir, "config", "kipper.privateNamePatternFile", self.names)
+        self.repo.write("ok.md", "nothing here\n")
+        self.repo.commit("change")
+        rc, out = self.push()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("could not run", out)
+        self.assertNotIn("Fix the findings", out)
+
+    def test_configured_pattern_file_catches_a_name(self):
+        with open(self.names, "w") as f:
+            f.write("\\bacmecorp\\b\n")
+        git(self.repo.dir, "config", "kipper.privateNamePatternFile", self.names)
+        self.repo.write("svc.go", "// for acmecorp\n")
+        self.repo.commit("change")
+        rc, out = self.push()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("svc.go:1", out)
+
+    def test_configured_pattern_file_that_is_missing_stops_the_push(self):
+        git(self.repo.dir, "config", "kipper.privateNamePatternFile", self.names)
+        self.repo.write("ok.md", "nothing here\n")
+        self.repo.commit("change")
+        rc, out = self.push()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("names.txt", out)
+
+    def test_configured_path_that_cannot_be_resolved_stops_the_push(self):
+        git(self.repo.dir, "config", "kipper.privateNamePatternFile", "~no-such-user-pds/names.txt")
+        self.repo.write("ok.md", "nothing here\n")
+        self.repo.commit("change")
+        rc, out = self.push()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("kipper.privateNamePatternFile", out)
+
+    def test_empty_configured_path_stops_the_push(self):
+        git(self.repo.dir, "config", "kipper.privateNamePatternFile", "")
+        self.repo.write("ok.md", "nothing here\n")
+        self.repo.commit("change")
+        rc, out = self.push()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("kipper.privateNamePatternFile", out)
+
+    def test_clean_push_with_a_pattern_file_passes(self):
+        with open(self.names, "w") as f:
+            f.write("\\bacmecorp\\b\n")
+        git(self.repo.dir, "config", "kipper.privateNamePatternFile", self.names)
+        self.repo.write("ok.md", "nothing here\n")
+        self.repo.commit("change")
+        rc, out = self.push()
         self.assertEqual(rc, 0, out)
 
 
