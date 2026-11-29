@@ -4,17 +4,30 @@
 #
 #     git config core.hooksPath scripts/hooks
 #
-# Set PRIVATE_NAME_PATTERN in the environment for the client-name check; the
-# address and domain checks always run. A maintainer can add a review command
-# of their own with `git config kipper.pushReview /path/to/command`; it runs
-# with the same arguments after a clean scan, and a non-zero exit stops the push.
+# Set PRIVATE_NAME_PATTERN in the environment for the client-name check, or
+# keep a UTF-8 file outside the repository with one pattern per line and set
+# its path with `git config kipper.privateNamePatternFile /path/to/file`.
+# Both sources are checked when supplied. A configured file that is missing
+# or has no patterns stops the push. The address and domain checks always run.
+# A maintainer can add a review command with
+# `git config kipper.pushReview /path/to/command`. It runs with the same range
+# arguments after a clean scan, and a nonzero exit stops the push.
 set -u
 remote="$1"
 zero=0000000000000000000000000000000000000000
 top="$(git rev-parse --show-toplevel)"
 review="$(git config --get kipper.pushReview || true)"
+names="$(git config --type=path --get kipper.privateNamePatternFile)"
+case $? in
+  0) [ -n "$names" ] || { echo "pre-push: kipper.privateNamePatternFile is empty, so the push was stopped." >&2; exit 1; } ;;
+  1) ;;
+  *) echo "pre-push: kipper.privateNamePatternFile could not be read, so the push was stopped." >&2; exit 1 ;;
+esac
 status=0
+scan_error=0
 
+# Give the scanner and review command /dev/null as input to preserve the ref
+# list on stdin so the loop can scan every ref.
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ "$local_sha" = "$zero" ] && continue
   if [ "$remote_sha" = "$zero" ]; then
@@ -22,13 +35,25 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   else
     set -- --range "$remote_sha..$local_sha"
   fi
-  python3 "$top/scripts/private-data-scan.py" "$@" || { status=1; continue; }
+  if [ -n "$names" ]; then
+    python3 "$top/scripts/private-data-scan.py" "$@" --pattern-file "$names" < /dev/null
+  else
+    python3 "$top/scripts/private-data-scan.py" "$@" < /dev/null
+  fi
+  case $? in
+    0) ;;
+    1) status=1; continue ;;
+    *) status=1; scan_error=1; continue ;;
+  esac
   if [ -n "$review" ]; then
-    "$review" "$@" || status=1
+    "$review" "$@" < /dev/null || status=1
   fi
 done
 
-if [ "$status" -ne 0 ]; then
+if [ "$scan_error" -ne 0 ]; then
+  echo ""
+  echo "pre-push: the push was stopped because the private data scan could not run. Fix the error above."
+elif [ "$status" -ne 0 ]; then
   echo ""
   echo "pre-push: the push was stopped. Fix the findings above, or add a public value to .private-data-allowlist."
 fi

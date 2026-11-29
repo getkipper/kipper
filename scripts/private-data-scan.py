@@ -5,7 +5,7 @@ The scan walks git objects rather than the working tree, so a value that was
 committed and then removed inside the same push is still found. Three checks
 run over every changed blob, path name and commit message:
 
-  name     a word from PRIVATE_NAME_PATTERN (client and internal names)
+  name     text matching PRIVATE_NAME_PATTERN or --pattern-file (client and internal names)
   address  a public IPv4 or IPv6 literal that is not on the allow-list
   domain   a hostname whose suffix is not on the allow-list
 
@@ -131,9 +131,9 @@ class Finding:
 
 
 class Scanner:
-    def __init__(self, allowlist, name_re, redact):
+    def __init__(self, allowlist, name_res, redact):
         self.allowlist = allowlist
-        self.name_re = name_re
+        self.name_res = name_res
         self.redact = redact
         self.findings = []
         self.unscanned = []
@@ -144,8 +144,8 @@ class Scanner:
     def check_text(self, text, where_of, domains=True):
         for lineno, line in enumerate(text.splitlines(), 1):
             where = where_of(lineno)
-            if self.name_re:
-                for m in self.name_re.finditer(line):
+            for name_re in self.name_res:
+                for m in name_re.finditer(line):
                     self.findings.append(Finding("name", where, m.group(0)))
             if ALLOW_MARKER in line:
                 continue
@@ -311,6 +311,56 @@ def tree_blobs(rev):
 
 # --- main -------------------------------------------------------------------
 
+def read_pattern_file(path):
+    """Return (line number, pattern) pairs from a UTF-8 file in file order.
+
+    Line numbers start at 1. Remove all byte order marks, strip surrounding
+    whitespace, and skip blank lines and lines whose first non-whitespace
+    character is '#'.
+
+    Raises:
+        ScanError: If the file cannot be read, is not UTF-8, or has no patterns.
+    """
+    try:
+        # Remove byte order marks so patterns match text without them, including
+        # marks inside the file left by concatenating files.
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().replace("\ufeff", "").splitlines()
+    except OSError as e:
+        raise ScanError(f"cannot read {path}: {e.strerror}")
+    except UnicodeDecodeError:
+        raise ScanError(f"{path} is not UTF-8 text")
+    patterns = [(n, line.strip()) for n, line in enumerate(lines, 1) if line.strip() and not line.lstrip().startswith("#")]
+    if not patterns:
+        raise ScanError(f"{path} holds no patterns, so the name check cannot run")
+    return patterns
+
+
+def name_patterns(env_pattern, pattern_file):
+    """Compile name patterns separately so groups and flags stay local to each.
+
+    Patterns default to case-insensitive matching. Return the environment
+    pattern first, followed by file patterns in file order. Return an empty
+    list when the environment pattern is empty or absent and pattern_file is None.
+
+    Raises:
+        ScanError: If a pattern is invalid, the file path is empty, or the file
+            cannot be read, is not UTF-8, or has no patterns.
+    """
+    sources = [("PRIVATE_NAME_PATTERN", env_pattern)] if env_pattern else []
+    if pattern_file is not None:
+        if not pattern_file:
+            raise ScanError("--pattern-file is empty, so the name check cannot run")
+        sources += [(f"{pattern_file}:{n}", p) for n, p in read_pattern_file(pattern_file)]
+    compiled = []
+    for where, pattern in sources:
+        try:
+            compiled.append(re.compile(pattern, re.IGNORECASE))
+        except re.error as e:
+            raise ScanError(f"{where} is not a valid pattern: {e}")
+    return compiled
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     what = p.add_mutually_exclusive_group(required=True)
@@ -319,7 +369,8 @@ def parse_args(argv):
     what.add_argument("--tree", metavar="REV", help="scan every file in the tree at REV")
     p.add_argument("--remote", default="origin", help="remote used to identify scanned history, excluding dependabot/ branches and refs at the new tip (default origin)")
     p.add_argument("--redact", action="store_true", help="report locations only, for logs that are public")
-    p.add_argument("--require-pattern", action="store_true", help="fail when PRIVATE_NAME_PATTERN is unset")
+    p.add_argument("--require-pattern", action="store_true", help="Require a pattern from PRIVATE_NAME_PATTERN or --pattern-file.")
+    p.add_argument("--pattern-file", metavar="PATH", help="Also check patterns from the UTF-8 file at PATH, one per line. Surrounding whitespace, blank lines, and lines whose first non-whitespace character is '#' are ignored. A missing file or a file with no patterns is an error.")
     p.add_argument("--allowlist", default=None, help=f"allow-list path (default {ALLOWLIST_FILE} at the repository root)")
     return p.parse_args(argv)
 
@@ -333,19 +384,16 @@ def main(argv):
         return 2
     os.chdir(top)
 
-    pattern = os.environ.get("PRIVATE_NAME_PATTERN", "")
-    name_re = None
-    if pattern:
-        try:
-            name_re = re.compile(pattern, re.IGNORECASE)
-        except re.error as e:
-            print(f"error: PRIVATE_NAME_PATTERN is not a valid pattern: {e}", file=sys.stderr)
-            return 2
-    elif args.require_pattern:
-        print("error: PRIVATE_NAME_PATTERN is unset, so the name check cannot run.", file=sys.stderr)
+    try:
+        name_res = name_patterns(os.environ.get("PRIVATE_NAME_PATTERN", ""), args.pattern_file)
+    except ScanError as e:
+        print(f"error: {e}", file=sys.stderr)
         return 2
-    else:
-        print("note: PRIVATE_NAME_PATTERN is unset, so only the generic checks (addresses, domains) run.")
+    if not name_res and args.require_pattern:
+        print("error: PRIVATE_NAME_PATTERN is empty or unset and no --pattern-file path is set, so the name check cannot run.", file=sys.stderr)
+        return 2
+    if not name_res:
+        print("note: PRIVATE_NAME_PATTERN is empty or unset and no --pattern-file path is set, so only the generic address and domain checks run.")
 
     allowlist_path = args.allowlist or os.path.join(top, ALLOWLIST_FILE)
     allowlist = Allowlist.load(allowlist_path)
@@ -354,7 +402,7 @@ def main(argv):
         with open(allowlist_path, encoding="utf-8") as f:
             allowlist_text = f.read()
 
-    scanner = Scanner(allowlist, name_re, args.redact)
+    scanner = Scanner(allowlist, name_res, args.redact)
     commits = []
     try:
         if args.tree:
@@ -392,4 +440,17 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Exception as e:
+        # Exit 2 distinguishes an incomplete scan from findings (exit 1).
+        # Report only the exception type and the innermost function and line
+        # in this script because the exception message can expose scanned content.
+        tb, own = e.__traceback__, None
+        while tb is not None:
+            if tb.tb_frame.f_globals is globals():
+                own = tb
+            tb = tb.tb_next
+        print(f"error: the scan failed with {type(e).__name__} in {own.tb_frame.f_code.co_name} "
+              f"(private-data-scan.py:{own.tb_lineno})", file=sys.stderr)
+        sys.exit(2)

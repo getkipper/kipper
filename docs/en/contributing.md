@@ -229,8 +229,14 @@ in a later commit. It fails on:
   `203.0.113.0/24` and `2001:db8::/32`.
 - a hostname whose domain is not in `.private-data-allowlist`. Use
   `example.com`, `example.org` or a name under the reserved `.example` TLD.
-- a word from `PRIVATE_NAME_PATTERN`, when that variable is set in your
-  environment. Maintainers keep it outside the repository.
+- text matching a pattern from `PRIVATE_NAME_PATTERN`, when that variable is
+  set in your environment, or from the file configured with
+  `git config kipper.privateNamePatternFile /path/to/file`. Both sources are
+  checked when supplied. The UTF-8 file holds one pattern per line.
+  Surrounding whitespace and blank lines are ignored, and a line whose first
+  non-whitespace character is `#` is a comment. Maintainers keep this file
+  outside the repository. Once configured, a missing file or a file with no
+  patterns stops the push.
 - text read out of a changed image, GIF, video or PDF, when `tesseract` is
   installed (`ffmpeg` for recordings, `pdftoppm` from Poppler for PDFs). An
   asset the tools cannot read stops the push; one the tools are missing for is
