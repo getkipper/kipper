@@ -215,7 +215,7 @@ func (c *Client) ClusterHealth(ctx context.Context) ([]ComponentStatus, error) {
 			nodes, err := c.clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 			if err != nil {
 				statuses = append(statuses, ComponentStatus{
-					Name: ch.label, Healthy: false, Message: err.Error(),
+					Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err),
 				})
 				continue
 			}
@@ -234,7 +234,7 @@ func (c *Client) ClusterHealth(ctx context.Context) ([]ComponentStatus, error) {
 		case "deploy":
 			deploy, err := c.clientset.AppsV1().Deployments(ch.namespace).Get(ctx, ch.name, metav1.GetOptions{})
 			if err != nil {
-				statuses = append(statuses, ComponentStatus{Name: ch.label, Healthy: false, Message: "not found"})
+				statuses = append(statuses, ComponentStatus{Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err)})
 				continue
 			}
 			if deploy.Spec.Replicas != nil && *deploy.Spec.Replicas == 0 {
@@ -249,7 +249,7 @@ func (c *Client) ClusterHealth(ctx context.Context) ([]ComponentStatus, error) {
 		case "statefulset":
 			ss, err := c.clientset.AppsV1().StatefulSets(ch.namespace).Get(ctx, ch.name, metav1.GetOptions{})
 			if err != nil {
-				statuses = append(statuses, ComponentStatus{Name: ch.label, Healthy: false, Message: "not found"})
+				statuses = append(statuses, ComponentStatus{Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err)})
 				continue
 			}
 			desired := int32(1)
@@ -268,7 +268,7 @@ func (c *Client) ClusterHealth(ctx context.Context) ([]ComponentStatus, error) {
 		case "daemonset":
 			ds, err := c.clientset.AppsV1().DaemonSets(ch.namespace).Get(ctx, ch.name, metav1.GetOptions{})
 			if err != nil {
-				statuses = append(statuses, ComponentStatus{Name: ch.label, Healthy: false, Message: "not found"})
+				statuses = append(statuses, ComponentStatus{Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err)})
 				continue
 			}
 			if ds.Status.DesiredNumberScheduled == 0 {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -50,6 +51,9 @@ func runStatus(cmd *cobra.Command, args []string) error {
 	// Node summary
 	nodes, err := client.ListNodes(ctx)
 	if err != nil {
+		if memoryMayExplain(err) {
+			reportServerMemory(os.Stdout, cluster)
+		}
 		return nodesUnavailableError(err)
 	}
 
@@ -254,6 +258,36 @@ func checkHost(cluster *config.Cluster, nodes []k8s.NodeInfo, records []installe
 	checkHostWith(os.Stdout, cfg, cluster, nodes, records)
 }
 
+// memoryMayExplain reports whether an API error warrants a host memory check.
+// Forbidden indicates an access denial, so the check is skipped. Unauthorized
+// keeps the check because an identity provider short of memory can cause it.
+func memoryMayExplain(err error) bool {
+	return !apierrors.IsForbidden(err)
+}
+
+// reportServerMemory prints the server's Memory section over SSH when listing
+// nodes fails. This check works independently of the API server and can reveal
+// memory shortages that cause it to stall. A missing host or invalid SSH
+// configuration skips the check.
+func reportServerMemory(out io.Writer, cluster *config.Cluster) {
+	if cluster.Host == "" {
+		return
+	}
+	cfg, err := hostSSHConfig(cluster, "")
+	if err != nil {
+		return
+	}
+	// Bound the SSH command wait so a stalled host cannot hide the API error.
+	cfg.CommandTimeout = workerCheckTimeout
+	var runner installer.CommandRunner
+	client, err := ssh.Dial(cfg)
+	if err == nil {
+		defer func() { _ = client.Close() }()
+		runner = client
+	}
+	reportMemorySection(out, []hostTarget{serverTarget(cluster, runner, err, nil)})
+}
+
 // sshUser returns the cluster's saved login user, defaulting to root when the
 // cluster is nil or has no saved user.
 func sshUser(cluster *config.Cluster) string {
@@ -338,9 +372,11 @@ func reportHostChecks(out io.Writer, cluster *config.Cluster, nodes []k8s.NodeIn
 		}
 	}
 
+	reportMemorySection(out, targets)
+
 	say(out, "  DNS resolvers:\n")
 	for _, t := range targets {
-		if t.notChecked(out, true) {
+		if t.notChecked(out, false) {
 			continue
 		}
 		checkHostDNSResolvers(out, cluster, t)
@@ -548,6 +584,54 @@ func reportPendingRestarts(out io.Writer, t hostTarget, kernel *installer.Kernel
 	if pending.RebootRequired {
 		say(out, "    ⚠  %supdates require a reboot. Run '%s'\n", t.prefix, t.reboot)
 	}
+}
+
+// reportMemorySection prints memory readings or SSH errors for each target,
+// followed by advice for each kind of memory problem, once across all targets.
+func reportMemorySection(out io.Writer, targets []hostTarget) {
+	say(out, "  Memory:\n")
+	low, stallingWithRoom := false, false
+	for _, t := range targets {
+		if t.notChecked(out, true) {
+			continue
+		}
+		l, s := reportMemory(out, t)
+		low = low || l
+		stallingWithRoom = stallingWithRoom || (s && !l)
+	}
+	if low {
+		say(out, "       Restarts and deploys can stall the API server and logins when memory is this low.\n")
+		say(out, "       Free memory by turning off monitoring ('kip platform disable prometheus' and\n")
+		say(out, "       'kip platform disable loki'), by choosing a smaller sizing profile ('kip platform profile set'),\n")
+		say(out, "       or by capping large apps with 'kip app update <name> --memory-limit <size>'.\n")
+	}
+	if stallingWithRoom {
+		say(out, "       Processes waited on memory although the node has room, which usually means an app\n")
+		say(out, "       is reclaiming at its own memory limit. Raise that app's limit with\n")
+		say(out, "       'kip app update <name> --memory-limit <size>'.\n")
+	}
+	say(out, "\n")
+}
+
+// reportMemory prints one node's available memory and warns when it is below
+// platform.LowMemoryPercent of the total or memory stalls reach
+// installer.MemoryStallPercent. The returned flags identify each warning.
+// Both are false for a healthy reading or a failed check.
+func reportMemory(out io.Writer, t hostTarget) (low, stalling bool) {
+	state, err := installer.ReadMemoryState(t.runner)
+	if err != nil {
+		say(out, "    ⚠  %snot checked (%v)\n", t.prefix, err)
+		return false, false
+	}
+	if state.Low() {
+		say(out, "    ⚠  %s%s of %s available (%d%%)\n", t.prefix, humanBytes(state.AvailableBytes), humanBytes(state.TotalBytes), state.AvailablePercent())
+	} else {
+		say(out, "    ✔  %s%s of %s available\n", t.prefix, humanBytes(state.AvailableBytes), humanBytes(state.TotalBytes))
+	}
+	if state.Stalling() {
+		say(out, "    ⚠  %sall active tasks waited on memory simultaneously for %.1f%% of the time on average over the last 5 minutes\n", t.prefix, state.StalledPercent)
+	}
+	return state.Low(), state.Stalling()
 }
 
 // reportKernel shows the running kernel and warns when it blocks signals inside

@@ -281,7 +281,7 @@ PUT /api/v1/settings/mode
 
 Bulk data loads don't need a mode switch: `kip service import` and `kip service export` pause tuning for the affected service automatically while they run.
 
-In expert mode, you can still view the resource log to see what the controller changed before you switched.
+In expert mode, you can still view the resource log to see what the controller changed before you switched. The log remains unchanged, and [node memory pressure](/en/alerts#node-resource-pressure) warnings appear only in alerts.
 
 ## Alerts
 

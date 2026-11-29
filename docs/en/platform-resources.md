@@ -54,6 +54,17 @@ You can set a memory limit yourself, either through the Platform page in the con
 
 When an override lowers the limit below the profile’s memory request, Kipper lowers the request to match. This keeps the request within the limit; the component still needs enough memory to start and run.
 
+## Running short of memory
+
+`kip status` and the console dashboard warn when a node has less than 10% of its memory available, and `kip status` also warns when processes on a node keep waiting for memory. The resource controller raises a [node memory pressure](/en/alerts#node-resource-pressure) alert from 80% use. A node with memory this low can stall during a restart or deploy, and the API server and sign-ins stall with it.
+
+You can free memory without reinstalling:
+
+- `kip platform profile set small` keeps monitoring on with lower Prometheus and Loki limits.
+- `kip platform profile set nano` turns Prometheus, Grafana, kube-state-metrics, Loki and Promtail off, unless you enabled one of them explicitly. Live logs from `kip app logs -f` keep working, Kipper's own alerts keep reaching Slack, and the storage mode stays as it is. You lose Grafana, stored logs and the console's usage history, and `kip backup drill` and fresh `kip ai install` runs require a profile larger than nano.
+- `kip platform disable prometheus` and `kip platform disable loki` turn the same components off while keeping the current profile.
+- `kip app update <name> --memory-limit <size>` caps an app that grows large.
+
 ## Console
 
 Admins get a Platform link in the sidebar. The page shows the active profile, a card per system component with its current limit and recent bump history, and inline controls to change the limit or disable a component.

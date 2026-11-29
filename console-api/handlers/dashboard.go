@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,6 +30,10 @@ const oomCacheTTL = 15 * time.Second
 type Dashboard struct {
 	Client   kubernetes.Interface
 	CRClient crclient.Reader
+
+	// FetchNodeMetricsRaw lets tests substitute the metrics-server node list.
+	// Nil uses metrics.k8s.io through Client.
+	FetchNodeMetricsRaw func(ctx context.Context) ([]byte, error)
 
 	oomMu    sync.Mutex
 	oomCache []oomKill
@@ -49,11 +54,13 @@ type componentStatus struct {
 }
 
 type dashboardNode struct {
-	Name        string `json:"name"`
-	Status      string `json:"status"`
-	CPUUsage    string `json:"cpu_usage"`
-	MemoryUsage string `json:"memory_usage"`
-	DiskUsage   string `json:"disk_usage"`
+	Name                   string `json:"name"`
+	Status                 string `json:"status"`
+	CPUUsage               string `json:"cpu_usage"`
+	MemoryUsage            string `json:"memory_usage"`
+	DiskUsage              string `json:"disk_usage"`
+	MemoryAvailablePercent *int   `json:"memory_available_percent,omitempty"`
+	MemoryLow              bool   `json:"memory_low"`
 }
 
 type oomKill struct {
@@ -171,7 +178,7 @@ func (d *Dashboard) checkOne(ctx context.Context, ch componentCheck, nodes []cor
 
 func checkK3s(label string, nodes []corev1.Node, nodeErr error) componentStatus {
 	if nodeErr != nil {
-		return componentStatus{Name: label, Healthy: false, Message: nodeErr.Error()}
+		return componentStatus{Name: label, Healthy: false, Message: platform.ComponentReadFailure(nodeErr)}
 	}
 	healthy := false
 	for i := range nodes {
@@ -187,7 +194,7 @@ func checkK3s(label string, nodes []corev1.Node, nodeErr error) componentStatus 
 func (d *Dashboard) checkDeployment(ctx context.Context, ch componentCheck) componentStatus {
 	deploy, err := d.Client.AppsV1().Deployments(ch.namespace).Get(ctx, ch.name, metav1.GetOptions{})
 	if err != nil {
-		return componentStatus{Name: ch.label, Healthy: false, Message: "not found"}
+		return componentStatus{Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err)}
 	}
 	desired := int32(1)
 	if deploy.Spec.Replicas != nil {
@@ -201,7 +208,7 @@ func (d *Dashboard) checkDeployment(ctx context.Context, ch componentCheck) comp
 func (d *Dashboard) checkStatefulSet(ctx context.Context, ch componentCheck) componentStatus {
 	ss, err := d.Client.AppsV1().StatefulSets(ch.namespace).Get(ctx, ch.name, metav1.GetOptions{})
 	if err != nil {
-		return componentStatus{Name: ch.label, Healthy: false, Message: "not found"}
+		return componentStatus{Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err)}
 	}
 	desired := int32(1)
 	if ss.Spec.Replicas != nil {
@@ -215,21 +222,31 @@ func (d *Dashboard) checkStatefulSet(ctx context.Context, ch componentCheck) com
 func (d *Dashboard) checkDaemonSet(ctx context.Context, ch componentCheck) componentStatus {
 	ds, err := d.Client.AppsV1().DaemonSets(ch.namespace).Get(ctx, ch.name, metav1.GetOptions{})
 	if err != nil {
-		return componentStatus{Name: ch.label, Healthy: false, Message: "not found"}
+		return componentStatus{Name: ch.label, Healthy: false, Message: platform.ComponentReadFailure(err)}
 	}
 	healthy := ds.Status.NumberReady > 0
 	msg := fmt.Sprintf("%d/%d ready", ds.Status.NumberReady, ds.Status.DesiredNumberScheduled)
 	return componentStatus{Name: ch.label, Healthy: healthy, Message: msg}
 }
 
-type nodeUsage struct {
-	cpu    string
-	memory string
+// memoryHeadroom returns capacity minus the working set as a whole percentage
+// of capacity, rounded down and clamped to 0 through 100, and whether memory
+// is low. This uses the kubelet's memory availability calculation. Zero
+// capacity or an invalid working set returns nil and false.
+func memoryHeadroom(node corev1.Node, workingSet string) (*int, bool) {
+	capacity := node.Status.Capacity.Memory()
+	used, err := resource.ParseQuantity(workingSet)
+	if err != nil || capacity.IsZero() {
+		return nil, false
+	}
+	available := capacity.Value() - used.Value()
+	pct := platform.MemoryAvailablePercent(available, capacity.Value())
+	return &pct, platform.MemoryLow(available, capacity.Value())
 }
 
 func (d *Dashboard) getNodes(ctx context.Context, nodes []corev1.Node) []dashboardNode {
 	// Fetch usage for all nodes in one metrics call rather than one per node.
-	usage := fetchNodeMetrics(d.Client, ctx)
+	usage := d.fetchNodeMetrics(ctx)
 
 	var result []dashboardNode
 	for _, node := range nodes {
@@ -239,8 +256,11 @@ func (d *Dashboard) getNodes(ctx context.Context, nodes []corev1.Node) []dashboa
 		// the node is absent from the map, so we report "n/a" and let the
 		// frontend handle that gracefully.
 		cpu, mem := "n/a", "n/a"
+		var availablePct *int
+		low := false
 		if u, ok := usage[node.Name]; ok {
-			cpu, mem = u.cpu, u.memory
+			cpu, mem = u.CPU, u.Memory
+			availablePct, low = memoryHeadroom(node, u.Memory)
 		}
 
 		result = append(result, dashboardNode{
@@ -250,7 +270,9 @@ func (d *Dashboard) getNodes(ctx context.Context, nodes []corev1.Node) []dashboa
 			MemoryUsage: mem,
 			// Disk usage is not exposed by metrics-server (CPU and memory
 			// only), so it is reported as unavailable.
-			DiskUsage: "n/a",
+			DiskUsage:              "n/a",
+			MemoryAvailablePercent: availablePct,
+			MemoryLow:              low,
 		})
 	}
 	return result
@@ -258,24 +280,51 @@ func (d *Dashboard) getNodes(ctx context.Context, nodes []corev1.Node) []dashboa
 
 // fetchNodeMetrics returns per-node CPU and memory usage keyed by node name,
 // read from metrics-server in a single list call. An empty map is returned
-// when metrics-server is unavailable.
-func fetchNodeMetrics(client kubernetes.Interface, ctx context.Context) (usage map[string]nodeUsage) {
-	usage = make(map[string]nodeUsage)
-
-	// The fake client's RESTClient() panics on use, so we recover gracefully.
-	defer func() {
-		if r := recover(); r != nil {
-			usage = make(map[string]nodeUsage)
-		}
-	}()
-
-	raw, err := client.CoreV1().RESTClient().Get().
-		AbsPath("/apis/metrics.k8s.io/v1beta1/nodes").
-		Do(ctx).Raw()
-	if err != nil {
-		return usage
+// when fetching or decoding the metrics fails.
+func (d *Dashboard) fetchNodeMetrics(ctx context.Context) map[string]NodeUsage {
+	fetch := d.FetchNodeMetricsRaw
+	if fetch == nil {
+		fetch = func(ctx context.Context) ([]byte, error) { return FetchNodeMetricsRaw(ctx, d.Client) }
 	}
 
+	raw, err := fetch(ctx)
+	if err != nil {
+		return map[string]NodeUsage{}
+	}
+	usage, err := ParseNodeMetrics(raw)
+	if err != nil {
+		return map[string]NodeUsage{}
+	}
+	return usage
+}
+
+// NodeUsage holds a node's CPU usage and memory working set as Kubernetes
+// quantity strings reported by metrics-server.
+type NodeUsage struct {
+	CPU    string
+	Memory string
+}
+
+// FetchNodeMetricsRaw returns the raw JSON node usage list from metrics-server.
+// Request errors are returned to the caller. A REST client panic, including
+// one caused by a fake clientset, is converted to an error with a nil response.
+func FetchNodeMetricsRaw(ctx context.Context, client kubernetes.Interface) (raw []byte, err error) {
+	// The fake clientset has no REST client and panics on use.
+	defer func() {
+		if r := recover(); r != nil {
+			raw, err = nil, fmt.Errorf("listing node metrics: %v", r)
+		}
+	}()
+	return client.CoreV1().RESTClient().Get().
+		AbsPath("/apis/metrics.k8s.io/v1beta1/nodes").
+		Do(ctx).Raw()
+}
+
+// ParseNodeMetrics reads a metrics.k8s.io node list into usage keyed by node
+// name. Items without a name or CPU value are skipped, and the last item for
+// each name wins. Quantity strings are kept as received. An empty list returns
+// an empty map. A JSON decoding failure returns a nil map and an error.
+func ParseNodeMetrics(raw []byte) (map[string]NodeUsage, error) {
 	// Lightweight parsing without importing metrics types. The list shape is:
 	// {"items": [{"metadata": {"name": "n1"}, "usage": {"cpu": "250m", "memory": "512Mi"}}]}
 	var list struct {
@@ -290,16 +339,17 @@ func fetchNodeMetrics(client kubernetes.Interface, ctx context.Context) (usage m
 		} `json:"items"`
 	}
 	if err := decodeJSONBytes(raw, &list); err != nil {
-		return usage
+		return nil, err
 	}
 
+	usage := make(map[string]NodeUsage, len(list.Items))
 	for _, item := range list.Items {
 		if item.Metadata.Name == "" || item.Usage.CPU == "" {
 			continue
 		}
-		usage[item.Metadata.Name] = nodeUsage{cpu: item.Usage.CPU, memory: item.Usage.Memory}
+		usage[item.Metadata.Name] = NodeUsage{CPU: item.Usage.CPU, Memory: item.Usage.Memory}
 	}
-	return usage
+	return usage, nil
 }
 
 func (d *Dashboard) getOOMKills(ctx context.Context, r *http.Request) []oomKill {

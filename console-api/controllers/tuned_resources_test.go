@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/console-api/internal/resourcebounds"
@@ -102,6 +104,21 @@ func TestTunedResourcesIgnoreTheRecommendationInExpertMode(t *testing.T) {
 		Data:       map[string]string{"mode": resourcebounds.ModeExpert},
 	}
 	c := tunedClient(t, memoryRecommendation(), expert)
+	desired := memoryPair("512Mi", "2Gi")
+	applyTunedResources(context.Background(), c, tunedWorkload{Namespace: "default", Kind: "Service", Name: "db", UID: "uid-db", Spec: boundedMemory(t), Desired: desired, Live: memoryPair("600Mi", "2Gi"), Replicas: 1})
+	assertMemory(t, desired, "600Mi", "2Gi")
+}
+
+// A mode that cannot be read may be expert, so the recommendation waits.
+func TestTunedResourcesIgnoreTheRecommendationWhenTheModeCannotBeRead(t *testing.T) {
+	c := interceptor.NewClient(tunedClient(t, memoryRecommendation()).(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok {
+				return errors.New("the API server did not answer")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
+	})
 	desired := memoryPair("512Mi", "2Gi")
 	applyTunedResources(context.Background(), c, tunedWorkload{Namespace: "default", Kind: "Service", Name: "db", UID: "uid-db", Spec: boundedMemory(t), Desired: desired, Live: memoryPair("600Mi", "2Gi"), Replicas: 1})
 	assertMemory(t, desired, "600Mi", "2Gi")

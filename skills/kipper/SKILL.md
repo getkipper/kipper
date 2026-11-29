@@ -103,7 +103,7 @@ Prerequisites: Ubuntu 22.04/24.04/26.04, Debian 12/13, or Rocky Linux/AlmaLinux/
 Global flag on every command: `--cluster <name>`. Most workflow commands accept `--project` and `--environment`.
 
 **Cluster and context**
-- `kip status` — cluster status overview. On a cluster with workers, the host checks run on every recorded node (one SSH command per worker), and an unreachable worker is listed as not checked.
+- `kip status` shows an overview of cluster status. On a cluster with workers, the host checks run on every recorded node (one SSH command per worker), and an unreachable worker is listed as not checked. The Memory section warns when a node has less than 10% of its memory available or its processes keep waiting on memory. Restarts and deploys can then stall the API server and sign-ins. Free memory with `kip platform profile set small` (lower monitoring limits) or `nano` (monitoring off), `kip platform disable prometheus|loki`, or `kip app update <name> --memory-limit <size>`.
 - `kip cluster list | use <name> | rename | remove | add <file.kip> | export` — manage local cluster connections.
 - `kip cluster domain <domain>` sets a custom console domain. `--repair` rebuilds the local configuration from the cluster's `ClusterIdentity` record.
 - `kip cluster env <component> KEY=VALUE` — set env on `console`, `console-api`, `dex`, `traefik`. (Restarting a component is `kip platform restart <component>`; there is no `kip cluster restart`.)

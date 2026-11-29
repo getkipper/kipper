@@ -2,7 +2,7 @@
 import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { RouterLink } from 'vue-router'
 import { Activity, Server, AlertTriangle, RefreshCw, TrendingUp, TrendingDown, Minus } from 'lucide-vue-next'
-import type { DashboardResponse } from '@/api/types'
+import type { DashboardNode, DashboardResponse } from '@/api/types'
 import { fetchDashboard, fetchUsageHistory } from '@/api/dashboard'
 import { formatDateTime } from '@/utils/datetime'
 import type { UsageHistoryResponse, WorkloadTrend } from '@/api/dashboard'
@@ -21,6 +21,15 @@ function oomLinkTarget(namespace: string): string | null {
     return '/platform'
   }
   return null
+}
+
+const lowMemoryNodes = computed(() =>
+  data.value?.nodes?.filter(n => n.memory_low) ?? [],
+)
+
+function nodeMemoryText(node: DashboardNode): string {
+  if (node.memory_available_percent === undefined) return node.memory_usage
+  return `${node.memory_usage} (${node.memory_available_percent}% available)`
 }
 
 const hasMonitoringOOM = computed(() =>
@@ -45,6 +54,10 @@ const healthyCount = computed(() =>
   data.value?.components.filter(c => c.healthy).length ?? 0,
 )
 const totalCount = computed(() => data.value?.components.length ?? 0)
+
+const unhealthyNames = computed(() =>
+  data.value?.components.filter(c => !c.healthy).map(c => c.name) ?? [],
+)
 
 const overallHealth = computed(() => {
   if (!data.value) return 'unknown'
@@ -207,6 +220,32 @@ onUnmounted(() => {
       </p>
     </NoticeCallout>
 
+    <NoticeCallout
+      v-if="lowMemoryNodes.length"
+      tone="warning"
+      class="mb-6 p-4"
+      data-testid="memory-low-notice"
+    >
+      <div class="flex items-center gap-2">
+        <AlertTriangle class="h-5 w-5 text-amber-600 dark:text-orange-300" :stroke-width="1.75" />
+        <span class="text-sm font-medium text-amber-800 dark:text-orange-300">
+          Memory is low on
+          {{ lowMemoryNodes.map(n => `${n.name} (${n.memory_available_percent}% available)`).join(', ') }}
+        </span>
+      </div>
+      <p class="mt-2 pl-7 text-sm text-amber-700 dark:text-slate-400">
+        Restarts and deploys can stall the cluster and sign-ins when memory is this low.
+        <template v-if="auth.isAdmin">
+          Free memory by turning off monitoring on the
+          <RouterLink to="/platform" class="underline underline-offset-2">Platform page</RouterLink>, choosing a smaller
+          sizing profile with <code>kip platform profile set</code>, or capping large apps with a memory limit.
+        </template>
+        <template v-else>
+          Ask a cluster admin to free memory or move the cluster to a larger server.
+        </template>
+      </p>
+    </NoticeCallout>
+
     <!-- Cluster resource summary: four read-only gauges. Each is a link
          to the page that controls the workloads it covers. -->
     <div v-if="clusterSummary" class="mb-8 grid grid-cols-2 gap-4 lg:grid-cols-4">
@@ -316,6 +355,13 @@ onUnmounted(() => {
             {{ overallHealth }}
           </span>
         </div>
+        <p
+          v-if="unhealthyNames.length"
+          data-testid="unhealthy-components"
+          class="mt-2 text-sm text-amber-700 dark:text-orange-300"
+        >
+          Not healthy: {{ unhealthyNames.join(', ') }}
+        </p>
       </div>
 
       <!-- Components -->
@@ -369,7 +415,7 @@ onUnmounted(() => {
           />
           <div class="min-w-0">
             <p class="text-sm font-medium text-slate-900 dark:text-slate-50">{{ component.name }}</p>
-            <p class="truncate text-xs text-slate-500 dark:text-slate-400">{{ component.message }}</p>
+            <p class="truncate text-xs text-slate-500 dark:text-slate-400" :title="component.message">{{ component.message }}</p>
           </div>
         </div>
       </div>
@@ -419,8 +465,12 @@ onUnmounted(() => {
               <td class="px-5 py-3.5 font-mono text-sm text-slate-600 dark:text-slate-400">
                 {{ node.cpu_usage }}
               </td>
-              <td class="px-5 py-3.5 font-mono text-sm text-slate-600 dark:text-slate-400">
-                {{ node.memory_usage }}
+              <td
+                data-testid="node-memory"
+                class="px-5 py-3.5 font-mono text-sm"
+                :class="node.memory_low ? 'text-amber-700 dark:text-orange-300' : 'text-slate-600 dark:text-slate-400'"
+              >
+                {{ nodeMemoryText(node) }}
               </td>
               <td class="px-5 py-3.5 font-mono text-sm text-slate-600 dark:text-slate-400">
                 {{ node.disk_usage }}
@@ -447,12 +497,12 @@ onUnmounted(() => {
       </p>
     </NoticeCallout>
 
-    <!-- Node resource pressure -->
+    <!-- App resource usage -->
     <div v-if="usageHistory?.node.history.length" class="mt-8 grid grid-cols-1 gap-4 sm:grid-cols-2">
       <!-- Memory pressure -->
       <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-3 flex items-center justify-between">
-          <span class="text-sm font-medium text-slate-500 dark:text-slate-400">Node Memory</span>
+          <span class="text-sm font-medium text-slate-500 dark:text-slate-400">App memory, last hour</span>
           <span
             class="font-mono text-sm font-bold"
             :style="{ color: pressureColor(nodeMemoryPct) }"
@@ -476,14 +526,14 @@ onUnmounted(() => {
         />
         <p class="mt-2 text-xs text-slate-400 dark:text-slate-500">
           {{ formatBytes(usageHistory.node.history[usageHistory.node.history.length - 1].memory_bytes) }}
-          of {{ formatBytes(usageHistory.node.allocatable_memory_bytes) }} — last hour
+          of {{ formatBytes(usageHistory.node.allocatable_memory_bytes) }}
         </p>
       </div>
 
       <!-- CPU pressure -->
       <div class="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
         <div class="mb-3 flex items-center justify-between">
-          <span class="text-sm font-medium text-slate-500 dark:text-slate-400">Node CPU</span>
+          <span class="text-sm font-medium text-slate-500 dark:text-slate-400">App CPU, last hour</span>
           <span
             class="font-mono text-sm font-bold"
             :style="{ color: pressureColor(nodeCPUPct) }"
@@ -507,7 +557,7 @@ onUnmounted(() => {
         />
         <p class="mt-2 text-xs text-slate-400 dark:text-slate-500">
           {{ usageHistory.node.history[usageHistory.node.history.length - 1].cpu_millis }}m
-          of {{ usageHistory.node.allocatable_cpu_millis }}m, last hour
+          of {{ usageHistory.node.allocatable_cpu_millis }}m
         </p>
       </div>
     </div>

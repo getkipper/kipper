@@ -2,21 +2,26 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -27,50 +32,290 @@ import (
 	"github.com/getkipper/kipper/controller/pkg/labels"
 )
 
-func TestCheckNodePressureThrottleAndEscalation(t *testing.T) {
-	const allocatable = int64(100 * 1024 * 1024 * 1024) // 100Gi
+func pressureTestNode(name string) corev1.Node {
+	return corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("100Gi"),
+		}},
+	}
+}
 
+// pressureAt converts percentages of pressureTestNode's allocatable memory
+// to working sets in bytes.
+func pressureAt(pcts map[string]float64) map[string]int64 {
+	out := map[string]int64{}
+	for name, pct := range pcts {
+		out[name] = int64(pct * float64(100<<30) / 100)
+	}
+	return out
+}
+
+// checkPressure runs one tick of the pressure check at the given time and
+// commits its alerts as a successful store would.
+func checkPressure(rc *ResourceController, at time.Time, pcts map[string]float64, nodes ...corev1.Node) []ResourceLogEntry {
+	entries, commit := rc.checkNodePressure(context.Background(), at, pressureAt(pcts), nil, nodes)
+	commit()
+	return entries
+}
+
+// pend supplies readings at the controller's one-minute interval from start
+// until just before nodePressureFor elapses, leaving the final reading to the test.
+func pend(rc *ResourceController, start time.Time, pcts map[string]float64, nodes ...corev1.Node) {
+	for d := time.Duration(0); d < nodePressureFor; d += time.Minute {
+		checkPressure(rc, start.Add(d), pcts, nodes...)
+	}
+}
+
+func TestCheckNodePressureAlertsOncePerEpisode(t *testing.T) {
+	node := pressureTestNode("node-1")
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	at := func(d time.Duration, pct float64) []ResourceLogEntry {
+		return checkPressure(rc, t0.Add(d), map[string]float64{"node-1": pct}, node)
+	}
+
+	assert.Empty(t, at(0, 85), "a short spike does not alert")
+	for d := time.Minute; d < nodePressureFor; d += time.Minute {
+		assert.Empty(t, at(d, 85))
+	}
+	first := at(nodePressureFor, 85)
+	require.Len(t, first, 1, "pressure held for the pending period alerts")
+	assert.Equal(t, "warning", first[0].Severity)
+	assert.Empty(t, at(nodePressureFor+time.Hour, 85), "sustained pressure stays quiet")
+
+	escalated := at(nodePressureFor+2*time.Hour, 95)
+	require.Len(t, escalated, 1, "escalation alerts at once")
+	assert.Equal(t, "critical", escalated[0].Severity)
+	assert.Empty(t, at(nodePressureFor+2*time.Hour+time.Minute, 85), "de-escalation stays quiet")
+	assert.Empty(t, at(nodePressureFor+2*time.Hour+2*time.Minute, 78), "the hysteresis band keeps the episode")
+	assert.Empty(t, at(nodePressureFor+2*time.Hour+3*time.Minute, 95), "re-crossing within the episode stays quiet")
+
+	reminder := at(nodePressureFor+2*time.Hour+nodePressureReminder, 95)
+	require.Len(t, reminder, 1, "a long episode is reminded")
+
+	assert.Empty(t, at(10*time.Hour, 50), "recovery ends the episode")
+	assert.Empty(t, at(10*time.Hour+time.Minute, 85), "a new episode waits for the pending period again")
+}
+
+// Dipping below the warning line before the first alert means the pressure
+// was not continuous, so the pending period starts over.
+func TestCheckNodePressureRestartsThePendingPeriodBelowTheWarningLine(t *testing.T) {
+	node := pressureTestNode("node-1")
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	checkPressure(rc, t0, map[string]float64{"node-1": 85}, node)
+	checkPressure(rc, t0.Add(time.Minute), map[string]float64{"node-1": 78}, node)
+	pend(rc, t0.Add(2*time.Minute), map[string]float64{"node-1": 85}, node)
+	assert.Len(t, checkPressure(rc, t0.Add(2*time.Minute+nodePressureFor), map[string]float64{"node-1": 85}, node), 1,
+		"the wait counts from the reading after the dip")
+}
+
+// The pending period tolerates gaps up to nodePressureGap, which matches
+// Prometheus's default lookback duration. Longer gaps restart the wait.
+func TestCheckNodePressureRestartsThePendingPeriodAfterAGapInReadings(t *testing.T) {
+	node := pressureTestNode("node-1")
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	checkPressure(rc, t0, map[string]float64{"node-1": 85}, node)
+	assert.Empty(t, checkPressure(rc, t0.Add(nodePressureFor), map[string]float64{"node-1": 85}, node),
+		"a reading after a gap longer than nodePressureGap restarts the wait")
+	for d := nodePressureFor + time.Minute; d < 2*nodePressureFor; d += time.Minute {
+		checkPressure(rc, t0.Add(d), map[string]float64{"node-1": 85}, node)
+	}
+	assert.Len(t, checkPressure(rc, t0.Add(2*nodePressureFor), map[string]float64{"node-1": 85}, node), 1)
+}
+
+func TestCheckNodePressureToleratesAShortGapInReadings(t *testing.T) {
+	node := pressureTestNode("node-1")
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	for d := time.Duration(0); d < nodePressureFor; d += time.Minute {
+		if d == 7*time.Minute || d == 8*time.Minute {
+			checkPressure(rc, t0.Add(d), map[string]float64{}, node)
+			continue
+		}
+		checkPressure(rc, t0.Add(d), map[string]float64{"node-1": 85}, node)
+	}
+	assert.Len(t, checkPressure(rc, t0.Add(nodePressureFor), map[string]float64{"node-1": 85}, node), 1)
+}
+
+// A due alert remains eligible for storage after a gap in readings.
+func TestCheckNodePressureKeepsADueAlertAcrossAGap(t *testing.T) {
+	node := pressureTestNode("node-1")
+	rc := NewResourceController(nil, nil)
+	ctx := context.Background()
+	t0 := time.Now()
+	checkPressure(rc, t0, map[string]float64{"node-1": 85}, node)
+	for d := time.Minute; d < nodePressureFor; d += time.Minute {
+		checkPressure(rc, t0.Add(d), map[string]float64{"node-1": 85}, node)
+	}
+	due, _ := rc.checkNodePressure(ctx, t0.Add(nodePressureFor), pressureAt(map[string]float64{"node-1": 85}), nil, []corev1.Node{node})
+	require.Len(t, due, 1)
+
+	assert.Len(t, checkPressure(rc, t0.Add(nodePressureFor+time.Hour), map[string]float64{"node-1": 85}, node), 1)
+}
+
+// A reminder sent at warning level must not re-arm the escalation an episode
+// has already alerted on.
+func TestCheckNodePressureEscalatesOncePerEpisode(t *testing.T) {
+	node := pressureTestNode("node-1")
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	at := func(d time.Duration, pct float64) []ResourceLogEntry {
+		return checkPressure(rc, t0.Add(d), map[string]float64{"node-1": pct}, node)
+	}
+	pend(rc, t0, map[string]float64{"node-1": 95}, node)
+	require.Len(t, at(nodePressureFor, 95), 1)
+	reminder := at(nodePressureFor+nodePressureReminder, 85)
+	require.Len(t, reminder, 1)
+	assert.Equal(t, "warning", reminder[0].Severity)
+	assert.Empty(t, at(nodePressureFor+nodePressureReminder+time.Minute, 95))
+}
+
+// Each node has its own episode: a full node neither hides nor silences
+// another one.
+func TestCheckNodePressureTracksEachNode(t *testing.T) {
+	a, b := pressureTestNode("a"), pressureTestNode("b")
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	pend(rc, t0, map[string]float64{"a": 85, "b": 84}, a, b)
+	entries := checkPressure(rc, t0.Add(nodePressureFor), map[string]float64{"a": 85, "b": 84}, a, b)
+	require.Len(t, entries, 2)
+	assert.Contains(t, entries[0].Reason+entries[1].Reason, "on a")
+	assert.Contains(t, entries[0].Reason+entries[1].Reason, "on b")
+
+	escalated := checkPressure(rc, t0.Add(nodePressureFor+time.Minute), map[string]float64{"a": 91, "b": 84}, a, b)
+	require.Len(t, escalated, 1)
+	assert.Contains(t, escalated[0].Reason, "on a")
+}
+
+// An alert that could not be stored is raised again on the next tick.
+func TestCheckNodePressureRetriesAnAlertThatWasNotStored(t *testing.T) {
+	node := pressureTestNode("node-1")
+	rc := NewResourceController(nil, nil)
+	ctx := context.Background()
+	t0 := time.Now()
+	pend(rc, t0, map[string]float64{"node-1": 95}, node)
+
+	unstored, _ := rc.checkNodePressure(ctx, t0.Add(nodePressureFor), pressureAt(map[string]float64{"node-1": 95}), nil, []corev1.Node{node})
+	require.Len(t, unstored, 1)
+
+	assert.Len(t, checkPressure(rc, t0.Add(nodePressureFor+time.Minute), map[string]float64{"node-1": 95}, node), 1)
+}
+
+// Memory outside managed pods, including k3s, system pods, and the kernel,
+// counts toward pressure. Here, managed pods use about a fifth of small-node's
+// allocatable memory while the node's working set leaves about 5% available.
+func TestCheckNodePressureCountsMemoryOutsideManagedPods(t *testing.T) {
+	const allocatable = int64(7838) << 20
 	nodes := []corev1.Node{{
+		ObjectMeta: metav1.ObjectMeta{Name: "small-node"},
 		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
 			corev1.ResourceMemory: *resource.NewQuantity(allocatable, resource.BinarySI),
 		}},
 	}}
-	atPct := func(pct float64) map[string][]podMetricsEntry {
-		return map[string][]podMetricsEntry{"ns": {{
-			Namespace: "ns", PodName: "p", MemoryBytes: int64(float64(allocatable) * pct / 100),
-		}}}
+	pods := map[string][]podMetricsEntry{
+		"shop/web": {{Namespace: "shop", PodName: "web-1", MemoryBytes: 464 << 20}},
+		"shop/api": {{Namespace: "shop", PodName: "api-1", MemoryBytes: 414 << 20}},
+		"shop/db":  {{Namespace: "shop", PodName: "db-0", MemoryBytes: 711 << 20}},
 	}
-	alerted := func(entries []ResourceLogEntry) bool { return len(entries) > 0 }
 
 	rc := NewResourceController(nil, nil)
-	ctx := context.Background()
+	t0 := time.Now()
+	usage := map[string]int64{"small-node": int64(7412) << 20}
+	for d := time.Duration(0); d < nodePressureFor; d += time.Minute {
+		rc.checkNodePressure(context.Background(), t0.Add(d), usage, pods, nodes)
+	}
+	entries, _ := rc.checkNodePressure(context.Background(), t0.Add(nodePressureFor), usage, pods, nodes)
 
-	// First warning-level pressure alerts.
-	if !alerted(rc.checkNodePressure(ctx, atPct(85), nodes)) {
-		t.Fatal("first warning pressure should alert")
+	require.Len(t, entries, 1)
+	assert.Equal(t, "critical", entries[0].Severity)
+	assert.Contains(t, entries[0].Reason, "node memory at 95% on small-node")
+	assert.Contains(t, entries[0].Reason, "Top consumers across the cluster: shop/db 711Mi")
+}
+
+// An idle server must not hide a worker's memory pressure in a cluster average.
+func TestCheckNodePressureReportsTheFullNodeOnly(t *testing.T) {
+	server, worker := pressureTestNode("server"), pressureTestNode("worker")
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	usage := map[string]float64{"server": 12, "worker": 94}
+	pend(rc, t0, usage, server, worker)
+	entries := checkPressure(rc, t0.Add(nodePressureFor), usage, server, worker)
+
+	require.Len(t, entries, 1)
+	assert.Contains(t, entries[0].Reason, "node memory at 94% on worker")
+}
+
+// A node missing from one metrics response has not recovered, so its episode
+// carries on and it does not alert again when it reappears.
+func TestCheckNodePressureKeepsAnEpisodeWhenANodeReadingIsMissing(t *testing.T) {
+	hot, quiet := pressureTestNode("hot"), pressureTestNode("quiet")
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	both := map[string]float64{"hot": 95, "quiet": 20}
+	pend(rc, t0, both, hot, quiet)
+	require.Len(t, checkPressure(rc, t0.Add(nodePressureFor), both, hot, quiet), 1)
+	assert.Empty(t, checkPressure(rc, t0.Add(nodePressureFor+time.Minute), map[string]float64{"quiet": 20}, hot, quiet))
+	assert.Empty(t, checkPressure(rc, t0.Add(nodePressureFor+2*time.Minute), both, hot, quiet), "the episode still holds")
+}
+
+// A node that leaves the cluster takes its episode with it, and a new node
+// under the same name starts from scratch.
+func TestCheckNodePressureForgetsRemovedAndReplacedNodes(t *testing.T) {
+	old := pressureTestNode("worker")
+	old.UID = "old"
+	other := pressureTestNode("server")
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	pend(rc, t0, map[string]float64{"worker": 95}, old, other)
+	require.Len(t, checkPressure(rc, t0.Add(nodePressureFor), map[string]float64{"worker": 95}, old, other), 1)
+
+	replacement := pressureTestNode("worker")
+	replacement.UID = "new"
+	pend(rc, t0.Add(nodePressureFor+time.Minute), map[string]float64{"worker": 95}, replacement, other)
+	assert.Len(t, checkPressure(rc, t0.Add(2*nodePressureFor+time.Minute), map[string]float64{"worker": 95}, replacement, other), 1,
+		"the replacement alerts on its own episode")
+
+	checkPressure(rc, t0.Add(3*nodePressureFor), map[string]float64{}, other)
+	assert.NotContains(t, rc.nodePressure, "worker", "a node missing from a successful list is forgotten")
+
+	checkPressure(rc, t0.Add(3*nodePressureFor), map[string]float64{"server": 95}, other)
+	checkPressure(rc, t0.Add(3*nodePressureFor+time.Minute), map[string]float64{})
+	assert.Contains(t, rc.nodePressure, "server", "a failed node list forgets nothing")
+}
+
+// The alert store keeps a bounded number of alerts per write. Alerts past that
+// bound wait for the next tick instead of being marked as sent.
+func TestCheckNodePressureDefersAlertsPastTheStoreCap(t *testing.T) {
+	var nodes []corev1.Node
+	usage := map[string]float64{}
+	for i := range handlers.MaxAlertsPerWrite + 3 {
+		name := fmt.Sprintf("node-%02d", i)
+		nodes = append(nodes, pressureTestNode(name))
+		usage[name] = 95
 	}
-	// Sustained same severity within the cooldown is suppressed.
-	if alerted(rc.checkNodePressure(ctx, atPct(85), nodes)) {
-		t.Error("sustained warning within cooldown should not re-alert")
-	}
-	// Escalation warning -> critical alerts immediately despite the cooldown.
-	if !alerted(rc.checkNodePressure(ctx, atPct(95), nodes)) {
-		t.Error("escalation to critical should alert immediately")
-	}
-	// Oscillating back down to warning must not re-alert (de-escalation).
-	if alerted(rc.checkNodePressure(ctx, atPct(85), nodes)) {
-		t.Error("de-escalation to warning should stay suppressed")
-	}
-	if alerted(rc.checkNodePressure(ctx, atPct(95), nodes)) {
-		t.Error("re-crossing to critical within cooldown should stay suppressed")
-	}
-	// Hovering in the 75-80 hysteresis band neither alerts nor resets.
-	if alerted(rc.checkNodePressure(ctx, atPct(78), nodes)) {
-		t.Error("pressure in the hysteresis band should not alert")
-	}
-	if alerted(rc.checkNodePressure(ctx, atPct(95), nodes)) {
-		t.Error("cooldown should survive a dip into the hysteresis band")
-	}
+	rc := NewResourceController(nil, nil)
+	t0 := time.Now()
+	pend(rc, t0, usage, nodes...)
+
+	assert.Len(t, checkPressure(rc, t0.Add(nodePressureFor), usage, nodes...), handlers.MaxAlertsPerWrite)
+	assert.Len(t, checkPressure(rc, t0.Add(nodePressureFor+time.Minute), usage, nodes...), 3, "the rest follow next tick")
+}
+
+func TestCheckNodePressureSkipsWithoutNodeMetrics(t *testing.T) {
+	nodes := []corev1.Node{{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-1"},
+		Status: corev1.NodeStatus{Allocatable: corev1.ResourceList{
+			corev1.ResourceMemory: resource.MustParse("8Gi"),
+		}},
+	}}
+	none, _ := NewResourceController(nil, nil).checkNodePressure(context.Background(), time.Now(), nil, nil, nodes)
+	assert.Empty(t, none)
+	unknown, _ := NewResourceController(nil, nil).checkNodePressure(context.Background(), time.Now(),
+		map[string]int64{"gone": 8 << 30}, nil, nodes)
+	assert.Empty(t, unknown, "usage for an unknown node is ignored")
 }
 
 func TestRoundMemory(t *testing.T) {
@@ -1547,8 +1792,8 @@ func TestExplainStuckRollout(t *testing.T) {
 // eligible to fire on the next tick.
 func TestTickCommitsMarksOnlyForPersistedAlerts(t *testing.T) {
 	n := handlers.MaxAlertsPerWrite + 5
-	// Expert mode so the tick returns after the failure-alert path instead of
-	// running the auto-tuning path, which would query metrics-server.
+	// Expert mode skips workload tuning, which would query metrics-server
+	// for pod usage.
 	objs := []runtime.Object{&corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "kipper-mode", Namespace: "kipper-system"},
 		Data:       map[string]string{"mode": "expert"},
@@ -2201,4 +2446,185 @@ func TestRefreshOOMCapKeepsTheFloorOnSmallNodes(t *testing.T) {
 	if rc.oomCapBytes != defaultOOMCapBytes {
 		t.Fatalf("oomCapBytes = %d, want the %d floor", rc.oomCapBytes, defaultOOMCapBytes)
 	}
+}
+
+func TestNodeWorkingSetReadsMetricsServer(t *testing.T) {
+	rc := NewResourceController(nil, nil)
+	rc.fetchNodeMetricsRaw = func(context.Context) ([]byte, error) {
+		return []byte(`{"items":[` +
+			`{"metadata":{"name":"small-node"},"usage":{"cpu":"900m","memory":"7589888Ki"}},` +
+			`{"metadata":{"name":"bad"},"usage":{"cpu":"1","memory":"lots"}}]}`), nil
+	}
+	assert.Equal(t, map[string]int64{"small-node": 7589888 * 1024}, rc.nodeWorkingSet(context.Background()))
+
+	rc.fetchNodeMetricsRaw = func(context.Context) ([]byte, error) { return nil, errors.New("metrics-server unavailable") }
+	assert.Nil(t, rc.nodeWorkingSet(context.Background()))
+}
+
+// Expert mode preserves resource values and reports problems, including
+// node memory pressure.
+func TestTickReportsNodeMemoryPressureInExpertMode(t *testing.T) {
+	client := fake.NewClientset(
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "kipper-mode", Namespace: "kipper-system"},
+			Data:       map[string]string{"mode": "expert"},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "small-node"},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+	)
+	rc := NewResourceController(client, nil)
+	rc.fetchNodeMetricsRaw = func(context.Context) ([]byte, error) {
+		return []byte(`{"items":[{"metadata":{"name":"small-node"},"usage":{"cpu":"900m","memory":"7800Mi"}}]}`), nil
+	}
+	rc.nodePressure["small-node"] = &nodePressure{since: time.Now().Add(-nodePressureFor), lastSeen: time.Now()}
+
+	rc.tick(context.Background())
+
+	alerts := storedAlerts(t, client)
+	require.Len(t, alerts, 1)
+	assert.Contains(t, alerts[0].Action, "node memory pressure")
+	assert.Equal(t, "critical", alerts[0].Severity)
+	assert.Contains(t, alerts[0].Reason, "node memory at 95% on small-node")
+
+	// Expert mode preserves the resource log because workload tuning is disabled.
+	_, err := client.CoreV1().ConfigMaps(modeConfigMapNamespace).Get(context.Background(), resourceLogConfigMap, metav1.GetOptions{})
+	assert.True(t, apierrors.IsNotFound(err), "expert mode leaves the resource log alone")
+}
+
+// A memory alert whose write failed is raised again on the next tick.
+func TestTickRaisesANodeMemoryAlertAgainWhenItWasNotStored(t *testing.T) {
+	client := fake.NewClientset(
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "kipper-mode", Namespace: "kipper-system"},
+			Data:       map[string]string{"mode": "expert"},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "small-node"},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+	)
+	failing := true
+	for _, verb := range []string{"create", "update"} {
+		client.PrependReactor(verb, "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failing {
+				return true, nil, errors.New("the API server did not answer")
+			}
+			return false, nil, nil
+		})
+	}
+	rc := NewResourceController(client, nil)
+	rc.fetchNodeMetricsRaw = func(context.Context) ([]byte, error) {
+		return []byte(`{"items":[{"metadata":{"name":"small-node"},"usage":{"cpu":"900m","memory":"7800Mi"}}]}`), nil
+	}
+	rc.nodePressure["small-node"] = &nodePressure{since: time.Now().Add(-nodePressureFor), lastSeen: time.Now()}
+
+	rc.tick(context.Background())
+	failing = false
+	rc.tick(context.Background())
+
+	alerts := storedAlerts(t, client)
+	require.Len(t, alerts, 1)
+	assert.Contains(t, alerts[0].Reason, "node memory at 95% on small-node")
+}
+
+// TestTickLogsANodeMemoryAlertOnceItIsStored verifies that auto mode logs a
+// memory alert once after storage succeeds, even when the alert write is retried.
+func TestTickLogsANodeMemoryAlertOnceItIsStored(t *testing.T) {
+	client := fake.NewClientset(
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "kipper-mode", Namespace: "kipper-system"},
+			Data:       map[string]string{"mode": "auto"},
+		},
+		&corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "small-node"},
+			Status: corev1.NodeStatus{
+				Allocatable: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		},
+	)
+	failing := true
+	alertsWrite := func(a k8stesting.Action) bool {
+		obj := a.(interface{ GetObject() runtime.Object }).GetObject()
+		return obj.(*corev1.ConfigMap).Name == "kipper-alerts"
+	}
+	for _, verb := range []string{"create", "update"} {
+		client.PrependReactor(verb, "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if failing && alertsWrite(a) {
+				return true, nil, errors.New("the API server did not answer")
+			}
+			return false, nil, nil
+		})
+	}
+	rc := NewResourceController(client, nil)
+	rc.fetchPodMetricsRaw = func(context.Context) ([]byte, error) { return []byte(`{"items":[]}`), nil }
+	rc.fetchNodeMetricsRaw = func(context.Context) ([]byte, error) {
+		return []byte(`{"items":[{"metadata":{"name":"small-node"},"usage":{"cpu":"900m","memory":"7800Mi"}}]}`), nil
+	}
+	rc.nodePressure["small-node"] = &nodePressure{since: time.Now().Add(-nodePressureFor), lastSeen: time.Now()}
+
+	rc.tick(context.Background())
+	failing = false
+	rc.tick(context.Background())
+
+	require.Len(t, storedAlerts(t, client), 1)
+	entries, err := rc.readLogEntries(context.Background())
+	require.NoError(t, err)
+	var pressure int
+	for _, e := range entries {
+		if strings.Contains(e.Action, "node memory pressure") {
+			pressure++
+		}
+	}
+	assert.Equal(t, 1, pressure)
+}
+
+// Preserve recommendations when tuning inputs are unavailable because
+// detectAndRecommend clears an App's recommendation once its recorded changes
+// age out.
+func TestTickLeavesRecommendationsAloneWhenTuningCannotRead(t *testing.T) {
+	client := fake.NewClientset()
+	client.PrependReactor("list", "statefulsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("the API server did not answer")
+	})
+	rc := NewResourceController(client, crfake.NewClientBuilder().WithScheme(testScheme()).Build())
+	rc.fetchNodeMetricsRaw = func(context.Context) ([]byte, error) { return nil, errors.New("no metrics") }
+	old := time.Now().Add(-stabilityWindow - time.Minute)
+	rc.changeTimestamps["shop/web"] = []time.Time{old}
+
+	rc.tick(context.Background())
+
+	assert.Equal(t, []time.Time{old}, rc.changeTimestamps["shop/web"], "detectAndRecommend did not run")
+}
+
+func TestTickLeavesRecommendationsAloneWithoutPodMetrics(t *testing.T) {
+	rc := NewResourceController(fake.NewClientset(), crfake.NewClientBuilder().WithScheme(testScheme()).Build())
+	rc.fetchNodeMetricsRaw = func(context.Context) ([]byte, error) { return nil, errors.New("no metrics") }
+	rc.fetchPodMetricsRaw = func(context.Context) ([]byte, error) { return nil, errors.New("metrics-server unavailable") }
+	old := time.Now().Add(-stabilityWindow - time.Minute)
+	rc.changeTimestamps["shop/web"] = []time.Time{old}
+
+	rc.tick(context.Background())
+
+	assert.Equal(t, []time.Time{old}, rc.changeTimestamps["shop/web"], "detectAndRecommend did not run")
+}
+
+// A mode that cannot be read must not let the controller resize workloads on
+// a cluster that may be in expert mode.
+func TestGetModeReportsOnlyWhenTheModeCannotBeRead(t *testing.T) {
+	assert.Equal(t, modeAuto, NewResourceController(fake.NewClientset(), nil).getMode(context.Background()), "no ConfigMap means the default")
+
+	client := fake.NewClientset()
+	client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("the API server did not answer")
+	})
+	assert.Equal(t, modeExpert, NewResourceController(client, nil).getMode(context.Background()))
 }

@@ -1,7 +1,10 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -12,6 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -239,4 +244,142 @@ func TestDashboard_LeavesOutWhatTheClusterDoesNotRun(t *testing.T) {
 		assert.NotContains(t, names, absent)
 	}
 	assert.Contains(t, names, "Traefik")
+}
+
+func memoryNode(name, capacity string) *corev1.Node {
+	return &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status: corev1.NodeStatus{
+			Capacity:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(capacity)},
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+}
+
+func nodeMetricsPayload(t *testing.T, usage map[string]string) func(context.Context) ([]byte, error) {
+	t.Helper()
+	items := []map[string]any{}
+	for name, mem := range usage {
+		items = append(items, map[string]any{
+			"metadata": map[string]any{"name": name},
+			"usage":    map[string]string{"cpu": "250m", "memory": mem},
+		})
+	}
+	raw, err := json.Marshal(map[string]any{"items": items})
+	require.NoError(t, err)
+	return func(context.Context) ([]byte, error) { return raw, nil }
+}
+
+func dashboardNodes(t *testing.T, h *Dashboard) map[string]dashboardNode {
+	t.Helper()
+	w := httptest.NewRecorder()
+	h.Status(w, httptest.NewRequest("GET", "/api/v1/dashboard", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp dashboardResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	byName := map[string]dashboardNode{}
+	for _, n := range resp.Nodes {
+		byName[n.Name] = n
+	}
+	return byName
+}
+
+func TestDashboard_FlagsNodesLowOnMemory(t *testing.T) {
+	h := &Dashboard{
+		Client: fake.NewClientset(memoryNode("short", "7938048Ki"), memoryNode("roomy", "7938048Ki")),
+		FetchNodeMetricsRaw: nodeMetricsPayload(t, map[string]string{
+			"short": "7589888Ki", // 348160Ki available, 4%
+			"roomy": "5735648Ki", // 2202400Ki available, 27%
+		}),
+	}
+
+	nodes := dashboardNodes(t, h)
+
+	require.NotNil(t, nodes["short"].MemoryAvailablePercent)
+	assert.Equal(t, 4, *nodes["short"].MemoryAvailablePercent)
+	assert.True(t, nodes["short"].MemoryLow)
+	assert.Equal(t, "7589888Ki", nodes["short"].MemoryUsage)
+
+	require.NotNil(t, nodes["roomy"].MemoryAvailablePercent)
+	assert.Equal(t, 27, *nodes["roomy"].MemoryAvailablePercent)
+	assert.False(t, nodes["roomy"].MemoryLow)
+}
+
+func TestDashboard_LeavesMemoryHeadroomOutWithoutMetrics(t *testing.T) {
+	h := &Dashboard{
+		Client: fake.NewClientset(memoryNode("node-1", "8Gi")),
+		FetchNodeMetricsRaw: func(context.Context) ([]byte, error) {
+			return nil, errors.New("the server could not find the requested resource")
+		},
+	}
+
+	nodes := dashboardNodes(t, h)
+
+	assert.Nil(t, nodes["node-1"].MemoryAvailablePercent)
+	assert.False(t, nodes["node-1"].MemoryLow)
+	assert.Equal(t, "n/a", nodes["node-1"].MemoryUsage)
+}
+
+func TestDashboard_LeavesMemoryHeadroomOutWithoutCapacity(t *testing.T) {
+	node := memoryNode("node-1", "8Gi")
+	node.Status.Capacity = nil
+	h := &Dashboard{
+		Client:              fake.NewClientset(node),
+		FetchNodeMetricsRaw: nodeMetricsPayload(t, map[string]string{"node-1": "7Gi"}),
+	}
+
+	nodes := dashboardNodes(t, h)
+
+	assert.Nil(t, nodes["node-1"].MemoryAvailablePercent)
+	assert.False(t, nodes["node-1"].MemoryLow)
+}
+
+func TestDashboard_MemoryHeadroomJSONNames(t *testing.T) {
+	pct := 4
+	raw, err := json.Marshal(dashboardNode{Name: "n", MemoryAvailablePercent: &pct, MemoryLow: true})
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"memory_available_percent":4`)
+	assert.Contains(t, string(raw), `"memory_low":true`)
+
+	raw, err = json.Marshal(dashboardNode{Name: "n"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "memory_available_percent")
+}
+
+func dashboardComponents(t *testing.T, h *Dashboard) map[string]componentStatus {
+	t.Helper()
+	w := httptest.NewRecorder()
+	h.Status(w, httptest.NewRequest("GET", "/api/v1/dashboard", nil))
+	require.Equal(t, http.StatusOK, w.Code)
+	var resp dashboardResponse
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+	byName := map[string]componentStatus{}
+	for _, c := range resp.Components {
+		byName[c.Name] = c
+	}
+	return byName
+}
+
+// TestDashboard_TellsAReadFailureFromAMissingComponent covers a memory-stall
+// regression where every check timed out and the dashboard reported each
+// component as "not found".
+func TestDashboard_TellsAReadFailureFromAMissingComponent(t *testing.T) {
+	client := fake.NewClientset()
+	client.PrependReactor("get", "deployments", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "dex" {
+			return true, nil, fmt.Errorf("get dex: %w", context.DeadlineExceeded)
+		}
+		return false, nil, nil
+	})
+	client.PrependReactor("get", "statefulsets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("etcdserver: leader changed")
+	})
+
+	components := dashboardComponents(t, &Dashboard{Client: client})
+
+	assert.Equal(t, "could not be read: the API server did not answer in time", components["Dex"].Message)
+	assert.False(t, components["Dex"].Healthy)
+	assert.Equal(t, "could not be read: etcdserver: leader changed", components["Loki"].Message)
+	assert.Equal(t, "not found", components["Traefik"].Message)
+	assert.Equal(t, "not found", components["Promtail"].Message)
 }
