@@ -389,10 +389,17 @@ func (rc *ResourceController) refreshOOMCap(nodes []corev1.Node) {
 	rc.oomCapBytes = cap
 }
 
+// getMode returns the cluster's tuning mode. A missing ConfigMap or an unknown
+// value means auto. Other read errors return expert to prevent workload tuning
+// while the mode is unknown.
 func (rc *ResourceController) getMode(ctx context.Context) string {
 	cm, err := rc.client.CoreV1().ConfigMaps(modeConfigMapNamespace).Get(ctx, modeConfigMapName, metav1.GetOptions{})
-	if err != nil {
+	if errors.IsNotFound(err) {
 		return modeAuto
+	}
+	if err != nil {
+		log.Printf("resource controller: failed to read the tuning mode. Workload tuning is skipped this tick: %v", err)
+		return modeExpert
 	}
 	mode, ok := cm.Data["mode"]
 	if !ok || (mode != modeAuto && mode != modeExpert) {

@@ -2616,3 +2616,15 @@ func TestTickLeavesRecommendationsAloneWithoutPodMetrics(t *testing.T) {
 
 	assert.Equal(t, []time.Time{old}, rc.changeTimestamps["shop/web"], "detectAndRecommend did not run")
 }
+
+// A mode that cannot be read must not let the controller resize workloads on
+// a cluster that may be in expert mode.
+func TestGetModeReportsOnlyWhenTheModeCannotBeRead(t *testing.T) {
+	assert.Equal(t, modeAuto, NewResourceController(fake.NewClientset(), nil).getMode(context.Background()), "no ConfigMap means the default")
+
+	client := fake.NewClientset()
+	client.PrependReactor("get", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("the API server did not answer")
+	})
+	assert.Equal(t, modeExpert, NewResourceController(client, nil).getMode(context.Background()))
+}

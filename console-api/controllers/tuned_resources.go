@@ -152,11 +152,19 @@ func quotaAllows(ctx context.Context, reader client.Reader, namespace string, li
 	return fits
 }
 
+// expertMode reports whether the cluster is in expert mode. A missing mode
+// ConfigMap means auto. Other read errors count as expert to preserve live
+// resources while the mode is unknown.
 func expertMode(ctx context.Context, c client.Reader) bool {
 	var cm corev1.ConfigMap
 	key := types.NamespacedName{Namespace: resourcebounds.ModeConfigMapNamespace, Name: resourcebounds.ModeConfigMapName}
-	if err := c.Get(ctx, key, &cm); err != nil {
+	err := c.Get(ctx, key, &cm)
+	if errors.IsNotFound(err) {
 		return false
+	}
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Failed to read the tuning mode. Keeping the live size")
+		return true
 	}
 	return cm.Data["mode"] == resourcebounds.ModeExpert
 }
