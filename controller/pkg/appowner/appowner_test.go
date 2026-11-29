@@ -141,3 +141,24 @@ func TestTakeScansPastItsOwnReference(t *testing.T) {
 		assert.Equal(t, order, out)
 	}
 }
+
+func TestOwnedByAnotherApp(t *testing.T) {
+	app := func(uid string) metav1.OwnerReference {
+		return metav1.OwnerReference{APIVersion: "kipper.run/v1alpha1", Kind: "App", Name: "docs", UID: types.UID(uid)}
+	}
+	sealed := metav1.OwnerReference{APIVersion: "bitnami.com/v1alpha1", Kind: "SealedSecret", Name: "docs-basic-auth", UID: "uid-sealed"}
+	for name, tc := range map[string]struct {
+		refs []metav1.OwnerReference
+		want bool
+	}{
+		"unowned":                 {nil, false},
+		"this app":                {[]metav1.OwnerReference{app("uid-1")}, false},
+		"an earlier app":          {[]metav1.OwnerReference{app("uid-0")}, true},
+		"another controller":      {[]metav1.OwnerReference{sealed}, false},
+		"another controller, too": {[]metav1.OwnerReference{sealed, app("uid-0")}, true},
+	} {
+		if got := OwnedByAnotherApp(tc.refs, "uid-1"); got != tc.want {
+			t.Errorf("%s: OwnedByAnotherApp = %v, want %v", name, got, tc.want)
+		}
+	}
+}

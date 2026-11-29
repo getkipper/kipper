@@ -911,6 +911,32 @@ For `kipper.run`, use the cluster's domain (such as `lab.kipper.run`) or a name 
 | `--project` | all | Project name |
 | `--environment` | all | Target environment |
 
+## kip app route basic-auth {#kip-app-route-basic-auth}
+
+Lists, adds or removes the users that can sign in to an app's route with HTTP basic auth.
+
+```bash
+kip app route basic-auth list docs
+kip app route basic-auth add docs ana
+kip app route basic-auth remove docs ana
+kip app route basic-auth remove docs --all --yes
+```
+
+`list` shows whether basic auth is on and names its users.
+
+`add` adds a user, or changes the password of an existing one, and turns basic auth on. The app needs a route. Add one first with `kip app route set`. A new route is public until the first user is added, so for an app that must never be public, set `basicAuth: true` in its `kipper.yaml` route and the route starts locked. You enter the password twice at a hidden prompt. bcrypt accepts at most 72 bytes. Without a terminal, the first line of standard input is the password, so `printf '%s\n' "$PASSWORD" | kip app route basic-auth add docs ana` works in scripts. After saving, `add` lists every user the route accepts.
+
+`remove` with a username removes that user. Basic auth stays on, so after the last user is removed the route refuses every visitor until a user is added. `remove --all` turns basic auth off and deletes every user, which makes the route public. While basic auth is on, it asks for confirmation first and needs `--yes` without an interactive terminal. If basic auth is turned on while `remove --all` runs without confirmation, the command changes nothing. Users added during removal are kept, and the command reports that they were kept.
+
+The commands read and write the app's `{app}-basic-auth` Secret, so they need access to Secrets in the app's namespace. The app owns the Secret Kipper writes, so deleting the app deletes its users, and an app created again under the same name starts without them. A Secret written by hand, or managed by another controller such as Sealed Secrets, keeps its own owners. When another controller manages the Secret, change the users at its source because that controller overwrites edits made here with its own copy. A Kipper-labeled users Secret left unowned by an app deleted before App ownership was introduced is adopted by a new app with the same name. To start such an app without those users, create it without a route, run `kip app route basic-auth remove <app> --all`, then add the route and its users. `add` and `remove` reject a Secret in another format, such as type `kubernetes.io/basic-auth` or one with keys besides `users`, and `list` identifies the unsupported format. `remove --all` deletes it so `add` can start over.
+
+| Flag | Command | Description |
+|---|---|---|
+| `--all` | `remove` | Turn basic auth off and delete every user |
+| `--yes`, `-y` | `remove` | Turn basic auth off without asking |
+| `--project` | all | Project name |
+| `--environment` | all | Target environment |
+
 ## kip app scale {#kip-app-scale}
 
 Sets the replica count for a deployed application. Give the count as the second argument or with `--replicas`. A count is required to prevent accidental scaling to zero.

@@ -2,10 +2,10 @@ package handlers
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -13,8 +13,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/getkipper/kipper/controller/pkg/appowner"
+	"github.com/getkipper/kipper/controller/pkg/basicauth"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 )
@@ -28,6 +33,7 @@ type BasicAuth struct {
 type basicAuthResponse struct {
 	Enabled bool     `json:"enabled"`
 	Users   []string `json:"users"`
+	Problem string   `json:"problem,omitempty"`
 }
 
 type basicAuthRequest struct {
@@ -46,18 +52,27 @@ func (ba *BasicAuth) Get(w http.ResponseWriter, r *http.Request) {
 
 	var appCR kipperv1.App
 	if err := ba.CRClient.Get(ctx, crclient.ObjectKey{Namespace: project, Name: app}, &appCR); err != nil {
-		respondJSON(w, http.StatusOK, basicAuthResponse{Users: []string{}})
+		if errors.IsNotFound(err) {
+			respondJSON(w, http.StatusOK, basicAuthResponse{Users: []string{}})
+			return
+		}
+		respondError(w, http.StatusInternalServerError, "failed to read the app")
 		return
 	}
 
 	enabled := appCR.Spec.Route != nil && appCR.Spec.Route.BasicAuth
 
-	users := parseHtpasswdUsernames(ctx, ba.Client, project, app)
+	users, problem, err := parseHtpasswdUsernames(ctx, ba.Client, project, app)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to read the basic auth users")
+		return
+	}
 
-	respondJSON(w, http.StatusOK, basicAuthResponse{Enabled: enabled, Users: users})
+	respondJSON(w, http.StatusOK, basicAuthResponse{Enabled: enabled, Users: users, Problem: problem})
 }
 
-// Set adds or updates a basic auth user.
+// Set saves a basic auth user with a bcrypt password hash, then enables basic
+// auth. If enabling fails, the user remains saved and the response reports it.
 // PUT /api/v1/projects/{name}/apps/{app}/basic-auth
 func (ba *BasicAuth) Set(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "name")
@@ -72,9 +87,42 @@ func (ba *BasicAuth) Set(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "username and password are required")
 		return
 	}
+	if err := basicauth.ValidateUsername(req.Username); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := basicauth.ValidatePassword(req.Password); err != nil {
+		respondError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+
+	var appCR kipperv1.App
+	if err := ba.CRClient.Get(ctx, crclient.ObjectKey{Namespace: project, Name: app}, &appCR); err != nil {
+		if errors.IsNotFound(err) {
+			respondError(w, http.StatusNotFound, "app not found")
+			return
+		}
+		respondError(w, http.StatusInternalServerError, "failed to read the app")
+		return
+	}
+	if appCR.Spec.Route == nil {
+		respondError(w, http.StatusConflict, fmt.Sprintf("app %q has no route to protect. Add one first", app))
+		return
+	}
+	if appCR.DeletionTimestamp != nil {
+		respondError(w, http.StatusConflict, fmt.Sprintf("app %q is being deleted", app))
+		return
+	}
+	// App ownership lets garbage collection delete these users with the App,
+	// so a replacement App with the same name starts without them.
+	var owners []metav1.OwnerReference
+	owner := appowner.Reference(kipperv1.GroupVersion.String(), app, appCR.UID)
+	if appCR.UID != "" {
+		owners = []metav1.OwnerReference{owner}
+	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
@@ -82,9 +130,7 @@ func (ba *BasicAuth) Set(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	htpasswdLine := fmt.Sprintf("%s:%s", req.Username, string(hash))
-
-	secretName := app + "-basic-auth"
+	secretName := basicauth.SecretName(app)
 	secret, err := ba.Client.CoreV1().Secrets(project).Get(ctx, secretName, metav1.GetOptions{})
 	switch {
 	case errors.IsNotFound(err):
@@ -96,9 +142,10 @@ func (ba *BasicAuth) Set(w http.ResponseWriter, r *http.Request) {
 					"app":                          app,
 					"app.kubernetes.io/managed-by": "kipper",
 				},
+				OwnerReferences: owners,
 			},
 			Data: map[string][]byte{
-				"users": []byte(htpasswdLine + "\n"),
+				basicauth.UsersKey: []byte(req.Username + ":" + string(hash) + "\n"),
 			},
 		}
 		if _, err := ba.Client.CoreV1().Secrets(project).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
@@ -109,31 +156,70 @@ func (ba *BasicAuth) Set(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusInternalServerError, "failed to read basic auth secret")
 		return
 	default:
-		existing := string(secret.Data["users"])
-		updated := updateHtpasswd(existing, req.Username, htpasswdLine)
-		secret.Data["users"] = []byte(updated)
+		current, err := basicauth.Htpasswd(secret)
+		if err != nil {
+			respondError(w, http.StatusConflict, err.Error())
+			return
+		}
+		// Require Kipper labels for adoption, as the reconciler does, to preserve
+		// ownership of manually created Secrets and those managed by other controllers.
+		switch {
+		case appowner.OwnedByAnotherApp(secret.OwnerReferences, appCR.UID):
+			respondError(w, http.StatusConflict, fmt.Sprintf("secret %s is owned by another app, usually an earlier app with this name that is being deleted. Try again once it is gone", secret.Name))
+			return
+		case owners != nil && secret.Labels["app"] == app && secret.Labels["app.kubernetes.io/managed-by"] == "kipper":
+			if refs, ok := appowner.Take(secret.OwnerReferences, owner); ok {
+				secret.OwnerReferences = refs
+			}
+		}
+		updated, _ := basicauth.Put(current, req.Username, string(hash))
+		if secret.Data == nil {
+			secret.Data = map[string][]byte{}
+		}
+		secret.Data[basicauth.UsersKey] = []byte(updated)
 		if _, err := ba.Client.CoreV1().Secrets(project).Update(ctx, secret, metav1.UpdateOptions{}); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to update basic auth secret")
 			return
 		}
 	}
 
-	// Enable BasicAuth on the App CR
-	var appCR kipperv1.App
-	if err := ba.CRClient.Get(ctx, crclient.ObjectKey{Namespace: project, Name: app}, &appCR); err == nil {
+	uid := appCR.UID
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var appCR kipperv1.App
+		if err := ba.CRClient.Get(ctx, crclient.ObjectKey{Namespace: project, Name: app}, &appCR); err != nil {
+			return err
+		}
+		if appCR.UID != uid {
+			return errAppCreatedAgain
+		}
 		if appCR.Spec.Route == nil {
-			appCR.Spec.Route = &kipperv1.AppRoute{}
+			return fmt.Errorf("app %q has no route", app)
 		}
-		if !appCR.Spec.Route.BasicAuth {
-			appCR.Spec.Route.BasicAuth = true
-			_ = ba.CRClient.Update(ctx, &appCR)
+		if appCR.Spec.Route.BasicAuth {
+			return nil
 		}
+		appCR.Spec.Route.BasicAuth = true
+		return ba.CRClient.Update(ctx, &appCR)
+	})
+	if stderrors.Is(err, errAppCreatedAgain) {
+		respondError(w, http.StatusConflict, "the app was deleted and created again while the user was being saved, so basic auth was not turned on. Add the user again")
+		return
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "the user is saved, but turning basic auth on failed. Try again")
+		return
 	}
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "saved", "username": req.Username})
 }
 
-// Delete removes basic auth entirely (Secret + flag).
+// errAppCreatedAgain reports that the App was deleted and created again during
+// Set or Delete, so the request leaves the replacement App unchanged.
+var errAppCreatedAgain = stderrors.New("app was created again")
+
+// Delete turns basic auth off, then deletes the previously read users Secret.
+// A replacement Secret or changes to its type or data prevent deletion and are
+// reported. Metadata-only changes are retried. Failures report the resulting state.
 // DELETE /api/v1/projects/{name}/apps/{app}/basic-auth
 func (ba *BasicAuth) Delete(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "name")
@@ -142,21 +228,63 @@ func (ba *BasicAuth) Delete(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	secretName := app + "-basic-auth"
-	_ = ba.Client.CoreV1().Secrets(project).Delete(ctx, secretName, metav1.DeleteOptions{})
+	secrets := ba.Client.CoreV1().Secrets(project)
+	stored, err := secrets.Get(ctx, basicauth.SecretName(app), metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+		stored = nil
+	case err != nil:
+		respondError(w, http.StatusInternalServerError, "failed to read the basic auth users. Nothing was changed")
+		return
+	}
 
-	var appCR kipperv1.App
-	if err := ba.CRClient.Get(ctx, crclient.ObjectKey{Namespace: project, Name: app}, &appCR); err == nil {
-		if appCR.Spec.Route != nil && appCR.Spec.Route.BasicAuth {
-			appCR.Spec.Route.BasicAuth = false
-			_ = ba.CRClient.Update(ctx, &appCR)
+	// Pin the first App UID so retries preserve a replacement App with the same name.
+	var uid types.UID
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var appCR kipperv1.App
+		if err := ba.CRClient.Get(ctx, crclient.ObjectKey{Namespace: project, Name: app}, &appCR); err != nil {
+			return crclient.IgnoreNotFound(err)
 		}
+		if uid == "" {
+			uid = appCR.UID
+		} else if appCR.UID != uid {
+			return errAppCreatedAgain
+		}
+		if appCR.Spec.Route == nil || !appCR.Spec.Route.BasicAuth {
+			return nil
+		}
+		appCR.Spec.Route.BasicAuth = false
+		return ba.CRClient.Update(ctx, &appCR)
+	})
+	if stderrors.Is(err, errAppCreatedAgain) {
+		respondError(w, http.StatusConflict, "the app was deleted and created again while basic auth was being turned off, so nothing was changed. Reload to see it")
+		return
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to turn basic auth off. Nothing was changed")
+		return
+	}
+	if stored == nil {
+		// A Secret created after the read belongs to a concurrent add.
+		respondJSON(w, http.StatusOK, map[string]string{"status": "removed"})
+		return
+	}
+	err = basicauth.DeleteIfUnchanged(ctx, secrets, stored)
+	switch {
+	case errors.IsConflict(err):
+		respondError(w, http.StatusConflict, "basic auth is off, but its users changed while it was being turned off, so they were kept. Reload to see them")
+		return
+	case err != nil && !errors.IsNotFound(err):
+		respondError(w, http.StatusInternalServerError, "basic auth is off, but its stored users could not be deleted. They can sign in again when basic auth is turned on")
+		return
 	}
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "removed"})
 }
 
-// DeleteUser removes a single user from basic auth.
+// DeleteUser removes a single user and preserves the current basic auth setting.
+// If basic auth is on, removing the last user locks the route until a user is
+// added. Delete turns basic auth off and makes the route public.
 // DELETE /api/v1/projects/{name}/apps/{app}/basic-auth/{username}
 func (ba *BasicAuth) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "name")
@@ -166,83 +294,66 @@ func (ba *BasicAuth) DeleteUser(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	secretName := app + "-basic-auth"
+	secretName := basicauth.SecretName(app)
 	secret, err := ba.Client.CoreV1().Secrets(project).Get(ctx, secretName, metav1.GetOptions{})
-	if err != nil {
+	switch {
+	case errors.IsNotFound(err):
 		respondError(w, http.StatusNotFound, "no basic auth configured")
+		return
+	case err != nil:
+		respondError(w, http.StatusInternalServerError, "failed to read the basic auth users")
 		return
 	}
 
-	existing := string(secret.Data["users"])
-	var lines []string
-	for _, line := range strings.Split(existing, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) == 2 && parts[0] == username {
-			continue
-		}
-		lines = append(lines, line)
+	current, err := basicauth.Htpasswd(secret)
+	if err != nil {
+		respondError(w, http.StatusConflict, err.Error())
+		return
 	}
-
-	if len(lines) == 0 {
-		// Last user removed, disable basic auth entirely
-		_ = ba.Client.CoreV1().Secrets(project).Delete(ctx, secretName, metav1.DeleteOptions{})
-		var appCR kipperv1.App
-		if err := ba.CRClient.Get(ctx, crclient.ObjectKey{Namespace: project, Name: app}, &appCR); err == nil {
-			if appCR.Spec.Route != nil {
-				appCR.Spec.Route.BasicAuth = false
-				_ = ba.CRClient.Update(ctx, &appCR)
-			}
+	remaining, found := basicauth.Remove(current, username)
+	if !found {
+		respondError(w, http.StatusNotFound, "no such user")
+		return
+	}
+	if remaining == "" {
+		rv := secret.ResourceVersion
+		err = ba.Client.CoreV1().Secrets(project).Delete(ctx, secretName, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &rv}})
+		if errors.IsNotFound(err) {
+			err = nil
 		}
 	} else {
-		secret.Data["users"] = []byte(strings.Join(lines, "\n") + "\n")
-		_, _ = ba.Client.CoreV1().Secrets(project).Update(ctx, secret, metav1.UpdateOptions{})
+		secret.Data[basicauth.UsersKey] = []byte(remaining)
+		_, err = ba.Client.CoreV1().Secrets(project).Update(ctx, secret, metav1.UpdateOptions{})
+	}
+	switch {
+	case errors.IsConflict(err):
+		respondError(w, http.StatusConflict, "the users changed while removing this one. Reload and try again")
+		return
+	case err != nil:
+		respondError(w, http.StatusInternalServerError, "failed to update basic auth users")
+		return
 	}
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "removed", "username": username})
 }
 
-func parseHtpasswdUsernames(ctx context.Context, client kubernetes.Interface, namespace, app string) []string {
-	secret, err := client.CoreV1().Secrets(namespace).Get(ctx, app+"-basic-auth", metav1.GetOptions{})
+// parseHtpasswdUsernames returns stored usernames, or an empty list and a
+// problem message for an unsupported Secret format. A missing Secret returns
+// an empty list. Other read failures return an error.
+func parseHtpasswdUsernames(ctx context.Context, client kubernetes.Interface, namespace, app string) ([]string, string, error) {
+	secret, err := client.CoreV1().Secrets(namespace).Get(ctx, basicauth.SecretName(app), metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+		return []string{}, "", nil
+	case err != nil:
+		return nil, "", err
+	}
+	htpasswd, err := basicauth.Htpasswd(secret)
 	if err != nil {
-		return []string{}
+		return []string{}, err.Error(), nil //nolint:nilerr // Unsupported Secret formats are reported in the response.
 	}
-
-	var users []string
-	for _, line := range strings.Split(string(secret.Data["users"]), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) == 2 {
-			users = append(users, parts[0])
-		}
+	if users := basicauth.Usernames(htpasswd); users != nil {
+		return users, "", nil
 	}
-	return users
-}
-
-func updateHtpasswd(existing, username, newLine string) string {
-	var lines []string
-	replaced := false
-	for _, line := range strings.Split(existing, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		parts := strings.SplitN(line, ":", 2)
-		if len(parts) == 2 && parts[0] == username {
-			lines = append(lines, newLine)
-			replaced = true
-		} else {
-			lines = append(lines, line)
-		}
-	}
-	if !replaced {
-		lines = append(lines, newLine)
-	}
-	return strings.Join(lines, "\n") + "\n"
+	return []string{}, "", nil
 }
