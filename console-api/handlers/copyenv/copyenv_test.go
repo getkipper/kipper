@@ -326,6 +326,99 @@ func TestCopier_SecretFiltering(t *testing.T) {
 			},
 			copied: false,
 		},
+		{
+			name: "unowned basic-auth users of a copied app are copied",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web-basic-auth",
+					Namespace: "demo-test",
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: true,
+		},
+		{
+			name: "basic-auth users without an app label are skipped when their app no longer exists in the source",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "gone-basic-auth",
+					Namespace: "demo-test",
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "kipper"},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: false,
+		},
+		{
+			name: "users named for an app called web-basic-auth are skipped when only web is copied",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web-basic-auth-basic-auth",
+					Namespace: "demo-test",
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: false,
+		},
+		{
+			name: "basic-auth users with an additional App owner are skipped because the route rejects them",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web-basic-auth",
+					Namespace: "demo-test",
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+					OwnerReferences: []metav1.OwnerReference{
+						{APIVersion: "kipper.run/v1alpha1", Kind: "App", Name: "web", UID: "abc", Controller: ptrBool(true)},
+						{APIVersion: "kipper.run/v1alpha1", Kind: "App", Name: "api", UID: "uid-api"},
+					},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: false,
+		},
+		{
+			name: "basic-auth users controlled by a SealedSecret are skipped",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "web-basic-auth",
+					Namespace: "demo-test",
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+					OwnerReferences: []metav1.OwnerReference{
+						{APIVersion: "bitnami.com/v1alpha1", Kind: "SealedSecret", Name: "web-basic-auth", UID: "uid-sealed", Controller: ptrBool(true)},
+					},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: false,
+		},
+		{
+			name: "unowned basic-auth users being deleted are skipped",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "web-basic-auth",
+					Namespace:         "demo-test",
+					Labels:            map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "web"},
+					DeletionTimestamp: &metav1.Time{Time: time.Unix(1700000000, 0)},
+					Finalizers:        []string{"example.com/hold"},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: false,
+		},
+		{
+			name: "basic-auth users are skipped when their app no longer exists in the source",
+			secret: &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "gone-basic-auth",
+					Namespace: "demo-test",
+					Labels:    map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": "gone"},
+				},
+				Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
+			},
+			copied: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -778,6 +871,23 @@ func TestCopier_LeavesUsersOfAnAppTheCopyDidNotCreate(t *testing.T) {
 	assert.True(t, errors.IsNotFound(err), "the users of web do not reach an app with that name the copy did not create")
 }
 
+func TestCopier_LeavesUnownedUsersOfAnAppTheCopyDidNotCreate(t *testing.T) {
+	ctx := context.Background()
+	unowned := usersSecret("uid-a")
+	unowned.OwnerReferences = nil
+	client := fake.NewClientset(unowned)
+	web := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "uid-a"}, Spec: kipperv1.AppSpec{Image: "web:1", Port: 80}}
+	existing := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-prod", UID: "uid-existing"}, Spec: kipperv1.AppSpec{Image: "other:1", Port: 80}}
+	crClient := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(web, existing).WithInterceptorFuncs(assignTargetUIDs).Build()
+	c := &Copier{CRClient: crClient, Client: client}
+
+	_, err := c.Run(ctx, Options{Source: "demo-test", Target: "demo-prod", TargetEnv: "prod", ClusterDomain: "example.com"})
+
+	require.NoError(t, err)
+	_, err = client.CoreV1().Secrets("demo-prod").Get(ctx, "web-basic-auth", metav1.GetOptions{})
+	assert.True(t, errors.IsNotFound(err), "Unowned users must not be copied to an existing target app with the same name.")
+}
+
 func TestCopier_LeavesUsersWhenTheTargetAppHasNoUID(t *testing.T) {
 	ctx := context.Background()
 	client := fake.NewClientset(usersSecret("uid-a"))
@@ -791,7 +901,7 @@ func TestCopier_LeavesUsersWhenTheTargetAppHasNoUID(t *testing.T) {
 	assert.True(t, errors.IsNotFound(err), "users are never copied without an owner to hold them")
 }
 
-func TestCopier_GivesTheTargetAppOnlyUsersCarryingItsAppLabel(t *testing.T) {
+func TestCopier_CopiedUsersWithoutTheAppLabelBelongToTheTargetApp(t *testing.T) {
 	ctx := context.Background()
 	handLabeled := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "web-basic-auth", Namespace: "demo-test", Labels: map[string]string{"app.kubernetes.io/managed-by": "kipper"}},
@@ -806,5 +916,6 @@ func TestCopier_GivesTheTargetAppOnlyUsersCarryingItsAppLabel(t *testing.T) {
 	require.NoError(t, err)
 	copied, err := client.CoreV1().Secrets("demo-prod").Get(ctx, "web-basic-auth", metav1.GetOptions{})
 	require.NoError(t, err)
-	assert.Empty(t, copied.OwnerReferences, "a Secret without the app label is copied as it is, like on main")
+	require.Len(t, copied.OwnerReferences, 1, "The copied App must own its users Secret to prevent a replacement App in the target from using those credentials.")
+	assert.Equal(t, types.UID("uid-target-web"), copied.OwnerReferences[0].UID)
 }

@@ -2348,18 +2348,21 @@ func TestProjectsHandler_CopyPreviewListsTheBasicAuthUsersTheCopyCarries(t *test
 	web := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo-test", UID: "uid-web"}, Spec: kipperv1.AppSpec{Image: "nginx:1.27", Port: 80}}
 	api := &kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "demo-test", UID: "uid-api"}, Spec: kipperv1.AppSpec{Image: "api:v1", Port: 80}}
 	users := func(app, uid string) *corev1.Secret {
-		return &corev1.Secret{
+		s := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: app + "-basic-auth", Namespace: "demo-test",
 				Labels: map[string]string{"app.kubernetes.io/managed-by": "kipper", "app": app},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: "kipper.run/v1alpha1", Kind: "App", Name: app, UID: types.UID(uid), Controller: ptr.To(true),
-				}},
 			},
 			Data: map[string][]byte{"users": []byte("ana:hash-a\n")},
 		}
+		if uid != "" {
+			s.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: "kipper.run/v1alpha1", Kind: "App", Name: app, UID: types.UID(uid), Controller: ptr.To(true),
+			}}
+		}
+		return s
 	}
-	client := fake.NewClientset(users("web", "uid-web"), users("api", "uid-earlier"), newKipperNamespace("demo-test", "demo", "test", "0"))
+	client := fake.NewClientset(users("web", "uid-web"), users("api", "uid-earlier"), users("gone", ""), newKipperNamespace("demo-test", "demo", "test", "0"))
 	handler := &Projects{Client: client, CRClient: crClientOwning(t, client, web, api), Domain: "example.com"}
 	r := chi.NewRouter()
 	r.Get("/api/v1/projects/{name}/copy-preview", handler.CopyPreview)
@@ -2374,5 +2377,5 @@ func TestProjectsHandler_CopyPreviewListsTheBasicAuthUsersTheCopyCarries(t *test
 	for _, s := range resp.Secrets {
 		names = append(names, s.Name)
 	}
-	assert.Equal(t, []string{"web-basic-auth"}, names, "the current app's users travel, an earlier app's stay behind")
+	assert.Equal(t, []string{"web-basic-auth"}, names, "Only the current app's users are copied. Users of an earlier app or a deleted app stay in the source.")
 }

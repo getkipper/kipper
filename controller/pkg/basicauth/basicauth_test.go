@@ -70,6 +70,19 @@ func TestSecretName(t *testing.T) {
 	assert.Equal(t, "docs-basic-auth", SecretName("docs"))
 }
 
+func TestAppNameReadsTheAppFromAUsersSecretName(t *testing.T) {
+	for secret, want := range map[string]string{"docs-basic-auth": "docs", "docs-basic-auth-basic-auth": "docs-basic-auth"} {
+		got, ok := AppName(secret)
+		assert.True(t, ok, secret)
+		assert.Equal(t, want, got, secret)
+	}
+	for _, secret := range []string{"-basic-auth", "docs", "docs-basic-auth-locked"} {
+		got, ok := AppName(secret)
+		assert.False(t, ok, secret)
+		assert.Empty(t, got, secret)
+	}
+}
+
 func TestPutCollapsesDuplicateEntriesSoNoOldHashSurvives(t *testing.T) {
 	got, replaced := Put("ana:old-1\nben:hash-b\nana:old-2\n", "ana", "new")
 	assert.Equal(t, "ana:new\nben:hash-b\n", got)
