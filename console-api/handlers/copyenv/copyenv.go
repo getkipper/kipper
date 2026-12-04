@@ -557,9 +557,9 @@ func (c *Copier) copyJobs(ctx context.Context, opts Options) (int, []string, err
 // App bindings are regenerated against the new service, and workload
 // reconcilers stage system-managed registry pull Secrets on demand. These
 // Secrets are skipped, along with controller-owned Secrets recreated from
-// their specs. Basic-auth users owned by a source App in copiedApps are an
-// exception because the App spec contains no basic-auth credentials. Matching
-// app labels let the target App own the copied users.
+// their specs. Basic-auth users of an App in copiedApps are an exception
+// because the App spec contains no basic-auth credentials. Each copied users
+// Secret belongs to the target App so it is garbage-collected with that App.
 func (c *Copier) copySecrets(ctx context.Context, opts Options, copiedApps map[string]copiedApp) (int, []string, error) {
 	list, err := c.Client.CoreV1().Secrets(opts.Source).List(ctx, metav1.ListOptions{
 		LabelSelector: "app.kubernetes.io/managed-by=kipper",
@@ -591,14 +591,13 @@ func (c *Copier) copySecrets(ctx context.Context, opts Options, copiedApps map[s
 			Data: copyByteMap(s.Data),
 		}
 		// Pin ownership to the target App's UID so a replacement App cannot
-		// adopt these users. Require its label, as the reconciler and writers do.
-		if name, isUsers := strings.CutSuffix(s.Name, "-basic-auth"); isUsers && s.Labels["app"] == name {
-			if app, copied := copiedApps[name]; copied {
-				if app.target == "" {
-					continue
-				}
-				out.OwnerReferences = []metav1.OwnerReference{appowner.Reference(kipperv1.GroupVersion.String(), name, app.target)}
+		// use these users.
+		if name, isUsers := basicauth.AppName(s.Name); isUsers {
+			app, copied := copiedApps[name]
+			if !copied || app.target == "" {
+				continue
 			}
+			out.OwnerReferences = []metav1.OwnerReference{appowner.Reference(kipperv1.GroupVersion.String(), name, app.target)}
 		}
 		if _, err := c.Client.CoreV1().Secrets(opts.Target).Create(ctx, out, metav1.CreateOptions{}); err != nil {
 			if errors.IsAlreadyExists(err) {
@@ -621,14 +620,25 @@ func AppUIDs(apps []kipperv1.App) map[string]types.UID {
 	return uids
 }
 
-// SkipsSecret reports whether copying should omit a non-nil Secret. Service,
-// TLS, binding, and registry Secrets are omitted, as are controller-owned
-// Secrets except basic-auth users owned by a kipper.run App whose UID matches
-// appUIDs. appUIDs maps eligible source app names to their UIDs, preventing
-// users from a replacement or previous App from reaching the target copy.
-// App-owned users awaiting deletion are omitted. Unowned users follow the
-// same label checks as other Secrets. Callers select Kipper-managed Secrets.
+// SkipsSecret reports whether copying should omit a non-nil Secret.
+// Callers must select Kipper-managed Secrets. Service, TLS, binding, and
+// registry Secrets are omitted. Controller-owned Secrets are also omitted,
+// except basic-auth users owned by the eligible kipper.run App.
+//
+// appUIDs maps eligible source app names to their UIDs. Basic-auth users must
+// be named for an app in that map, even if unowned. Users awaiting deletion
+// or owned by a kipper.run App with a different UID are omitted to keep users
+// of a previous or replacement App out of the target copy.
 func SkipsSecret(s *corev1.Secret, appUIDs map[string]types.UID) bool {
+	// Routes select users Secrets by name, so even unowned Secrets could
+	// grant access to a target App with the same name.
+	if app, isUsers := basicauth.AppName(s.Name); isUsers {
+		uid, eligible := appUIDs[app]
+		// Match the route's ownership check to keep another App's users out.
+		if !eligible || s.DeletionTimestamp != nil || appowner.OwnedByAnotherApp(s.OwnerReferences, uid) {
+			return true
+		}
+	}
 	if _, ok := s.Labels["kipper.run/service-type"]; ok {
 		return true
 	}
@@ -645,9 +655,6 @@ func SkipsSecret(s *corev1.Secret, appUIDs map[string]types.UID) bool {
 		// People supply basic-auth users, so the App controller cannot recreate
 		// them from the spec. Eligible users must be copied to the target App.
 		if ref.Kind == "App" && strings.HasPrefix(ref.APIVersion, "kipper.run/") && s.Name == basicauth.SecretName(ref.Name) {
-			if ref.UID != appUIDs[ref.Name] || s.DeletionTimestamp != nil {
-				return true
-			}
 			continue
 		}
 		if ref.Controller != nil && *ref.Controller {

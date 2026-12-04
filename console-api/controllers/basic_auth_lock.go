@@ -19,6 +19,7 @@ import (
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/controller/pkg/appowner"
+	"github.com/getkipper/kipper/controller/pkg/basicauth"
 )
 
 func basicAuthUsersName(app string) string { return app + "-basic-auth" }
@@ -152,8 +153,8 @@ func (r *AppReconciler) deleteBasicAuthLock(ctx context.Context, app *kipperv1.A
 // naming convention. Manually created or not-yet-adopted users Secrets may
 // lack an App owner reference, so they need an explicit watch.
 func (r *AppReconciler) enqueueForBasicAuthUsers(_ context.Context, obj client.Object) []ctrl.Request {
-	app, ok := strings.CutSuffix(obj.GetName(), "-basic-auth")
-	if !ok || app == "" {
+	app, ok := basicauth.AppName(obj.GetName())
+	if !ok {
 		return nil
 	}
 	return []ctrl.Request{{NamespacedName: types.NamespacedName{Name: app, Namespace: obj.GetNamespace()}}}

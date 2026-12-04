@@ -29,6 +29,16 @@ const UsersKey = "users"
 // SecretName returns the name of the Secret that holds an app's users.
 func SecretName(app string) string { return app + "-basic-auth" }
 
+// AppName extracts the app name from a Secret name ending in "-basic-auth".
+// It returns "" and false if the suffix is missing or the app name is empty.
+func AppName(secret string) (string, bool) {
+	app, ok := strings.CutSuffix(secret, SecretName(""))
+	if !ok || app == "" {
+		return "", false
+	}
+	return app, true
+}
+
 // ValidateUsername refuses names that would break the htpasswd format or not
 // show as typed: an empty name, invalid UTF-8, a colon, whitespace, or a
 // control, zero-width or other non-printing character.
