@@ -1437,10 +1437,9 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	}
 
 	// Redirect-source hosts are resolved only after the canonical host holds
-	// its claim. A refused alias degrades the route — it is skipped and
-	// reported on RouteReady — while the canonical host and the remaining
-	// aliases keep serving.
-	aliases, refused, err := resolveRedirectFromHosts(ctx, r.hostReader(), r.Client, app.Namespace, app.Name, r.Domain, canonicalRouteHost(host), route.RedirectFrom)
+	// its claim. A refused alias is skipped and reported on RouteReady,
+	// while the canonical host and accepted aliases keep serving.
+	aliases, refused, err := resolveRedirectFromHosts(ctx, r.hostReader(), r.Client, app, r.Domain, canonicalRouteHost(host), route.RedirectFrom)
 	if err != nil {
 		return err
 	}
@@ -2016,7 +2015,7 @@ func (r *AppReconciler) reconcileRedirectFromMiddleware(ctx context.Context, app
 		}
 		host = canonicalRouteHost(appRouteHost(app, r.Domain, env))
 		if host != "" {
-			accepted, _, err := resolveRedirectFromHosts(ctx, r.hostReader(), r.Client, app.Namespace, app.Name, r.Domain, host, app.Spec.Route.RedirectFrom)
+			accepted, _, err := resolveRedirectFromHosts(ctx, r.hostReader(), r.Client, app, r.Domain, host, app.Spec.Route.RedirectFrom)
 			if err != nil {
 				return err
 			}
