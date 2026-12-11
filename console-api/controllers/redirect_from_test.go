@@ -30,7 +30,7 @@ func TestResolveRedirectFromHosts_ValidationAndClaims(t *testing.T) {
 	).Build()
 	ctx := context.Background()
 
-	accepted, refused, err := resolveRedirectFromHosts(ctx, c, c, "project-test", "my-app", "test.example.io", "example.com", []string{
+	accepted, refused, err := resolveRedirectFromHosts(ctx, c, c, newTestApp(), "test.example.io", "example.com", []string{
 		"WWW.Example.com.",  // canonicalised to www.example.com
 		"www.example.com",   // duplicate after canonicalisation, dropped silently
 		"example.com",       // the canonical host itself, dropped silently
@@ -70,7 +70,7 @@ func TestResolveRedirectFromHosts_RefusesOverlongHostname(t *testing.T) {
 	overlong := strings.Join([]string{label, label, label, label}, ".") + ".example.com"
 	require.Greater(t, len(overlong), 253)
 
-	accepted, refused, err := resolveRedirectFromHosts(context.Background(), c, c, "project-test", "my-app", "test.example.io", "example.com", []string{overlong})
+	accepted, refused, err := resolveRedirectFromHosts(context.Background(), c, c, newTestApp(), "test.example.io", "example.com", []string{overlong})
 	require.NoError(t, err)
 	assert.Empty(t, accepted)
 	require.Len(t, refused, 1)
@@ -94,7 +94,10 @@ func TestResolveRedirectFromHosts_RefusesSiblingHosts(t *testing.T) {
 	// The app's own Ingress from the previous reconcile must not veto its
 	// own alias on the next one.
 	ownIngress := &networkingv1.Ingress{
-		ObjectMeta: metav1.ObjectMeta{Name: "my-app", Namespace: "project-test"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "my-app", Namespace: "project-test",
+			Labels: map[string]string{"app": "my-app", kipperLabel: kipperValue},
+		},
 		Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{
 			{Host: "example.com"}, {Host: "www.example.com"},
 		}},
@@ -102,7 +105,7 @@ func TestResolveRedirectFromHosts_RefusesSiblingHosts(t *testing.T) {
 
 	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(sibling, fnIngress, ownIngress).Build()
 
-	accepted, refused, err := resolveRedirectFromHosts(context.Background(), c, c, "project-test", "my-app", "test.example.io", "example.com", []string{
+	accepted, refused, err := resolveRedirectFromHosts(context.Background(), c, c, newTestApp(), "test.example.io", "example.com", []string{
 		"api.example.com", // the sibling app's canonical host
 		"old.example.com", // the sibling app's redirect alias
 		"fn.example.com",  // served by an Ingress the app does not own
@@ -116,6 +119,55 @@ func TestResolveRedirectFromHosts_RefusesSiblingHosts(t *testing.T) {
 		assert.Contains(t, ref.reason, "another app in this project",
 			"host %q must be refused as a sibling conflict", ref.host)
 	}
+}
+
+// TestResolveRedirectFromHosts_OnlyTheAppsOwnRouteIngressesAreExempt checks that
+// only the app's own route and guard Ingresses are exempt. Unrelated Ingresses
+// with matching labels still block aliases, as do Ingresses with the app's name
+// that another workload controls.
+func TestResolveRedirectFromHosts_OnlyTheAppsOwnRouteIngressesAreExempt(t *testing.T) {
+	scheme := testScheme()
+	app := newTestApp()
+	app.UID = "uid-my-app"
+
+	controlledBy := func(kind, name string, uid types.UID) []metav1.OwnerReference {
+		yes := true
+		return []metav1.OwnerReference{{
+			APIVersion: kipperv1.GroupVersion.String(), Kind: kind, Name: name, UID: uid, Controller: &yes,
+		}}
+	}
+	ingress := func(name, host string, owners []metav1.OwnerReference) *networkingv1.Ingress {
+		return &networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "project-test", OwnerReferences: owners,
+				Labels: map[string]string{"app": "my-app", kipperLabel: kipperValue},
+			},
+			Spec: networkingv1.IngressSpec{Rules: []networkingv1.IngressRule{{Host: host}}},
+		}
+	}
+
+	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		ingress("my-app-internal-paths", "old.example.com", controlledBy("App", "my-app", app.UID)),
+		ingress("my-app-public-paths", "older.example.com", nil),
+		ingress("legacy-route", "legacy.example.com", nil),
+		ingress("my-app", "fn.example.com", controlledBy("Function", "my-app", "uid-fn")),
+	).Build()
+
+	accepted, refused, err := resolveRedirectFromHosts(context.Background(), c, c, app, "test.example.io", "example.com", []string{
+		"old.example.com",    // The app controls this guard.
+		"older.example.com",  // Labels identify this guard before adoption.
+		"legacy.example.com", // Matching labels alone are insufficient.
+		"fn.example.com",     // A Function controls this matching name.
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"old.example.com", "older.example.com"}, accepted)
+	refusedHosts := make([]string, 0, len(refused))
+	for _, ref := range refused {
+		refusedHosts = append(refusedHosts, ref.host)
+		assert.Contains(t, ref.reason, "another app in this project")
+	}
+	assert.Equal(t, []string{"legacy.example.com", "fn.example.com"}, refusedHosts)
 }
 
 func TestResolveRedirectFromHosts_RefusesSiblingDerivedHost(t *testing.T) {
@@ -134,7 +186,7 @@ func TestResolveRedirectFromHosts_RefusesSiblingDerivedHost(t *testing.T) {
 
 	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(sibling).Build()
 
-	accepted, refused, err := resolveRedirectFromHosts(context.Background(), c, c, "project-test", "my-app", "test.example.io", "example.com", []string{
+	accepted, refused, err := resolveRedirectFromHosts(context.Background(), c, c, newTestApp(), "test.example.io", "example.com", []string{
 		"shop.test.example.io",
 	})
 	require.NoError(t, err)
@@ -355,4 +407,51 @@ func TestReconcileIngress_RedirectFromRemovalCleansUp(t *testing.T) {
 	require.Len(t, ingress.Spec.Rules, 1)
 	require.Len(t, ingress.Spec.TLS, 1)
 	assert.NotContains(t, ingress.Annotations["traefik.ingress.kubernetes.io/router.middlewares"], "redirect-from")
+}
+
+// TestReconcileIngress_CanonicalHostBecomesAliasUnderRouteGuard moves the route
+// from www.example.com to example.com and keeps the old host as a redirect.
+// The guard still serves the old host on the first pass, so treating it as
+// another app's Ingress would incorrectly block the alias.
+func TestReconcileIngress_CanonicalHostBecomesAliasUnderRouteGuard(t *testing.T) {
+	ctx := context.Background()
+	scheme := testScheme()
+
+	app := newTestApp()
+	app.Spec.Route = &kipperv1.AppRoute{Host: "www.example.com"}
+	fakeClient := crfake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(app, routeGuardOn()).
+		WithStatusSubresource(app).
+		Build()
+	reconciler := &AppReconciler{Client: fakeClient, Scheme: scheme, Domain: "test.kipper.run"}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "my-app", Namespace: "project-test"}}
+	_, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var guard networkingv1.Ingress
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Name: InternalPathsIngressName("my-app"), Namespace: "project-test"}, &guard))
+	require.Equal(t, "www.example.com", guard.Spec.Rules[0].Host, "the guard starts on the old canonical host")
+
+	var current kipperv1.App
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &current))
+	current.Spec.Route = &kipperv1.AppRoute{Host: "example.com", RedirectFrom: []string{"www.example.com"}}
+	require.NoError(t, fakeClient.Update(ctx, &current))
+
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var ingress networkingv1.Ingress
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &ingress))
+	hosts := make([]string, 0, len(ingress.Spec.Rules))
+	for _, rule := range ingress.Spec.Rules {
+		hosts = append(hosts, rule.Host)
+	}
+	assert.Equal(t, []string{"example.com", "www.example.com"}, hosts, "the old host is served as a redirect on the first pass")
+
+	var updated kipperv1.App
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &updated))
+	if cond := apimeta.FindStatusCondition(updated.Status.Conditions, kipperv1.ConditionRouteReady); cond != nil {
+		assert.NotEqual(t, "RedirectHostUnavailable", cond.Reason, cond.Message)
+	}
 }
