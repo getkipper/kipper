@@ -678,6 +678,24 @@ ready. The list includes platform hosts and app routes.
 kip cert list
 ```
 
+## kip cert retry {#kip-cert-retry}
+
+Starts a fresh Let's Encrypt order for a certificate that is not ready. Specify
+it as `namespace/name`, as shown by `kip cert list`, or use a hostname it covers.
+
+```bash
+kip cert retry shop-prod/www-tls
+kip cert retry shop.example.com
+```
+
+kip removes the certificate's pending and failed requests, along with their
+orders and challenges, so cert-manager can start a new order immediately without
+waiting for its retry delay, which grows to hours after repeated failures.
+Fix the cause of the first failure before retrying, usually a DNS record that
+still points elsewhere. kip refuses to retry a certificate that is already valid
+because renewing it early counts toward Let's Encrypt's weekly limit for the
+same hostnames.
+
 ## kip cert email {#kip-cert-email}
 
 Shows or updates the Let's Encrypt email used for TLS certificates. This is the email cert-manager uses when registering with Let's Encrypt for automatic certificate issuance.
