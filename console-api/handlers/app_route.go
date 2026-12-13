@@ -197,17 +197,10 @@ const (
 	dnsStatusOK         = "ok"
 	dnsStatusMismatch   = "mismatch"
 	dnsStatusUnresolved = "unresolved"
-	// dnsStatusGateway: the host is a *.kipper.run subdomain served by the
-	// shared kipper.run gateway. Traffic resolves to the gateway, not to
-	// the cluster nodes, so node-IP comparison would be a false negative.
-	dnsStatusGateway = "gateway"
-	// dnsStatusWildcard: the host is a subdomain of the operator's own
-	// cluster domain (CLUSTER_DOMAIN, e.g. example.com). Coverage comes
-	// from the wildcard A record the operator set up at install time, so
-	// no per-app DNS step is needed. The user can still force a lookup
-	// via ?verify=true.
-	dnsStatusWildcard = "wildcard"
-	dnsStatusDisabled = "disabled"
+	dnsStatusExtra      = "extra"
+	dnsStatusGateway    = "gateway"
+	dnsStatusWildcard   = "wildcard"
+	dnsStatusDisabled   = "disabled"
 )
 
 // kipperRunGatewayDomain is the suffix the shared kipper.run gateway
@@ -225,8 +218,12 @@ type dnsStatusResponse struct {
 }
 
 // GetRouteDNSStatus reports gateway routing, assumed wildcard coverage, or
-// DNS lookup results against cluster node IPs. ?verify=true forces a lookup
-// for hosts otherwise covered by the cluster wildcard.
+// DNS lookup results against ingress node IPv4 addresses. Hosts under
+// *.kipper.run use the shared gateway, so comparing them with node IPs would
+// report a false mismatch. Hosts covered by CLUSTER_DOMAIN are assumed to use
+// the wildcard A record configured at installation. ?verify=true forces a DNS
+// lookup for those hosts. The status is "ok" only when every resolved
+// address matches an expected IPv4 address. A partial match is reported as "extra".
 func (a *Apps) GetRouteDNSStatus(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "name")
 	appName := chi.URLParam(r, "app")
@@ -283,13 +280,15 @@ func (a *Apps) GetRouteDNSStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	expected, err := clusterIngressIPs(ctx, a.Client)
+	ingressIPs, err := clusterIngressIPs(ctx, a.Client)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to read cluster nodes")
 		return
 	}
+	// DNS targets must use IPv4 because the cluster serves IPv4 only.
+	expected := ipv4Only(ingressIPs)
 	if len(expected) == 0 {
-		respondError(w, http.StatusServiceUnavailable, "cannot check DNS: no IP address is available for the cluster's ingress nodes")
+		respondError(w, http.StatusServiceUnavailable, "cannot check DNS: no IPv4 address is available for the cluster's ingress nodes")
 		return
 	}
 
@@ -300,6 +299,7 @@ func (a *Apps) GetRouteDNSStatus(w http.ResponseWriter, r *http.Request) {
 		ResolvedIPs: resolved,
 	}
 
+	foreign := ipsNotIn(resolved, expected)
 	switch {
 	case lookupErr != nil || len(resolved) == 0:
 		resp.Status = dnsStatusUnresolved
@@ -311,9 +311,12 @@ func (a *Apps) GetRouteDNSStatus(w http.ResponseWriter, r *http.Request) {
 		default:
 			resp.Message = fmt.Sprintf("%s does not resolve.", host)
 		}
-	case ipsIntersect(resolved, expected):
+	case len(foreign) == 0:
 		resp.Status = dnsStatusOK
 		resp.Message = fmt.Sprintf("%s resolves to this cluster.", host)
+	case len(foreign) < len(resolved):
+		resp.Status = dnsStatusExtra
+		resp.Message = fmt.Sprintf("%s resolves to this cluster and also to %s. Browsers and Let's Encrypt may connect to any resolved address. At your DNS provider, delete the A or AAAA records pointing to the extra addresses listed above.", host, strings.Join(foreign, ", "))
 	default:
 		resp.Status = dnsStatusMismatch
 		if len(expected) == 1 {
@@ -345,17 +348,32 @@ func isClusterDomainSubdomain(host, clusterDomain string) bool {
 	return strings.HasSuffix(host, "."+clusterDomain) || strings.HasSuffix(host, "--"+clusterDomain)
 }
 
-func ipsIntersect(a, b []string) bool {
+// ipv4Only returns valid IPv4 addresses in input order, including IPv4-mapped
+// IPv6 addresses. It preserves the original strings and returns nil if none match.
+func ipv4Only(ips []string) []string {
+	var v4 []string
+	for _, ip := range ips {
+		if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {
+			v4 = append(v4, ip)
+		}
+	}
+	return v4
+}
+
+// ipsNotIn returns addresses in a whose strings are absent from b, preserving
+// a's order and duplicates. It returns nil if every address is present in b.
+func ipsNotIn(a, b []string) []string {
 	set := make(map[string]struct{}, len(b))
 	for _, ip := range b {
 		set[ip] = struct{}{}
 	}
+	var missing []string
 	for _, ip := range a {
-		if _, ok := set[ip]; ok {
-			return true
+		if _, ok := set[ip]; !ok {
+			missing = append(missing, ip)
 		}
 	}
-	return false
+	return missing
 }
 
 // DeleteRoute removes the route from an app, deleting its Ingress.
