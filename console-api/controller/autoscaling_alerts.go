@@ -68,9 +68,14 @@ func (rc *ResourceController) unstoredEpisodes(ctx context.Context, due []alertE
 	return batches
 }
 
+// appAutoscalerSelector selects managed HPAs for app scaling alerts. KEDA copies
+// function labels to its HPAs, so filtering by resource type keeps functions
+// starting on requests and stopping when idle out of app scaling alerts.
+const appAutoscalerSelector = labels.KipperManagedSelector + "," + labels.ResourceType + "!=" + labels.ResourceTypeFunction
+
 func (rc *ResourceController) atMaximumEpisodes(ctx context.Context, now time.Time, nowStr string) []alertEpisode {
 	hpas, err := rc.client.AutoscalingV2().HorizontalPodAutoscalers("").List(ctx, metav1.ListOptions{
-		LabelSelector: labels.KipperManagedSelector,
+		LabelSelector: appAutoscalerSelector,
 	})
 	if err != nil {
 		return nil

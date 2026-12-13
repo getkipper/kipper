@@ -609,3 +609,38 @@ func TestAtMaximumAdviceNamesTheTrackedMetrics(t *testing.T) {
 		}
 	}
 }
+
+// functionHPA models an HTTP function's KEDA autoscaler with the Kipper labels
+// inherited from its ScaledObject.
+func functionHPA(current int32, lastScale *time.Time, conditions ...autoscalingv2.HorizontalPodAutoscalerCondition) *autoscalingv2.HorizontalPodAutoscaler {
+	hpa := testHPA(current, 1, 10, lastScale, conditions...)
+	hpa.Name = "keda-hpa-trainer"
+	hpa.Labels = map[string]string{"app.kubernetes.io/managed-by": "kipper", "kipper.run/resource-type": "function"}
+	return hpa
+}
+
+func TestCheckHPAScalingLeavesAFunctionStartingAndStoppingOut(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
+	client := fake.NewClientset(functionHPA(0, &old))
+	rc := NewResourceController(client, nil)
+	checkHPAScalingWithin(t, rc)
+
+	setHPA(t, client, functionHPA(1, &old))
+	if entries := checkHPAScalingWithin(t, rc); len(entries) != 0 {
+		t.Fatalf("a function starting on a request is not app autoscaling, got %+v", entries)
+	}
+	setHPA(t, client, functionHPA(0, &old))
+	if entries := checkHPAScalingWithin(t, rc); len(entries) != 0 {
+		t.Fatalf("a function stopping when idle is not app autoscaling, got %+v", entries)
+	}
+}
+
+func TestAtMaximumLeavesFunctionsOut(t *testing.T) {
+	now := time.Now()
+	client := fake.NewClientset(functionHPA(10, &now, limitedByMax))
+	rc := NewResourceController(client, nil)
+
+	if due := rc.atMaximumEpisodes(context.Background(), now, now.UTC().Format(time.RFC3339)); len(due) != 0 {
+		t.Fatalf("the at-maximum warning is about apps, got %+v", due)
+	}
+}
