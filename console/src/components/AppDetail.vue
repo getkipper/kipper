@@ -3949,11 +3949,11 @@ function openOptimise() {
               <!-- DNS verification -->
               <NoticeCallout
                 v-if="routeDnsStatus && routeDnsStatus.status !== 'disabled'"
-                :tone="routeDnsStatus.status === 'mismatch' ? 'danger' : routeDnsStatus.status === 'unresolved' ? 'warning' : 'success'"
+                :tone="routeDnsStatus.status === 'mismatch' ? 'danger' : routeDnsStatus.status === 'unresolved' || routeDnsStatus.status === 'extra' ? 'warning' : 'success'"
                 class="p-3 text-xs"
                 :class="{
                   'text-emerald-800 dark:text-emerald-300': routeDnsStatus.status === 'ok' || routeDnsStatus.status === 'gateway' || routeDnsStatus.status === 'wildcard',
-                  'text-amber-900 dark:text-orange-300': routeDnsStatus.status === 'unresolved',
+                  'text-amber-900 dark:text-orange-300': routeDnsStatus.status === 'unresolved' || routeDnsStatus.status === 'extra',
                   'text-red-900 dark:text-rose-300': routeDnsStatus.status === 'mismatch',
                 }"
               >
@@ -3972,7 +3972,7 @@ function openOptimise() {
                     <div class="min-w-0">
                       <p class="font-medium">{{ routeDnsStatus.message }}</p>
                       <div
-                        v-if="routeDnsStatus.status === 'mismatch' || routeDnsStatus.status === 'unresolved'"
+                        v-if="routeDnsStatus.status === 'mismatch' || routeDnsStatus.status === 'unresolved' || routeDnsStatus.status === 'extra'"
                         class="mt-2 space-y-1.5"
                       >
                         <div v-if="routeDnsStatus.expected_ips && routeDnsStatus.expected_ips.length" class="flex flex-wrap items-center gap-2">
@@ -3988,7 +3988,7 @@ function openOptimise() {
                             <Copy v-else class="h-3 w-3" :stroke-width="2" />
                           </button>
                         </div>
-                        <div v-if="routeDnsStatus.status === 'mismatch' && routeDnsStatus.resolved_ips && routeDnsStatus.resolved_ips.length" class="flex flex-wrap items-center gap-2 opacity-75">
+                        <div v-if="(routeDnsStatus.status === 'mismatch' || routeDnsStatus.status === 'extra') && routeDnsStatus.resolved_ips && routeDnsStatus.resolved_ips.length" class="flex flex-wrap items-center gap-2 opacity-75">
                           <span>Currently resolves to:</span>
                           <code class="rounded-sm bg-white/60 px-1.5 py-0.5 font-mono text-[11px] dark:bg-black/30">{{ routeDnsStatus.resolved_ips.join(', ') }}</code>
                         </div>

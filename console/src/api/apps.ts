@@ -519,7 +519,14 @@ export async function deleteRoute(project: string, app: string): Promise<void> {
   await client.delete(`/projects/${project}/apps/${app}/route`)
 }
 
-export type RouteDnsStatus = 'ok' | 'mismatch' | 'unresolved' | 'gateway' | 'wildcard' | 'disabled'
+/**
+ * DNS check outcomes. `ok` means every resolved address matches an ingress IPv4
+ * address, `extra` means only some match, and `mismatch` means none match.
+ * `unresolved` means the lookup failed or returned no addresses. `gateway`
+ * identifies shared kipper.run routing, `wildcard` assumes cluster wildcard
+ * coverage, and `disabled` means no public route hostname is configured.
+ */
+export type RouteDnsStatus = 'ok' | 'mismatch' | 'extra' | 'unresolved' | 'gateway' | 'wildcard' | 'disabled'
 
 export interface RouteDnsStatusResponse {
   hostname: string
@@ -529,6 +536,12 @@ export interface RouteDnsStatusResponse {
   resolved_ips: string[] | null
 }
 
+/**
+ * Fetches route DNS status. Gateway routes skip DNS lookup. Cluster wildcard
+ * coverage is assumed unless `opts.verify` is true. Address lists are null
+ * when lookup is skipped, and resolved addresses may be null if lookup fails.
+ * Rejects on request failure, including when ingress IPv4 addresses are unavailable.
+ */
 export async function fetchRouteDnsStatus(
   project: string,
   app: string,

@@ -300,6 +300,7 @@ func TestGetRouteDNSStatus(t *testing.T) {
 		lookupAddrs []string
 		lookupErr   error
 		wantStatus  string
+		wantInMsg   string
 	}{
 		{
 			name:        "ok when DNS resolves to cluster IP",
@@ -314,6 +315,22 @@ func TestGetRouteDNSStatus(t *testing.T) {
 			clusterDom:  "kipper.run",
 			lookupAddrs: []string{otherIP},
 			wantStatus:  dnsStatusMismatch,
+		},
+		{
+			name:        "extra when DNS also resolves to another IPv4 address",
+			host:        "example.com",
+			clusterDom:  "kipper.run",
+			lookupAddrs: []string{clusterIP, otherIP},
+			wantStatus:  dnsStatusExtra,
+			wantInMsg:   otherIP,
+		},
+		{
+			name:        "extra when an AAAA record points away from the cluster",
+			host:        "example.com",
+			clusterDom:  "kipper.run",
+			lookupAddrs: []string{"2001:db8::14", clusterIP},
+			wantStatus:  dnsStatusExtra,
+			wantInMsg:   "2001:db8::14",
 		},
 		{
 			name:       "unresolved when lookup errors",
@@ -371,7 +388,8 @@ func TestGetRouteDNSStatus(t *testing.T) {
 			var resp dnsStatusResponse
 			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
 			assert.Equal(t, tt.wantStatus, resp.Status, "message: %s", resp.Message)
-			if tt.wantStatus == dnsStatusOK || tt.wantStatus == dnsStatusMismatch || tt.wantStatus == dnsStatusUnresolved {
+			assert.Contains(t, resp.Message, tt.wantInMsg)
+			if tt.wantStatus == dnsStatusOK || tt.wantStatus == dnsStatusMismatch || tt.wantStatus == dnsStatusUnresolved || tt.wantStatus == dnsStatusExtra {
 				assert.Equal(t, []string{clusterIP}, resp.ExpectedIPs)
 			}
 		})
@@ -490,4 +508,45 @@ func TestGetRouteDNSStatus_NoIngressNodeAddressRefusesToJudgeTheRecord(t *testin
 
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "body: %s", rec.Body.String())
 	assert.NotContains(t, rec.Body.String(), dnsStatusMismatch)
+}
+
+func TestGetRouteDNSStatus_IPv6NodeAddressesAreNeitherTargetsNorMatches(t *testing.T) {
+	originalLookup := lookupHost
+	t.Cleanup(func() { lookupHost = originalLookup })
+	lookupHost = func(string) ([]string, error) { return []string{"192.0.2.10", "2001:db8::10"}, nil }
+
+	internalOnly := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-1", Labels: map[string]string{"node-role.kubernetes.io/control-plane": "true"}},
+		Status: corev1.NodeStatus{
+			Addresses: []corev1.NodeAddress{
+				{Type: corev1.NodeInternalIP, Address: "192.0.2.10"},
+				{Type: corev1.NodeInternalIP, Address: "2001:db8::10"},
+			},
+		},
+	}
+	app := &kipperv1.App{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default"},
+		Spec: kipperv1.AppSpec{
+			Image: "nginx", Port: 80, Replicas: int32Ptr(1),
+			Route: &kipperv1.AppRoute{Host: "example.com", Path: "/"},
+		},
+	}
+	handler := &Apps{
+		Client:   fake.NewClientset(internalOnly),
+		CRClient: testCRClient(app),
+		Domain:   "kipper.run",
+	}
+
+	r := chi.NewRouter()
+	r.Get("/projects/{name}/apps/{app}/route/dns-status", handler.GetRouteDNSStatus)
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("GET", "/projects/default/apps/web/route/dns-status", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	var resp dnsStatusResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, dnsStatusExtra, resp.Status, "message: %s", resp.Message)
+	assert.Contains(t, resp.Message, "2001:db8::10")
+	assert.Equal(t, []string{"192.0.2.10"}, resp.ExpectedIPs, "an IPv6 node address is never a record target")
 }
