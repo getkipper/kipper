@@ -1186,11 +1186,11 @@ func (rc *ResourceController) recommendProfile(app *kipperv1.App) string {
 	}
 }
 
-// checkHPAScaling records managed HPA replica changes, marking entries as
+// checkHPAScaling records app HPA replica changes, marking entries as
 // log-only during a restart hold.
 func (rc *ResourceController) checkHPAScaling(ctx context.Context) []ResourceLogEntry {
 	hpaList, err := rc.client.AutoscalingV2().HorizontalPodAutoscalers("").List(ctx, metav1.ListOptions{
-		LabelSelector: labels.KipperManagedSelector,
+		LabelSelector: appAutoscalerSelector,
 	})
 	if err != nil {
 		return nil
