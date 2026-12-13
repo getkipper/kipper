@@ -56,7 +56,10 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 // it preserves token authentication and marks the hashes for the next flush.
 func TestLoadingAPlainTokenHashesIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "registry.json")
-	plain := `{"entries":[{"subdomain":"myapp","ip":"198.51.100.1","token":"plain-token-value","created_at":"2026-10-01T00:00:00Z","last_seen":"2026-10-31T00:00:00Z"}]}`
+	// Keep the registration active so Ping tests migrated-token authentication.
+	lastSeen := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	createdAt := time.Now().Add(-24 * time.Hour).UTC().Format(time.RFC3339)
+	plain := `{"entries":[{"subdomain":"myapp","ip":"198.51.100.1","token":"plain-token-value","created_at":"` + createdAt + `","last_seen":"` + lastSeen + `"}]}`
 	if err := os.WriteFile(path, []byte(plain), 0o600); err != nil {
 		t.Fatal(err)
 	}
