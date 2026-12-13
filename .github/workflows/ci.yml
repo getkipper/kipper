@@ -1,7 +1,7 @@
 name: CI
 
-# Runs on every push to `main` and `develop`, on pull requests to `main`, and
-# on demand.
+# Runs on pushes to `main` and `develop` unless all changed paths are ignored
+# below, on pull requests to `main`, and on demand.
 
 on:
   push:
@@ -19,9 +19,9 @@ on:
 # current for standard-library security fixes, and check golangci-lint
 # compatibility when upgrading the minor version.
 env:
-  GO_VERSION: '1.26.11'
+  GO_VERSION: '1.26.12'
 
-# One run per ref: a superseded run is cancelled rather than run to completion.
+# Cancel superseded runs to avoid duplicate work on the same ref.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
