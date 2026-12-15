@@ -5,13 +5,14 @@ import (
 	"fmt"
 )
 
-// Message represents a single message in a conversation.
+// Message represents a conversation message with a "user" or "assistant" role.
 type Message struct {
-	Role    string `json:"role"` // "user" or "assistant"
+	Role    string `json:"role"`
 	Content string `json:"content"`
 }
 
-// StreamChunk is a piece of a streaming response.
+// StreamChunk carries response text, a completion signal, or a stream read error.
+// Content can include provider notices about truncation or a declined request.
 type StreamChunk struct {
 	Content string
 	Done    bool
@@ -20,6 +21,11 @@ type StreamChunk struct {
 
 // Provider abstracts an AI model API that supports streaming chat.
 type Provider interface {
+	// Chat sends the system prompt and conversation to the provider and streams
+	// response chunks in order. Request failures return a nil channel and an error.
+	// Stream read errors arrive in StreamChunk.Err. Done marks a provider completion
+	// signal, but the channel can close without one if the response ends early.
+	// Callers must drain the channel so the streaming goroutine can release resources.
 	Chat(ctx context.Context, system string, messages []Message) (<-chan StreamChunk, error)
 }
 
@@ -31,13 +37,16 @@ type Config struct {
 	OllamaURL string
 }
 
-// NewProvider creates a Provider from the given config.
+// NewProvider creates a Claude, OpenAI, or Ollama provider without making a request.
+// An empty Model selects claude-sonnet-5-5, gpt-4o, or llama3.1, respectively.
+// An empty OllamaURL defaults to http://localhost:11434.
+// An unknown or empty Provider returns nil and an error.
 func NewProvider(cfg Config) (Provider, error) {
 	switch cfg.Provider {
 	case "claude":
 		model := cfg.Model
 		if model == "" {
-			model = "claude-sonnet-4-5-20250514"
+			model = "claude-sonnet-5-5"
 		}
 		return &Claude{APIKey: cfg.APIKey, Model: model}, nil
 

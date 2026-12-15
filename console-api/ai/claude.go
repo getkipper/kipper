@@ -17,7 +17,6 @@ type Claude struct {
 }
 
 func (c *Claude) Chat(ctx context.Context, system string, messages []Message) (<-chan StreamChunk, error) {
-	// Build Anthropic API request
 	apiMessages := make([]map[string]string, len(messages))
 	for i, m := range messages {
 		apiMessages[i] = map[string]string{"role": m.Role, "content": m.Content}
@@ -92,6 +91,9 @@ func (c *Claude) Chat(ctx context.Context, system string, messages []Message) (<
 			}
 			if event.Type == "message_delta" && event.Delta.StopReason == "max_tokens" {
 				ch <- StreamChunk{Content: "\n\n**Output truncated**: the response hit the token limit. Try a simpler prompt or break your request into smaller parts."}
+			}
+			if event.Type == "message_delta" && event.Delta.StopReason == "refusal" {
+				ch <- StreamChunk{Content: "\n\n**Request declined**: Claude declined to answer. Try rephrasing your request."}
 			}
 			if event.Type == "message_stop" {
 				ch <- StreamChunk{Done: true}

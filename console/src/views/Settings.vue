@@ -208,7 +208,7 @@ const providers = [
 
 const defaultModel = computed(() => {
   switch (provider.value) {
-    case 'claude': return 'claude-sonnet-4-5-20250514'
+    case 'claude': return 'claude-sonnet-5-5'
     case 'openai': return 'gpt-4o'
     case 'ollama': return 'llama3.1'
     default: return ''

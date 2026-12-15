@@ -183,7 +183,7 @@ func TestAIConfigRoundTrip(t *testing.T) {
 		AI: AIConfig{ //nolint:gosec // test data, not real credentials
 			Provider:  "claude",
 			APIKey:    "sk-ant-test-key",
-			Model:     "claude-sonnet-4-5",
+			Model:     "claude-sonnet-5-5",
 			OllamaURL: "",
 			Features: AIFeatures{
 				LogAnalysis:          true,
@@ -201,7 +201,7 @@ func TestAIConfigRoundTrip(t *testing.T) {
 
 	assert.Equal(t, "claude", loaded.AI.Provider)
 	assert.Equal(t, "sk-ant-test-key", loaded.AI.APIKey)
-	assert.Equal(t, "claude-sonnet-4-5", loaded.AI.Model)
+	assert.Equal(t, "claude-sonnet-5-5", loaded.AI.Model)
 	assert.True(t, loaded.AI.Features.LogAnalysis)
 	assert.True(t, loaded.AI.Features.AnomalyDetection)
 	assert.False(t, loaded.AI.Features.DockerfileGeneration)

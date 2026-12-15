@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -35,14 +36,13 @@ func TestClaudeChatStreaming(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Override the API URL by using a custom client that rewrites the URL.
-	// Since Claude uses http.DefaultClient and a hardcoded URL, we use a
-	// test transport to redirect requests to our test server.
+	// Claude uses http.DefaultClient with a fixed API URL, so override its
+	// transport to redirect requests to the test server.
 	origTransport := http.DefaultTransport
 	http.DefaultTransport = &rewriteTransport{target: server.URL, wrapped: origTransport}
 	defer func() { http.DefaultTransport = origTransport }()
 
-	claude := &Claude{APIKey: "test-key", Model: "claude-sonnet-4-5-20250514"}
+	claude := &Claude{APIKey: "test-key", Model: "claude-sonnet-5-5"}
 	messages := []Message{{Role: "user", Content: "say hello"}}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -173,6 +173,47 @@ func TestClaudeChatTruncationWarning(t *testing.T) {
 	}
 	if !chunks[2].Done {
 		t.Error("expected third chunk to be done signal")
+	}
+}
+
+func TestClaudeChatRefusalMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+
+		lines := []string{
+			`data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}`,
+			`data: {"type":"message_stop"}`,
+		}
+		for _, line := range lines {
+			_, _ = w.Write([]byte(line + "\n"))
+		}
+	}))
+	defer server.Close()
+
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = &rewriteTransport{target: server.URL, wrapped: origTransport}
+	defer func() { http.DefaultTransport = origTransport }()
+
+	claude := &Claude{APIKey: "key", Model: "model"}
+	stream, err := claude.Chat(context.Background(), "sys", []Message{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var chunks []StreamChunk
+	for c := range stream {
+		chunks = append(chunks, c)
+	}
+
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 chunks (message, done), got %d", len(chunks))
+	}
+	if !strings.Contains(chunks[0].Content, "declined") {
+		t.Errorf("expected a message saying the request was declined, got %q", chunks[0].Content)
+	}
+	if !chunks[1].Done {
+		t.Error("expected second chunk to be done signal")
 	}
 }
 
