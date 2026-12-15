@@ -13,7 +13,7 @@ func TestNewProvider(t *testing.T) {
 	}{
 		{
 			name:       "claude with explicit model",
-			cfg:        Config{Provider: "claude", APIKey: "sk-test", Model: "claude-sonnet-4-5-20250514"},
+			cfg:        Config{Provider: "claude", APIKey: "sk-test", Model: "claude-sonnet-5-5"},
 			expectType: "*ai.Claude",
 		},
 		{
@@ -94,7 +94,7 @@ func TestNewProviderDefaultModels(t *testing.T) {
 		provider      string
 		expectedModel string
 	}{
-		{"claude default", "claude", "claude-sonnet-4-5-20250514"},
+		{"claude default", "claude", "claude-sonnet-5-5"},
 		{"openai default", "openai", "gpt-4o"},
 		{"ollama default", "ollama", "llama3.1"},
 	}

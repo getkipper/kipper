@@ -22,7 +22,7 @@ func TestAISettingsGetRawWithFake(t *testing.T) {
 		Data: map[string][]byte{
 			"provider":   []byte("claude"),
 			"api_key":    []byte("sk-ant-test-key-12345"),
-			"model":      []byte("claude-sonnet-4-5-20250514"),
+			"model":      []byte("claude-sonnet-5-5"),
 			"ollama_url": []byte(""),
 		},
 	}
@@ -49,8 +49,8 @@ func TestAISettingsGetRawWithFake(t *testing.T) {
 	if cfg.APIKey != "sk-ant-test-key-12345" {
 		t.Errorf("expected unmasked API key, got %q", cfg.APIKey)
 	}
-	if cfg.Model != "claude-sonnet-4-5-20250514" {
-		t.Errorf("expected model 'claude-sonnet-4-5-20250514', got %q", cfg.Model)
+	if cfg.Model != "claude-sonnet-5-5" {
+		t.Errorf("expected model 'claude-sonnet-5-5', got %q", cfg.Model)
 	}
 }
 
@@ -168,18 +168,16 @@ func TestAISettingsSecretCRUD(t *testing.T) {
 		Data: map[string][]byte{
 			"provider":   []byte("claude"),
 			"api_key":    []byte("sk-ant-test-key"),
-			"model":      []byte("claude-sonnet-4-5-20250514"),
+			"model":      []byte("claude-sonnet-5-5"),
 			"ollama_url": []byte(""),
 		},
 	}
 
-	// Create
 	_, err := client.CoreV1().Secrets(aiSecretNamespace).Create(ctx, secret, metav1.CreateOptions{})
 	if err != nil {
 		t.Fatalf("unexpected error creating secret: %v", err)
 	}
 
-	// Read
 	stored, err := client.CoreV1().Secrets(aiSecretNamespace).Get(ctx, aiSecretName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("unexpected error getting secret: %v", err)
@@ -188,15 +186,14 @@ func TestAISettingsSecretCRUD(t *testing.T) {
 		t.Errorf("expected provider 'claude', got %q", string(stored.Data["provider"]))
 	}
 
-	// Update
-	stored.Data["model"] = []byte("claude-opus-4-20250514")
+	stored.Data["model"] = []byte("claude-opus-5-5")
 	_, err = client.CoreV1().Secrets(aiSecretNamespace).Update(ctx, stored, metav1.UpdateOptions{})
 	if err != nil {
 		t.Fatalf("unexpected error updating secret: %v", err)
 	}
 
 	updated, _ := client.CoreV1().Secrets(aiSecretNamespace).Get(ctx, aiSecretName, metav1.GetOptions{})
-	if string(updated.Data["model"]) != "claude-opus-4-20250514" {
+	if string(updated.Data["model"]) != "claude-opus-5-5" {
 		t.Errorf("expected updated model, got %q", string(updated.Data["model"]))
 	}
 }
