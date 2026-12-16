@@ -786,8 +786,9 @@ func deleteService(ctx context.Context, out io.Writer, mgr *service.Manager, dyn
 	}
 	// The delete below is pinned to this read, so a move marked after it
 	// makes the delete fail instead of stranding the move's fence and record.
-	if cr.GetAnnotations()[platform.StorageMoveAnnotation] != "" {
-		return fmt.Errorf("service %q is moving its volume to Longhorn. Finish the move with 'kip service storage longhorn %s', or undo it with 'kip service storage longhorn %s --rollback', then delete it", name, name, name)
+	if mark := cr.GetAnnotations()[platform.StorageMoveAnnotation]; mark != "" {
+		command := platform.StorageMoveCommand(mark, name)
+		return fmt.Errorf("service %q is moving its volume to %s. Finish the move with '%s', or undo it with '%s --rollback', then delete it", name, platform.StorageMoveDestination(mark), command, command)
 	}
 
 	var volumes service.DataVolumes

@@ -296,12 +296,13 @@ func (h *Handler) findTransferNamespace(ctx context.Context, sessionID, transfer
 func importPodName(transferID string) string     { return "dt-" + transferID + "-import" }
 func importServiceName(transferID string) string { return "dt-" + transferID }
 
-// storageMoveError refuses a transfer into a service whose volume is moving
-// to Longhorn. It explains why admission would deny the receiver pod.
-type storageMoveError struct{ service string }
+// storageMoveError explains why admission would deny a transfer receiver pod
+// while the target service's volume is moving.
+type storageMoveError struct{ service, mark string }
 
 func (e *storageMoveError) Error() string {
-	return fmt.Sprintf("service %s is moving its volume to Longhorn. Finish or roll back the move with 'kip service storage longhorn %s' and transfer again", e.service, e.service)
+	return fmt.Sprintf("service %s is moving its volume to %s. Finish or roll back the move with '%s' and transfer again",
+		e.service, platform.StorageMoveDestination(e.mark), platform.StorageMoveCommand(e.mark, e.service))
 }
 
 func (h *Handler) createImportResources(ctx context.Context, sessionID string, req *transferRequest, token string) error {
@@ -324,8 +325,8 @@ func (h *Handler) createImportResources(ctx context.Context, sessionID string, r
 		if err != nil {
 			return fmt.Errorf("reading target service %s: %w", req.Target.Service, err)
 		}
-		if sts.Annotations[platform.StorageMoveAnnotation] != "" {
-			return &storageMoveError{service: req.Target.Service}
+		if mark := sts.Annotations[platform.StorageMoveAnnotation]; mark != "" {
+			return &storageMoveError{service: req.Target.Service, mark: mark}
 		}
 		replicas := int32(1)
 		if sts.Spec.Replicas != nil && *sts.Spec.Replicas > 0 {

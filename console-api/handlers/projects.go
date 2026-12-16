@@ -697,7 +697,7 @@ func (p *Projects) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	if moving != "" {
 		respondError(w, http.StatusConflict, fmt.Sprintf(
-			"environment namespace %s has a volume moving to Longhorn. An admin must finish the move with 'kip service storage longhorn <service>' or undo it with --rollback before the environment can be removed", moving))
+			"environment namespace %s has an unfinished service volume move. An admin must finish the move with 'kip service storage longhorn <service>' or 'kip service storage encrypt <service>', whichever started it, or undo it with --rollback before the environment can be removed", moving))
 		return
 	}
 
@@ -1310,7 +1310,7 @@ func (p *Projects) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 	if moving != "" {
 		respondError(w, http.StatusConflict, fmt.Sprintf(
-			"project %q has a volume moving to Longhorn in %s. An admin must finish the move with 'kip service storage longhorn <service>' or undo it with --rollback before deleting the project", name, moving))
+			"project %q has an unfinished service volume move in %s. An admin must finish the move with 'kip service storage longhorn <service>' or 'kip service storage encrypt <service>', whichever started it, or undo it with --rollback before deleting the project", name, moving))
 		return
 	}
 

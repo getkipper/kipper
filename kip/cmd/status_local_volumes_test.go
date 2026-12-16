@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/getkipper/kipper/controller/pkg/platform"
+	"github.com/getkipper/kipper/kip/internal/installer"
 	"github.com/getkipper/kipper/kip/internal/manifest"
 )
 
@@ -177,4 +178,28 @@ func TestStatusSaysWhyEachMovedCopyIsKept(t *testing.T) {
 	assert.Contains(t, got, "·  shop/gone: can be deleted: its service was deleted\n")
 	assert.Contains(t, got, "'kip cluster storage prune' deletes a copy once its service has been Ready on Longhorn for an hour and either a backup made after the move holds its data or a day has passed since the move")
 	assert.NotContains(t, got, "run well on Longhorn")
+}
+
+func TestStatusListsEncryptionMovesAndTheirUnencryptedCopies(t *testing.T) {
+	marked := copiesStatusObject("Service", "shop", "db", 0, "", "", "")
+	marked.SetAnnotations(map[string]string{platform.StorageMoveAnnotation: platform.StorageMoveMark("kipper-storage-move-abc", true)})
+	dyn := copiesStatusClient(marked, copiesStatusObject("Service", "blog", "moved", 0, "", "", ""))
+	kept := retainedPV("pvc-2", "blog/moved", platform.RetainedCopyEncrypted, "2147483648")
+	kept.Annotations[installer.RetainedHandleAnnotation] = "pvc-2"
+	client := fake.NewClientset(
+		localClaim("shop", "data-db-0", "longhorn-single"),
+		localClaim("blog", "data-moved-0", "longhorn-single"),
+		kept,
+	)
+
+	var out bytes.Buffer
+	reportLocalVolumes(context.Background(), &out, client, dyn, time.Now())
+	got := out.String()
+
+	assert.Contains(t, got, "Moves onto encrypted volumes not finished:\n    ⚠  shop/db\n")
+	assert.Contains(t, got, "'kip service storage encrypt <name>'")
+	assert.Contains(t, got, "Unencrypted copies kept after a move: 1 (2.0 GiB)\n    ·  blog/moved")
+	assert.Contains(t, got, "stays readable on the servers' disks")
+	assert.NotContains(t, got, "Moves to Longhorn")
+	assert.NotContains(t, got, "Local copies")
 }

@@ -359,15 +359,29 @@ func (k KubectlMoveCluster) BackupState(namespace string) (MoveBackupState, erro
 	return state, nil
 }
 
+// A record is stored under the key of its kind. An older kip finds no record it
+// can read in an encrypting move's ConfigMap and stops before changing anything.
+const (
+	moveRecordKey       = "record"
+	encryptionRecordKey = "encryptionRecord"
+)
+
 func (k KubectlMoveCluster) ReadRecord(name string) (*MoveRecord, error) {
 	var cm corev1.ConfigMap
 	found, err := k.getJSON("the move record", fmt.Sprintf("kubectl -n %s get configmap %s", StorageMoveRecordNamespace, shellQuote(name)), &cm)
 	if err != nil || !found {
 		return nil, err
 	}
+	key := moveRecordKey
+	if _, encrypts := cm.Data[encryptionRecordKey]; encrypts {
+		key = encryptionRecordKey
+	}
 	var rec MoveRecord
-	if err := json.Unmarshal([]byte(cm.Data["record"]), &rec); err != nil {
+	if err := json.Unmarshal([]byte(cm.Data[key]), &rec); err != nil {
 		return nil, fmt.Errorf("reading the move record %s: %w", name, err)
+	}
+	if rec.encrypts() != (key == encryptionRecordKey) || len(cm.Data) != 1 {
+		return nil, fmt.Errorf("the move record %s is not in the form kip writes, so kip stops before changing anything", name)
 	}
 	return &rec, nil
 }
@@ -377,6 +391,10 @@ func (k KubectlMoveCluster) SaveRecord(name string, rec MoveRecord) error {
 	if err != nil {
 		return err
 	}
+	key := moveRecordKey
+	if rec.encrypts() {
+		key = encryptionRecordKey
+	}
 	return k.apply("the move record", corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: StorageMoveRecordNamespace, Labels: map[string]string{
@@ -384,7 +402,7 @@ func (k KubectlMoveCluster) SaveRecord(name string, rec MoveRecord) error {
 			"kipper.run/storage-move-service":   rec.Service,
 			"kipper.run/storage-move-namespace": rec.Namespace,
 		}},
-		Data: map[string]string{"record": string(body)},
+		Data: map[string]string{key: string(body)},
 	})
 }
 
@@ -408,6 +426,7 @@ func (k KubectlMoveCluster) ReadService(namespace, name string) (*MoveService, e
 		Spec struct {
 			Storage           string `json:"storage"`
 			ConsistentBackups bool   `json:"consistentBackups"`
+			Copies            *int32 `json:"copies"`
 		} `json:"spec"`
 		Status struct {
 			Conditions []metav1.Condition `json:"conditions"`
@@ -423,6 +442,7 @@ func (k KubectlMoveCluster) ReadService(namespace, name string) (*MoveService, e
 		Mark:              svc.Metadata.Annotations[platform.StorageMoveAnnotation],
 		ConsistentBackups: svc.Spec.ConsistentBackups,
 		CopiesChange:      copiesChange(svc.Status.Conditions),
+		Copies:            svc.Spec.Copies,
 	}, nil
 }
 
@@ -703,6 +723,8 @@ func movePV(pv *corev1.PersistentVolume) *MovePV {
 		out.Path = pv.Spec.Local.Path
 	case pv.Spec.HostPath != nil:
 		out.Path = pv.Spec.HostPath.Path
+	case pv.Spec.CSI != nil:
+		out.Driver, out.Handle = pv.Spec.CSI.Driver, pv.Spec.CSI.VolumeHandle
 	}
 	out.Node = pvNode(pv)
 	if ref := pv.Spec.ClaimRef; ref != nil {

@@ -826,6 +826,19 @@ func TestACopyChangeHeldByAStorageMoveReportsMoving(t *testing.T) {
 	assert.Zero(t, w.writes)
 }
 
+func TestACopyChangeHeldByAnEncryptingMoveNamesItsCommand(t *testing.T) {
+	claim, marked := movedClaim(dbDataClaim()), moveMarked()
+	marked.SetAnnotations(map[string]string{platform.StorageMoveAnnotation: platform.StorageMoveMark("kipper-storage-move-u", true)})
+	c := crfake.NewClientBuilder().WithScheme(testScheme()).WithRESTMapper(testMapper(true)).
+		WithObjects(convWorld(append(twoCopies("worker-1"), lhVolumeObj("pvc-1", 2, platform.ReplicaStorageTag), lhAttachmentObj(""), claim, marked)...)...).Build()
+	sc := storageConverter{Reader: c, Writer: c, Now: func() time.Time { return convNow }, StatefulSet: "db", Commands: serviceStorageCommands("db")}
+	cond, err := sc.convertOrBlock(context.Background(), claim.DeepCopy(), ptr.To(int32(1)))
+	require.NoError(t, err)
+	require.NotNil(t, cond)
+	assert.Equal(t, kipperv1.StorageCopiesMoving, cond.Reason)
+	assert.Contains(t, cond.Message, "kip service storage encrypt db")
+}
+
 // A stop of a service kip node fence left at zero records one replica, as the
 // fence does, so a 'kip service start' during the change is not undone by it.
 func TestAStopOfAFenceStoppedServiceRecordsOneReplica(t *testing.T) {

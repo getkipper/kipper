@@ -530,7 +530,8 @@ func localPathUsage(server CommandRunner) (map[string]int64, error) {
 	return used, nil
 }
 
-// RetainedCopy is a local volume kept after its service moved to Longhorn.
+// RetainedCopy is the old volume of a service kept after a move: a local one,
+// or, with Unencrypted set, the Longhorn volume from before its encryption.
 // Gone, Unproven, FallbackWaived and ConsistentBackups mirror RetainedCopyDecision.
 type RetainedCopy struct {
 	PV                string
@@ -539,6 +540,7 @@ type RetainedCopy struct {
 	State             string
 	UsedBytes         int64
 	MovedAt           time.Time
+	Unencrypted       bool
 	Prunable          bool
 	Note              string
 	Gone              bool
@@ -547,7 +549,7 @@ type RetainedCopy struct {
 	ConsistentBackups bool
 }
 
-// RetainedCopies lists retained local volumes sorted by namespace and service,
+// RetainedCopies lists retained volumes sorted by namespace and service,
 // with each moved copy evaluated by DecideRetainedCopy using now and w. Note
 // explains why a moved copy is kept or what released it. Sizes and timestamps
 // come from move annotations, with zero values for invalid data.
@@ -561,11 +563,11 @@ func RetainedCopies(server CommandRunner, now time.Time, w PruneWaivers) ([]Reta
 	for _, pv := range pvs.Items {
 		a := pv.Annotations
 		ns, svc, _ := strings.Cut(a[platform.RetainedLocalCopyServiceAnnotation], "/")
-		c := RetainedCopy{PV: pv.Name, Namespace: ns, Service: svc, State: a[platform.RetainedLocalCopyStateAnnotation]}
+		c := RetainedCopy{PV: pv.Name, Namespace: ns, Service: svc, State: a[platform.RetainedLocalCopyStateAnnotation], Unencrypted: a[retainedHandleAnnotation] != ""}
 		c.UsedBytes, _ = strconv.ParseInt(a[platform.RetainedLocalCopyUsedBytesAnnotation], 10, 64)
 		c.MovedAt, _ = time.Parse(time.RFC3339, a[platform.RetainedLocalCopyMovedAtAnnotation])
-		if c.State == platform.RetainedLocalCopyMoved {
-			f, err := reader.facts(a)
+		if platform.RetainedCopyCommitted(c.State) {
+			f, err := reader.facts(movePV(&pv))
 			if err != nil {
 				return nil, err
 			}
@@ -578,13 +580,12 @@ func RetainedCopies(server CommandRunner, now time.Time, w PruneWaivers) ([]Reta
 	return out, nil
 }
 
-// PruneRetainedCopy hands a moved copy back to the local-path provisioner,
-// which deletes its directory and volume. It decides again from live objects
-// immediately before deletion, using DecideRetainedCopy with now and w, and
-// refuses a copy that is no longer safe to delete. It polls up to polls times
-// and calls sleep(interval) after each
-// unsuccessful check. A true result with no error means the volume is gone,
-// including when it was already absent. A false result with no error means
+// PruneRetainedCopy hands a moved copy back to its provisioner, which deletes
+// the volume and its data. Immediately before deletion, it reevaluates live
+// objects with DecideRetainedCopy using now and w and refuses a copy that is
+// no longer safe to delete. It polls up to polls times, calling sleep(interval)
+// after each unsuccessful check. A true result with no error means the volume
+// is gone, including when it was already absent. A false result with no error means
 // deletion is still pending.
 func PruneRetainedCopy(server CommandRunner, pv string, now time.Time, w PruneWaivers, polls int, interval time.Duration, sleep func(time.Duration)) (bool, error) {
 	cluster := KubectlMoveCluster{Server: server}
@@ -592,10 +593,10 @@ func PruneRetainedCopy(server CommandRunner, pv string, now time.Time, w PruneWa
 	if err != nil || current == nil {
 		return current == nil, err
 	}
-	if current.Annotations[platform.RetainedLocalCopyStateAnnotation] != platform.RetainedLocalCopyMoved {
+	if !platform.RetainedCopyCommitted(current.Annotations[platform.RetainedLocalCopyStateAnnotation]) {
 		return false, fmt.Errorf("%s belongs to an unfinished move and is kept", pv)
 	}
-	f, err := (&retainedCopyReader{cluster: cluster}).facts(current.Annotations)
+	f, err := (&retainedCopyReader{cluster: cluster}).facts(current)
 	if err != nil {
 		return false, err
 	}

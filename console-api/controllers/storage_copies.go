@@ -371,19 +371,19 @@ type storageGateError struct {
 func (e *storageGateError) Error() string { return e.message }
 
 // storageMoveGate holds the StatefulSet and dump claim back while
-// 'kip service storage longhorn' moves the service's volume. The move stops
+// 'kip service storage' moves the service's volume. The move stops
 // the workload and swaps the claim itself, so any write here could recreate a
 // claim it just released or start a pod on a half-copied volume.
 func storageMoveGate(svc *kipperv1.Service) error {
 	if svc.Annotations[platform.StorageMoveAnnotation] == "" {
 		return nil
 	}
-	return &storageGateError{reason: kipperv1.StorageCopiesMoving, message: storageMoveMessage(svc.Name)}
+	return &storageGateError{reason: kipperv1.StorageCopiesMoving, message: storageMoveMessage(svc.Annotations[platform.StorageMoveAnnotation], svc.Name)}
 }
 
-func storageMoveMessage(service string) string {
-	return fmt.Sprintf("The volume is moving to Longhorn and the service is stopped. "+
-		"An admin can finish the move with 'kip service storage longhorn %s' or undo it with --rollback.", service)
+func storageMoveMessage(mark, service string) string {
+	return fmt.Sprintf("The volume is moving to %s and the service is stopped. "+
+		"An admin can finish the move with '%s' or undo it with --rollback.", platform.StorageMoveDestination(mark), platform.StorageMoveCommand(mark, service))
 }
 
 // dataClaimName is the claim the StatefulSet's "data" template creates for

@@ -83,9 +83,10 @@ cannot be turned off.`,
 
 var clusterStoragePruneCmd = &cobra.Command{
 	Use:   "prune [service]",
-	Short: "Delete the local copies that services left behind when they moved to Longhorn",
-	Long: `Lists the local directories 'kip service storage longhorn' kept after moving a
-service, and deletes the copies that are no longer needed. A copy is deleted
+	Short: "Delete the old copies that services left behind when their data moved",
+	Long: `Lists the old copies kept after moving a service's data: the local directories
+of 'kip service storage longhorn' and the unencrypted volumes of 'kip service
+storage encrypt'. It deletes the copies that are no longer needed. A copy is deleted
 when its service still uses the verified Longhorn volume, its pod has been
 Ready on that volume for at least an hour, and either a backup made after the
 move holds the service's data or a day has passed since the move. A Postgres
@@ -96,7 +97,11 @@ unfinished moves are kept. A copy also stays while the copy count of the
 service's Longhorn volume is changing, even with --now or --delete-unproven.
 Each copy is checked again right before it is deleted.
 
---now skips the wait for a backup or a day, giving up the local copy as the
+An unencrypted copy also stays while the cluster does not hold the key the
+service's data was encrypted with, or while anything still uses the volume.
+No flag waives these two checks.
+
+--now skips the wait for a backup or a day, giving up the old copy as the
 fallback early. The health check still applies.
 
 A service that has not been Ready on Longhorn for an hour, such as one you
@@ -222,16 +227,16 @@ func (o pruneOptions) namedCopies(copies []installer.RetainedCopy) ([]installer.
 	}
 	switch {
 	case len(named) == 0 && o.namespace != "":
-		return nil, fmt.Errorf("no local copy of %s/%s is kept", o.namespace, o.service)
+		return nil, fmt.Errorf("no old copy of %s/%s is kept", o.namespace, o.service)
 	case len(named) == 0:
-		return nil, fmt.Errorf("no local copy of %s is kept", o.service)
+		return nil, fmt.Errorf("no old copy of %s is kept", o.service)
 	case len(projects) > 1:
-		return nil, fmt.Errorf("local copies of %s are kept in more than one project. Name its project with --project", o.service)
+		return nil, fmt.Errorf("old copies of %s are kept in more than one project. Name its project with --project", o.service)
 	}
 	return named, nil
 }
 
-// pruneRetainedCopies lists the retained local copies and, after consent,
+// pruneRetainedCopies lists the retained copies and, after consent,
 // deletes the copies installer.DecideRetainedCopy releases under opts. Each
 // copy is checked again right before it is deleted.
 func pruneRetainedCopies(out io.Writer, server installer.CommandRunner, confirm func(string) (bool, error), interactive, yes bool, now time.Time, opts pruneOptions) error {
@@ -256,12 +261,12 @@ func pruneRetainedCopies(out io.Writer, server installer.CommandRunner, confirm 
 	var prunable []installer.RetainedCopy
 	var bytes int64
 	unprovenKept := false
-	say(out, "\n  Local copies kept after a move to Longhorn:\n")
+	say(out, "\n  Old copies kept after a move:\n")
 	for _, c := range copies {
 		note := "moved, can be deleted"
 		switch {
-		case c.State != platform.RetainedLocalCopyMoved:
-			note = fmt.Sprintf("kept: its move is unfinished. Finish it with 'kip service storage longhorn %s --project %s'", c.Service, c.Namespace)
+		case !platform.RetainedCopyCommitted(c.State):
+			note = fmt.Sprintf("kept: its move is unfinished. Finish it with '%s --project %s'", platform.StorageMoveCommand(platform.StorageMoveMark("", c.Unencrypted), c.Service), c.Namespace)
 		case !c.Prunable:
 			note = c.Note
 			unprovenKept = unprovenKept || (c.Unproven && !opts.deleteUnproven)
@@ -276,7 +281,11 @@ func pruneRetainedCopies(out io.Writer, server installer.CommandRunner, confirm 
 		if !c.MovedAt.IsZero() {
 			age = ", moved " + humanAge(now, c.MovedAt) + " ago"
 		}
-		say(out, "    %s/%s (%s%s): %s\n", c.Namespace, c.Service, humanVolumeSize(c.UsedBytes), age, note)
+		plain := ""
+		if c.Unencrypted {
+			plain = "unencrypted, "
+		}
+		say(out, "    %s/%s (%s%s%s): %s\n", c.Namespace, c.Service, plain, humanVolumeSize(c.UsedBytes), age, note)
 	}
 	if len(copies) == 0 {
 		say(out, "    none\n\n")
@@ -300,7 +309,7 @@ func pruneRetainedCopies(out io.Writer, server installer.CommandRunner, confirm 
 		if !interactive {
 			return fmt.Errorf("deleting the copies cannot be undone. Pass --yes to delete them without a prompt")
 		}
-		ok, err := confirm(fmt.Sprintf("\n  Delete %d local copies (%s)? This cannot be undone. [y/N] ", len(prunable), humanVolumeSize(bytes)))
+		ok, err := confirm(fmt.Sprintf("\n  Delete %d %s copies (%s)? This cannot be undone. [y/N] ", len(prunable), copyKind(prunable...), humanVolumeSize(bytes)))
 		if err != nil {
 			return err
 		}
@@ -313,15 +322,31 @@ func pruneRetainedCopies(out io.Writer, server installer.CommandRunner, confirm 
 		gone, err := installer.PruneRetainedCopy(server, c.PV, now, waivers, 60, 2*time.Second, time.Sleep)
 		switch {
 		case err != nil:
-			return fmt.Errorf("deleting the local copy of %s/%s: %w", c.Namespace, c.Service, err)
+			return fmt.Errorf("deleting the %s copy of %s/%s: %w", copyKind(c), c.Namespace, c.Service, err)
 		case gone:
-			say(out, "  ✔  Deleted the local copy of %s/%s\n", c.Namespace, c.Service)
+			say(out, "  ✔  Deleted the %s copy of %s/%s\n", copyKind(c), c.Namespace, c.Service)
 		default:
-			say(out, "  ⚠  The local copy of %s/%s (volume %s) is still being deleted. Check it later with 'kip cluster storage prune'\n", c.Namespace, c.Service, c.PV)
+			say(out, "  ⚠  The %s copy of %s/%s (volume %s) is still being deleted. Check it later with 'kip cluster storage prune'\n", copyKind(c), c.Namespace, c.Service, c.PV)
 		}
 	}
 	say(out, "\n")
 	return nil
+}
+
+// copyKind names what the copies are: local, unencrypted, or old for a mix.
+func copyKind(copies ...installer.RetainedCopy) string {
+	kind := ""
+	for _, c := range copies {
+		k := "local"
+		if c.Unencrypted {
+			k = "unencrypted"
+		}
+		if kind != "" && kind != k {
+			return "old"
+		}
+		kind = k
+	}
+	return kind
 }
 
 // sayPruneSections groups the copies about to be deleted by what released
@@ -339,22 +364,24 @@ func sayPruneSections(out io.Writer, prunable []installer.RetainedCopy) {
 	say(out, "\n  To delete:\n")
 	for _, s := range sections {
 		var names []string
+		var matched []installer.RetainedCopy
 		unbacked := false
 		for _, c := range prunable {
 			if s.match(c) {
+				matched = append(matched, c)
 				names = append(names, fmt.Sprintf("%s/%s (%s)", c.Namespace, c.Service, humanVolumeSize(c.UsedBytes)))
 				switch {
 				case c.Unproven:
-					s.warning += fmt.Sprintf("%s has not passed the health check on Longhorn yet, so its local copy is the fallback if its Longhorn data turns out to be bad. ", c.Service)
+					s.warning += fmt.Sprintf("%s has not passed the health check on Longhorn yet, so its %s copy is the fallback if its Longhorn data turns out to be bad. ", c.Service, copyKind(c))
 				case c.FallbackWaived && c.ConsistentBackups:
-					s.warning += fmt.Sprintf("%s takes consistent backups, which the prune check cannot use as proof that its data was backed up. Its move is less than a day old, so deleting its local copy gives up that fallback. ", c.Service)
+					s.warning += fmt.Sprintf("%s takes consistent backups, which the prune check cannot use as proof that its data was backed up. Its move is less than a day old, so deleting its %s copy gives up that fallback. ", c.Service, copyKind(c))
 				case c.FallbackWaived:
 					unbacked = true
 				}
 			}
 		}
 		if unbacked {
-			s.warning = "No backup holds their data from Longhorn yet and the move is less than a day old, so the local copy is the fallback being given up. " + s.warning
+			s.warning = fmt.Sprintf("No backup holds their data from Longhorn yet and the move is less than a day old, so the %s copy is the fallback being given up. ", copyKind(matched...)) + s.warning
 		}
 		if len(names) == 0 {
 			continue

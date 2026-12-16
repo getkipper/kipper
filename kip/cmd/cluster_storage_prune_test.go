@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/util/jsonpath"
+
+	"github.com/getkipper/kipper/kip/internal/installer"
 )
 
 // pruneServer answers like routedHost, and serves each volume in pvs until
@@ -245,7 +248,7 @@ func TestPruneDeleteUnprovenNeedsTheCopyNamed(t *testing.T) {
 func TestPruneNamedCopyMustExist(t *testing.T) {
 	err := pruneRetainedCopies(&bytes.Buffer{}, gateHost(), nil, false, true, gateNow, pruneOptions{namespace: "blog", service: "db"})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no local copy of blog/db is kept")
+	assert.Contains(t, err.Error(), "no old copy of blog/db is kept")
 
 	host := gateHost()
 	host.pvs["pvc-x"] = prunePV("pvc-x", "blog/db", "2026-10-25T09:00:00Z", "c9")
@@ -254,4 +257,86 @@ func TestPruneNamedCopyMustExist(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--project")
 	assert.Empty(t, host.released)
+}
+
+// pruneEncryptedPV is the unencrypted volume of service kept by a move that
+// encrypted its data onto the claim with UID destination.
+func pruneEncryptedPV(name, service, movedAt, destination, key string) string {
+	pv := strings.Replace(prunePV(name, service, movedAt, destination), `"annotations":{`,
+		`"annotations":{"kipper.run/retained-local-copy-longhorn-volume":"`+name+`","kipper.run/retained-local-copy-key-fingerprint":"`+key+`",`, 1)
+	pv = strings.Replace(pv, `"kipper.run/retained-local-copy-state":"moved"`, `"kipper.run/retained-local-copy-state":"encrypted"`, 1)
+	return strings.Replace(pv, `"spec":{}`, `"spec":{"csi":{"driver":"driver.longhorn.io","volumeHandle":"`+name+`"}},"status":{"phase":"Released"}`, 1)
+}
+
+// encryptedPruneHost serves shop/db two days after its encryption, with the
+// routes of a cluster that holds its key.
+func encryptedPruneHost(t *testing.T) *pruneServer {
+	t.Helper()
+	encode := func(v string) string { return base64.StdEncoding.EncodeToString([]byte(v)) }
+	key := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 64))
+	fingerprint := installer.VolumeKeyFingerprint([]byte(key))
+	params := map[string]string{"encrypted": "true", "shareManagerNodeSelector": installer.ServerShareManagerSelector}
+	for _, op := range []string{"provisioner", "node-publish", "node-stage", "node-expand"} {
+		params["csi.storage.k8s.io/"+op+"-secret-name"] = installer.VolumeKeySecret
+		params["csi.storage.k8s.io/"+op+"-secret-namespace"] = installer.VolumeKeyNamespace
+	}
+	body := func(v any) string {
+		b, err := json.Marshal(v)
+		require.NoError(t, err)
+		return string(b)
+	}
+	pv := pruneEncryptedPV("pvc-plain", "shop/db", "2026-10-22T12:00:00Z", "c1", fingerprint)
+	return pruneGateHost(map[string]string{"pvc-plain": pv}, map[string]string{
+		"get pv -o json":                  `{"items":[` + pv + `]}`,
+		"get services.kipper.run 'db'":    `{"metadata":{"uid":"s1"},"spec":{}}`,
+		"get pvc 'data-db-0'":             `{"metadata":{"name":"data-db-0","uid":"c1"},"spec":{"storageClassName":"longhorn-single"},"status":{"phase":"Bound"}}`,
+		"metadata.name=db-0":              prunePod("db", `{"type":"Ready","status":"True","lastTransitionTime":"2026-10-22T13:00:00Z"}`),
+		"get configmap volume-encryption": body(map[string]any{"data": map[string]string{"state": "on", "fingerprint": fingerprint, "exported": "true"}}),
+		"get secret longhorn-crypto": body(map[string]any{
+			"metadata": map[string]any{"labels": map[string]string{"velero.io/exclude-from-backup": "true"}},
+			"data": map[string]string{"CRYPTO_KEY_VALUE": encode(key), "CRYPTO_KEY_PROVIDER": encode("secret"), "CRYPTO_KEY_CIPHER": encode("aes-xts-plain64"),
+				"CRYPTO_KEY_HASH": encode("sha256"), "CRYPTO_KEY_SIZE": encode("512"), "CRYPTO_PBKDF": encode("pbkdf2")},
+		}),
+		"get storageclass 'longhorn-single'": body(map[string]any{"provisioner": "driver.longhorn.io", "parameters": params}),
+	})
+}
+
+func TestPruneDeletesAnUnencryptedCopyWhileTheKeyIsThere(t *testing.T) {
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	host := encryptedPruneHost(t)
+	out := &bytes.Buffer{}
+	require.NoError(t, pruneRetainedCopies(out, host, nil, false, true, now, pruneOptions{}))
+	assert.Contains(t, out.String(), "shop/db (unencrypted, 3.0 GiB, moved 2d ago): moved, can be deleted")
+	assert.Contains(t, out.String(), "Deleted the unencrypted copy of shop/db")
+	assert.True(t, host.released["pvc-plain"])
+}
+
+// Without a usable key the unencrypted copy stays, whatever the operator waives.
+func TestPruneKeepsAnUnencryptedCopyWithoutItsKey(t *testing.T) {
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		route, body, want string
+	}{
+		"encryption record gone": {"get configmap volume-encryption", "", "volume encryption is off"},
+		"key Secret gone":        {"get secret longhorn-crypto", "", "is missing"},
+		"another key":            {"get configmap volume-encryption", `{"data":{"state":"on","fingerprint":"0000000000000000","exported":"true"}}`, "does not hold the recorded key"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			host := encryptedPruneHost(t)
+			host.routes[tc.route] = tc.body
+			out := &bytes.Buffer{}
+			err := pruneRetainedCopies(out, host, nil, false, true, now, pruneOptions{service: "db", skipSoak: true, deleteUnproven: true})
+			require.NoError(t, err)
+			assert.Contains(t, out.String(), tc.want)
+			assert.Contains(t, out.String(), "Nothing to delete")
+			assert.Empty(t, host.released)
+		})
+	}
+}
+
+func TestCopyKind(t *testing.T) {
+	local, plain := installer.RetainedCopy{}, installer.RetainedCopy{Unencrypted: true}
+	assert.Equal(t, "local", copyKind(local, local))
+	assert.Equal(t, "unencrypted", copyKind(plain))
+	assert.Equal(t, "old", copyKind(local, plain))
 }

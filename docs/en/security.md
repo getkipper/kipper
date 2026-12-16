@@ -368,7 +368,7 @@ Volume backups are encrypted with the [backup repository key](/en/installation#b
 
 A new cluster that uses Longhorn encrypts every new volume on kip's two Longhorn StorageClasses, `longhorn-single` and `longhorn-replicated`, including the platform's own volumes. `kip install` turns encryption on before it creates those classes unless you pass `--volume-encryption=false`, and so does [`kip cluster storage longhorn`](/en/cli-reference#kip-cluster-storage-longhorn) when k3s already encrypts the cluster's Secrets. On a cluster whose Longhorn classes already exist, [`kip cluster volume-encryption enable`](/en/cli-reference#kip-cluster-volume-encryption-enable) turns it on. Longhorn's stock `longhorn` class stays unencrypted. Longhorn encrypts each volume with dm-crypt (LUKS, `aes-xts-plain64` with a 512-bit key), so the data in its replicas and their snapshots is stored as ciphertext on every node's disk. One key unlocks them all. It lives in the Secret `longhorn-system/longhorn-crypto`, which is why volume encryption needs [secrets encryption](#secrets-at-rest) first. A new cluster has secrets encryption from the start. Once kip has recorded the key, encryption cannot be turned off again.
 
-Existing volumes remain unencrypted, and `kip status` lists them. Volume encryption covers Longhorn only, so volumes on local storage continue to rely on disk encryption. Every volume of a [nano cluster](/en/nano) is on local storage. The following volumes also use local storage:
+Existing volumes remain unencrypted, and `kip status` lists them. To encrypt the data of an existing service, see [Encrypting existing services](#encrypting-existing-services). Volume encryption covers Longhorn only, so volumes on local storage continue to rely on disk encryption. Every volume of a [nano cluster](/en/nano) is on local storage. The following volumes also use local storage:
 
 - The platform's own volumes (the registry, MinIO, and Loki) on a cluster that grew onto Longhorn.
 - The model cache of the [AI bundle](/en/ai).
@@ -404,6 +404,27 @@ After you turn encryption on, save the key with [`kip cluster volume-encryption 
 If you lose the file while the Secret still holds the key, export it again to a new file. If the key is also missing from the Secret, attached encrypted volumes keep working until they detach, for example when their pod restarts or moves or their node reboots, and detached ones cannot attach. Copy the data you need while they are still attached, for example with a backup to [external backup storage](/en/installation#external-backup-storage), and check that the backup includes every volume you need. `kip backup create` skips system namespaces such as `velero` and `monitoring` (see [Back up everything](/en/backups#back-up-everything-user-namespaces)), and backups in in-cluster MinIO on an encrypted volume become unreachable when that volume detaches. You can restore a backup onto a cluster that has never enabled volume encryption or has its own working key, including a new cluster. If no backup or other copy holds the data, recovering it requires a copy of the server's disk taken while the key was still stored there.
 
 Kipper leaves Longhorn's own backup target unset. If you set one yourself, Longhorn's backups of encrypted volumes hold ciphertext, and restoring them requires the key that encrypted them. Keep the exported file for as long as you keep those backups.
+
+#### Encrypting existing services {#encrypting-existing-services}
+
+[`kip service storage encrypt`](/en/cli-reference#kip-service-storage-encrypt) copies a service's data onto a new encrypted volume and starts the service there. The service is stopped while its data is copied and compared.
+
+```bash
+kip cluster volume-encryption key export --to volume-key.txt   # once per cluster
+kip backup create --project shop
+kip service storage encrypt db --project shop
+kip backup create --project shop
+```
+
+The second backup covers the data on its new volume. For Postgres it also writes a new dump, because the dump volume is recreated empty.
+
+The unencrypted volume stays as a fallback, and anyone who can read the server's disk can read it. Once the service has been Ready on the encrypted volume for an hour and either a backup made after the move holds its data or a day has passed since the move, delete the old volume:
+
+```bash
+kip cluster storage prune db --project shop
+```
+
+A Postgres service with consistent backups always waits the day. Deleting the volume removes its files from the disk without overwriting them, so the old data can remain in unused disk blocks, in earlier snapshots of the disk and in earlier copies of it. Existing unencrypted shared volumes and platform volumes stay unencrypted because the command covers services only.
 
 ### Revealing stored credentials
 

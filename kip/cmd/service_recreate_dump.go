@@ -138,9 +138,9 @@ func (d *dumpRecreate) check(ctx context.Context, namespace, name string) (*dump
 	if svcType != "postgres" || !consistent {
 		return nil, fmt.Errorf("only a Postgres service with consistent backups has a dump volume, and %s is not one", name)
 	}
-	if cr.GetAnnotations()[platform.StorageMoveAnnotation] != "" {
-		return nil, fmt.Errorf("service %s is moving its volume to Longhorn. The move controls its volume claims until it ends. "+
-			"An admin can finish the move with 'kip service storage longhorn %s' or undo it with --rollback. Then recreate the dump volume", name, name)
+	if mark := cr.GetAnnotations()[platform.StorageMoveAnnotation]; mark != "" {
+		return nil, fmt.Errorf("service %s is moving its volume to %s. The move controls its volume claims until it ends. "+
+			"An admin can finish the move with '%s' or undo it with --rollback. Then recreate the dump volume", name, platform.StorageMoveDestination(mark), platform.StorageMoveCommand(mark, name))
 	}
 	if err := refuseDuringVeleroWork(ctx, d.dyn, namespace); err != nil {
 		return nil, err

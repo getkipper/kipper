@@ -29,7 +29,7 @@ spec:
     - expression: >-
         variables.oldMark == variables.newMark ||
         authorizer.group('kipper.run').resource('platformconfigs').name('platform').check('update').allowed()
-      message: "This service's volume is moving to Longhorn. Only an admin can end the move, with 'kip service storage longhorn'."
+      message: "This service's volume is moving to Longhorn or onto an encrypted volume. Only an admin can end the move using the command that started it: 'kip service storage longhorn' or 'kip service storage encrypt'."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
