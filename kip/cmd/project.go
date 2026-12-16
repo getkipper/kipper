@@ -404,8 +404,8 @@ func refuseDuringStorageMove(ctx context.Context, clientset kubernetes.Interface
 	if err != nil {
 		return fmt.Errorf("listing services to check for storage moves: %w", err)
 	}
-	if moving, names := movingNamespace(heldByProject(project, others.Items, namespaces.Items), services.Items); moving != nil {
-		return fmt.Errorf("project %q has a volume moving to Longhorn in %s. %s, then delete the project", project.GetName(), moving.Name, finishMoves(moving, names))
+	if moving, commands := movingNamespace(heldByProject(project, others.Items, namespaces.Items), services.Items); moving != nil {
+		return fmt.Errorf("project %q has an unfinished service volume move in %s. %s, then delete the project", project.GetName(), moving.Name, finishMoves(moving, commands))
 	}
 	return nil
 }
@@ -431,48 +431,48 @@ func refuseEnvRemovalDuringStorageMove(ctx context.Context, clientset kubernetes
 	if err != nil {
 		return fmt.Errorf("listing services to check for storage moves: %w", err)
 	}
-	if moving, names := movingNamespace(heldByProject(project, others.Items, []corev1.Namespace{*ns}), services.Items); moving != nil {
-		return fmt.Errorf("namespace %s has a volume moving to Longhorn. %s, then remove the environment", namespace, finishMoves(moving, names))
+	if moving, commands := movingNamespace(heldByProject(project, others.Items, []corev1.Namespace{*ns}), services.Items); moving != nil {
+		return fmt.Errorf("namespace %s has an unfinished service volume move. %s, then remove the environment", namespace, finishMoves(moving, commands))
 	}
 	return nil
 }
 
-// movingNamespace returns the first namespace in the supplied order with a
-// volume moving to Longhorn, and the sorted names of its Services that carry a
-// move annotation, or nil if no namespace has a move. Either the namespace's
-// move label or a Service's move annotation suffices, so a lost marker still
+// movingNamespace returns the first namespace in the supplied order with an
+// unfinished storage move and the sorted kip commands for its marked Services.
+// It returns nil, nil if no namespace has a move. Either the namespace's move
+// label or a Service's move annotation suffices, so losing one marker still
 // allows detection.
 func movingNamespace(namespaces []corev1.Namespace, services []unstructured.Unstructured) (*corev1.Namespace, []string) {
 	for i, ns := range namespaces {
-		var names []string
+		var commands []string
 		for _, svc := range services {
-			if svc.GetNamespace() == ns.Name && svc.GetAnnotations()[platform.StorageMoveAnnotation] != "" {
-				names = append(names, svc.GetName())
+			if mark := svc.GetAnnotations()[platform.StorageMoveAnnotation]; svc.GetNamespace() == ns.Name && mark != "" {
+				commands = append(commands, platform.StorageMoveCommand(mark, svc.GetName()))
 			}
 		}
-		if len(names) > 0 || ns.Labels[platform.StorageMoveNamespaceLabel] == "true" {
-			slices.Sort(names)
-			return &namespaces[i], names
+		if len(commands) > 0 || ns.Labels[platform.StorageMoveNamespaceLabel] == "true" {
+			slices.Sort(commands)
+			return &namespaces[i], commands
 		}
 	}
 	return nil, nil
 }
 
-// finishMoves returns instructions to finish or roll back the named services'
-// moves, with flags selecting ns. An empty services slice uses a placeholder.
-func finishMoves(ns *corev1.Namespace, services []string) string {
+// finishMoves returns instructions to finish or roll back moves with their kip
+// commands, adding flags that select ns. Without commands it names both kinds.
+func finishMoves(ns *corev1.Namespace, commands []string) string {
 	flags := installer.ServiceFlags(ns.Name, ns.Labels)
-	if len(services) == 0 {
-		return "Finish the move with 'kip service storage longhorn <service>" + flags + "', or undo it with --rollback"
+	if len(commands) == 0 {
+		return "Finish the move with 'kip service storage longhorn <service>" + flags + "' or 'kip service storage encrypt <service>" + flags + "', whichever started it, or undo it with --rollback"
 	}
-	commands := make([]string, 0, len(services))
-	for _, svc := range services {
-		commands = append(commands, "'kip service storage longhorn "+svc+flags+"'")
+	quoted := make([]string, 0, len(commands))
+	for _, c := range commands {
+		quoted = append(quoted, "'"+c+flags+"'")
 	}
-	if len(commands) == 1 {
-		return "Finish the move with " + commands[0] + ", or undo it with --rollback"
+	if len(quoted) == 1 {
+		return "Finish the move with " + quoted[0] + ", or undo it with --rollback"
 	}
-	return "Finish the moves with " + strings.Join(commands, " and ") + ", or undo them with --rollback"
+	return "Finish the moves with " + strings.Join(quoted, " and ") + ", or undo them with --rollback"
 }
 
 // deleteProjectCR deletes the project bound to the object that was read.

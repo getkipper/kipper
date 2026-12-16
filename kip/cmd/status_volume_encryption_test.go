@@ -23,6 +23,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/getkipper/kipper/kip/internal/installer"
+	"github.com/getkipper/kipper/kip/internal/manifest"
 	"github.com/getkipper/kipper/kip/internal/service"
 )
 
@@ -142,6 +143,7 @@ func longhornVolumes(volumes ...*unstructured.Unstructured) *dynamicfake.FakeDyn
 	}
 	return dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		service.LonghornVolumeGVR: "VolumeList",
+		manifest.ServiceGVR:       "ServiceList",
 		admissionPolicyGVR:        "ValidatingAdmissionPolicyList",
 		admissionPolicyBindingGVR: "ValidatingAdmissionPolicyBindingList",
 	}, objects...)
@@ -627,4 +629,23 @@ func TestStatusCallsTheRecordedKeyWithOtherSettingsRecordedDuringAReplacement(t 
 		volumeKeySecret(statusVolumeKey, func(s *corev1.Secret) { s.Data["CRYPTO_KEY_SIZE"] = []byte("256") })))
 	assert.Contains(t, got, "holds the recorded key. Run 'kip cluster volume-encryption enable' to finish")
 	assert.NotContains(t, got, "has not recorded yet")
+}
+
+// Only services have a command that encrypts existing data, and only once
+// encryption is on.
+func TestStatusNamesTheServicesToEncrypt(t *testing.T) {
+	serviceObject := func(name string) *unstructured.Unstructured {
+		u := &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{"namespace": "shop", "name": name}}}
+		u.SetGroupVersionKind(schema.GroupVersionKind{Group: "kipper.run", Version: "v1alpha1", Kind: "Service"})
+		return u
+	}
+	objects := []*unstructured.Unstructured{
+		longhornVolume("pvc-1", true, "shop", "data-db-0"), longhornVolume("pvc-2", false, "shop", "data-cache-0"),
+		longhornVolume("pvc-3", false, "shop", "uploads"), serviceObject("db"), serviceObject("cache"), platformSetting("on"),
+	}
+	got := volumeEncryptionStatus(t, false, withEncryptedClasses(recordOn(), volumeKeySecret(statusVolumeKey)), objects...)
+	assert.Contains(t, got, "'kip service storage encrypt <name>', which stops the service while its data is copied: shop/cache\n")
+
+	got = volumeEncryptionStatus(t, false, nil, objects...)
+	assert.NotContains(t, got, "kip service storage encrypt")
 }

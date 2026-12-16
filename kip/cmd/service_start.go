@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/getkipper/kipper/controller/pkg/platform"
 	"github.com/getkipper/kipper/controller/pkg/stranded"
 	"github.com/getkipper/kipper/kip/internal/config"
 	"github.com/getkipper/kipper/kip/internal/installer"
@@ -110,7 +111,7 @@ func (s fenceStoppedStart) run(ns, name string) error {
 		return err
 	}
 	if move != "" {
-		return fmt.Errorf("service %s in %s is moving its volume to Longhorn. 'kip service storage longhorn %s' finishes the move, or undoes it with --rollback, and either one starts the service again", name, ns, name)
+		return fmt.Errorf("service %s in %s is moving its volume to %s. '%s' finishes the move, or undoes it with --rollback, and either one starts the service again", name, ns, platform.StorageMoveDestination(move), platform.StorageMoveCommand(move, name))
 	}
 	mark, err := s.Server.FenceStop(ns, name)
 	if err != nil {

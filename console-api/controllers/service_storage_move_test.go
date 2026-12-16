@@ -95,3 +95,12 @@ func TestAMovingServiceWithoutAStatefulSetLeavesItsCopiesAlone(t *testing.T) {
 	require.NotNil(t, c)
 	assert.Equal(t, kipperv1.StorageCopiesMoving, c.Reason)
 }
+
+func TestAnEncryptingMoveIsReportedWithItsOwnCommand(t *testing.T) {
+	svc := movingService()
+	svc.Annotations[platform.StorageMoveAnnotation] = platform.StorageMoveMark("kipper-storage-move-uid", true)
+	err := copiesReconciler(svc).reconcileStatefulSet(context.Background(), svc)
+	requireGate(t, err, kipperv1.StorageCopiesMoving)
+	assert.Contains(t, err.Error(), "moving to an encrypted volume")
+	assert.Contains(t, err.Error(), "kip service storage encrypt db")
+}

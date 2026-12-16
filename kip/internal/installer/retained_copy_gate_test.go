@@ -394,3 +394,68 @@ func TestRetainedCopiesReadTheCopiesChangeOverKubectl(t *testing.T) {
 	assert.False(t, got[0].Prunable)
 	assert.Contains(t, got[0].Note, "(Blocked)")
 }
+
+// An unencrypted copy is the only readable data once the key is lost, and its
+// Longhorn volume must not be deleted under anything that uses it. No waiver
+// skips these checks.
+func TestUnencryptedCopyGate(t *testing.T) {
+	ready := gateFacts(25*time.Hour, 2*time.Hour)
+	ready.Unencrypted = true
+	assert.True(t, DecideRetainedCopy(ready, gateNow, PruneWaivers{}).Prunable)
+
+	inUse, badKey := ready, ready
+	inUse.InUse = "the claim shop/x still uses it"
+	badKey.KeyProblem = "the key Secret is missing"
+	for _, w := range []PruneWaivers{{}, {SkipSoak: true, DeleteUnproven: true}} {
+		d := DecideRetainedCopy(inUse, gateNow, w)
+		assert.False(t, d.Prunable)
+		assert.Equal(t, "kept: the claim shop/x still uses it", d.Note)
+		d = DecideRetainedCopy(badKey, gateNow, w)
+		assert.False(t, d.Prunable)
+		assert.Contains(t, d.Note, "the key Secret is missing")
+	}
+
+	gone := RetainedCopyFacts{Namespace: "shop", Service: "db", Unencrypted: true, KeyProblem: "volume encryption is off"}
+	assert.True(t, DecideRetainedCopy(gone, gateNow, PruneWaivers{}).Prunable, "a deleted service needs no key")
+	gone.InUse = "the claim shop/x still uses it"
+	assert.False(t, DecideRetainedCopy(gone, gateNow, PruneWaivers{}).Prunable)
+}
+
+func TestRetainedCopyReaderFindsEveryUserOfAnUnencryptedVolume(t *testing.T) {
+	pv := func(name, handle string) string {
+		return `{"metadata":{"name":"` + name + `"},"spec":{"csi":{"driver":"driver.longhorn.io","volumeHandle":"` + handle + `"}}}`
+	}
+	kept := MovePV{Name: "pvc-old", Phase: "Released", Handle: "vol-1", ClaimNamespace: "shop", ClaimName: "kipper-move-src-db"}
+	for name, tc := range map[string]struct {
+		pv     func(p *MovePV)
+		others string
+		want   string
+	}{
+		"nothing":          {func(*MovePV) {}, pv("pvc-old", "vol-1") + "," + pv("pvc-new", "vol-2"), ""},
+		"a claim":          {func(p *MovePV) { p.Phase = "Bound" }, pv("pvc-old", "vol-1"), "shop/kipper-move-src-db still uses it"},
+		"another volume":   {func(*MovePV) {}, pv("pvc-old", "vol-1") + "," + pv("pvc-twin", "vol-1"), "pvc-twin uses the same"},
+		"a changed handle": {func(p *MovePV) { p.Handle = "vol-2" }, pv("pvc-old", "vol-2"), "no longer names"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := kept
+			tc.pv(&p)
+			host := &routedRunner{routes: []route{{contains: "get pv -o json", out: `{"items":[` + tc.others + `]}`}}}
+			got, err := (&retainedCopyReader{cluster: KubectlMoveCluster{Server: host}}).inUse(&p, "vol-1")
+			require.NoError(t, err)
+			if tc.want == "" {
+				assert.Empty(t, got)
+			} else {
+				assert.Contains(t, got, tc.want)
+			}
+		})
+	}
+	_, err := (&retainedCopyReader{cluster: KubectlMoveCluster{Server: &routedRunner{routes: []route{{contains: "get pv", err: errors.New("exit 1")}}}}}).inUse(&kept, "vol-1")
+	assert.Error(t, err, "an unreadable list never counts as unused")
+}
+
+func TestKeyChangedProblem(t *testing.T) {
+	assert.Empty(t, KeyChangedProblem("aaaa", "aaaa"))
+	assert.Contains(t, KeyChangedProblem("aaaa", "bbbb"), "key import")
+	assert.NotEmpty(t, KeyChangedProblem("aaaa", ""))
+	assert.NotEmpty(t, KeyChangedProblem("", ""), "a copy without a recorded key cannot be checked")
+}

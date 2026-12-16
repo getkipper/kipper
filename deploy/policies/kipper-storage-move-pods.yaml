@@ -57,9 +57,9 @@ spec:
       expression: "authorizer.group('kipper.run').resource('platformconfigs').name('platform').check('update').allowed()"
   validations:
     - expression: "!variables.copyNamed || variables.admin"
-      message: "Pods named kipper-move-copy- or kipper-move-verify- belong to 'kip service storage longhorn' while it moves a volume in this namespace. Only an admin can create, change or open them."
+      message: "Pods whose names start with kipper-move-copy- or kipper-move-verify- belong to 'kip service storage longhorn' or 'kip service storage encrypt' while the command moves a volume in this namespace. Only an admin can create, change or open them."
     - expression: "!variables.mounted.exists(c, c in variables.moving) || (variables.copyNamed && variables.admin)"
-      message: "This volume is moving to Longhorn. Pods can mount it again once 'kip service storage longhorn' finishes or rolls back the move."
+      message: "This volume is moving to Longhorn or onto an encrypted volume. Pods can mount it again after the move finishes or rolls back. Use the command that started it: 'kip service storage longhorn' or 'kip service storage encrypt'."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

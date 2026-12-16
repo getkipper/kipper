@@ -249,7 +249,7 @@ func (ch copiesChange) stopNotice(obj *unstructured.Unstructured) string {
 }
 
 // checkCopiesChange returns unchanged when want matches the copies at field.
-// Changes must wait for an active conversion or move to Longhorn to finish.
+// Changes must wait for an active conversion or storage move to finish.
 // Two copies require a service's data to be on Longhorn. Until RWX copies are
 // qualified, shared volumes accept two only to stop a blocked or pending
 // reduction to one. console-api then decides which copies to keep because the

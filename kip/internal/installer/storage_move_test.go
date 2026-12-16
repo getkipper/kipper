@@ -375,7 +375,7 @@ func (f *fakeMoveCluster) CreateClaim(c MoveClaim) error {
 				f.pvs[pv.Name] = &other
 			}
 		}
-	case c.Class == platform.LonghornSingleClass:
+	case platform.IsLonghornClass(c.Class):
 		name := "pvc-" + c.UID
 		f.pvs[name] = &MovePV{Name: name, UID: "pv-" + c.UID, Class: c.Class, Phase: "Bound", Reclaim: "Delete", Capacity: c.Size,
 			ClaimNamespace: c.Namespace, ClaimName: c.Name, ClaimUID: c.UID}
@@ -614,9 +614,12 @@ func (f *fakeMoveCluster) CopyResult(_, name string) (CopyResult, error) {
 	return CopyResult{Finished: true, UID: p.UID, Log: "cp: can't open './x': Input/output error"}, nil
 }
 
-// sourceContents is what the retained directory behind the source view holds.
+// sourceContents is what the volume behind the source view holds.
 func (f *fakeMoveCluster) sourceContents(sourceClaim string) string {
 	src := f.pvs[f.claims[sourceClaim].VolumeName]
+	if src.Path == "" {
+		return f.contents[src.Name]
+	}
 	for name, pv := range f.pvs {
 		if pv.Path == src.Path && name != src.Name {
 			return f.contents[name]

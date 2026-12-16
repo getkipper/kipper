@@ -46,7 +46,7 @@ const (
 	StorageMoveRecordNamespace = "kipper-system"
 	storageMoveRecordPrefix    = "kipper-storage-move-"
 	// StorageMoveRollbackAnnotation marks the claim a rollback creates on the
-	// retained local volume. Its value names the move record.
+	// retained source volume. Its value names the move record.
 	StorageMoveRollbackAnnotation = "kipper.run/storage-move-rollback"
 	localPathRoot                 = "/var/lib/rancher/k3s/storage/"
 	// moveDrainWait outlasts the API server's 60-second request timeout, so a
@@ -74,6 +74,13 @@ type MoveRecord struct {
 	OldClaimLabels  map[string]string `json:"oldClaimLabels,omitempty"`
 	OldPV           string            `json:"oldPV"`
 	OldPVUID        string            `json:"oldPVUID"`
+	SourceKind      string            `json:"sourceKind,omitempty"`
+	SourceHandle    string            `json:"sourceHandle,omitempty"`
+	SourceClass     string            `json:"sourceClass,omitempty"`
+	SourceReclaim   string            `json:"sourceReclaim,omitempty"`
+	SourceClaimUID  string            `json:"sourceClaimUID,omitempty"`
+	TargetClass     string            `json:"targetClass,omitempty"`
+	KeyFingerprint  string            `json:"keyFingerprint,omitempty"`
 	Path            string            `json:"path"`
 	Node            string            `json:"node"`
 	UsedBytes       int64             `json:"usedBytes"`
@@ -99,6 +106,7 @@ type MoveService struct {
 	Mark              string
 	ConsistentBackups bool
 	CopiesChange      string
+	Copies            *int32
 }
 
 // MoveStatefulSet is the part of a service's StatefulSet a move reads.
@@ -128,7 +136,8 @@ type MoveClaim struct {
 	Deleting      bool
 }
 
-// MovePV is a PersistentVolume as a move sees it.
+// MovePV is a PersistentVolume as a move sees it. Driver and Handle are set
+// for a CSI volume, and Path for a local one.
 type MovePV struct {
 	Name            string
 	UID             string
@@ -138,6 +147,8 @@ type MovePV struct {
 	Capacity        string
 	Path            string
 	Node            string
+	Driver          string
+	Handle          string
 	ClaimNamespace  string
 	ClaimName       string
 	ClaimUID        string
@@ -310,7 +321,7 @@ type MoveCluster interface {
 	DeleteClaim(namespace, name, uid string) error
 	// ReadPV returns nil with no error when the volume is absent.
 	ReadPV(name string) (*MovePV, error)
-	// RetainedVolume returns the local volume retained by an unfinished move
+	// RetainedVolume returns the source volume retained by an unfinished move
 	// for serviceUID, or nil if none exists. Multiple matching volumes cause
 	// an error.
 	RetainedVolume(serviceUID string) (*MovePV, error)
@@ -392,11 +403,14 @@ type MovePlan struct {
 	BackupAge  time.Duration
 	NoBackup   bool
 	Downtime   time.Duration
+	Copies     int32
 }
 
-// StorageMove moves one service's data volume from local-path onto a
-// single-copy Longhorn volume. The local directory supports rollback before
-// commit and is kept afterwards for manual recovery until pruned.
+// StorageMove moves one service's data volume onto a new Longhorn volume: from
+// local-path onto a single-copy one, or, with Encryption set, from an
+// unencrypted Longhorn volume onto an encrypted one. The old volume supports
+// rollback before commit and is kept afterwards for manual recovery until pruned.
+// CheckCopiesRoom replaces CheckRoom when Encryption is set.
 // Callers must hold the node lifecycle lease throughout Run or Rollback.
 // Nil Out discards progress. Nil Now uses time.Now, and nil Sleep uses time.Sleep.
 type StorageMove struct {
@@ -410,6 +424,9 @@ type StorageMove struct {
 	Sleep     func(time.Duration)
 	Consent   func(MovePlan) (bool, error)
 	CheckRoom func(dataBytes, dumpBytes int64) error
+
+	Encryption      EncryptionCluster
+	CheckCopiesRoom func(copies int32, dataBytes, dumpBytes int64) error
 }
 
 // ErrMoveCanceled is returned when consent is refused.
@@ -469,8 +486,9 @@ func (m *StorageMove) printf(format string, args ...any) {
 
 // Run starts a move, or continues an unfinished one from its record. A
 // record whose direction is rollback continues the rollback. Before a fresh
-// move, a non-nil CheckRoom checks data and dump capacity in bytes, and a
-// non-nil Consent asks permission. Refusal returns ErrMoveCanceled. Errors
+// move, a non-nil CheckRoom checks data and dump capacity in bytes. Encryption
+// moves use CheckCopiesRoom instead, including the requested data copy count.
+// A non-nil Consent asks permission. Refusal returns ErrMoveCanceled. Errors
 // leave completed checkpoints available for a later Run or Rollback.
 // Success restores a marked StatefulSet's saved replica count, which may
 // leave the service stopped. An unmarked StatefulSet keeps its current count.
@@ -485,7 +503,12 @@ func (m *StorageMove) Run() error {
 	switch {
 	case rec == nil:
 		if svc.Mark != "" {
-			return fmt.Errorf("service %s carries the storage move mark %s, and its move record is missing. Run 'kip service storage longhorn %s --rollback' to undo the move using its remaining volumes", m.Service, svc.Mark, m.Service)
+			if rec, err = m.committedWithoutRecord(svc); err != nil {
+				return err
+			} else if rec != nil {
+				return m.forward(rec)
+			}
+			return fmt.Errorf("service %s carries the storage move mark %s, and its move record is missing. Run '%s --rollback' to undo the move using its remaining volumes", m.Service, svc.Mark, m.command())
 		}
 		if rec, err = m.start(svc); err != nil {
 			return err
@@ -499,29 +522,37 @@ func (m *StorageMove) Run() error {
 	return m.forward(rec)
 }
 
-// Rollback undoes an unfinished move onto the local volume and restores
+// Rollback undoes an unfinished move onto its source volume and restores
 // the saved replica count if the StatefulSet is still marked. An unmarked
 // StatefulSet keeps its current count. The controller recreates a missing
 // StatefulSet with one pod after the move releases the service.
 // It returns an error for a missing or committed move.
 // For a marked service with a missing record, it reconstructs the record from
-// the remaining volumes. If no local volume can be recovered, it clears the
-// move and restarts the service on its current data claim. Failed rollbacks
-// can be resumed with Run or Rollback. A readiness timeout is reported to Out
-// without returning an error.
+// the remaining volumes. For a local-storage move with no recoverable local
+// volume, it clears the move and restarts the service on its current data claim.
+// For an encryption move with no recoverable source, it returns an error and
+// leaves the service stopped. Failed rollbacks can be resumed with Run or
+// Rollback. A readiness timeout is reported to Out without returning an error.
 func (m *StorageMove) Rollback() error {
 	svc, rec, err := m.load()
 	if err != nil {
 		return err
 	}
 	if rec == nil && svc.Mark != "" {
-		return m.rollbackWithoutRecord(svc)
+		committed, err := m.committedWithoutRecord(svc)
+		if err != nil {
+			return err
+		}
+		if committed == nil {
+			return m.rollbackWithoutRecord(svc)
+		}
+		rec = committed
 	}
 	if rec == nil {
 		return fmt.Errorf("service %s has no unfinished storage move to roll back", m.Service)
 	}
 	if rec.Step == MoveCommitted {
-		return fmt.Errorf("the move of %s is committed: the service's data is on Longhorn, and writes since then exist only there. Run 'kip service storage longhorn %s' to finish it. The local copy is old and 'kip cluster storage prune' deletes it", m.Service, m.Service)
+		return fmt.Errorf("the move of %s is committed: the service's data is on Longhorn, and writes since then exist only there. Run '%s' to finish it. The %s copy is old and 'kip cluster storage prune' deletes it", m.Service, m.command(), m.oldKind())
 	}
 	if rec.Direction != MoveRollback {
 		rec.Direction = MoveRollback
@@ -532,16 +563,41 @@ func (m *StorageMove) Rollback() error {
 	return m.rollback(rec)
 }
 
-// rollbackWithoutRecord rebuilds the record of a move whose record is gone
-// and rolls it back. The local volume is either still bound to the data claim
-// or kept with the move's annotations. With neither left, the move's fence
-// and marks are cleared and the service starts on the data claim it has,
-// because it may hold the only remaining data.
+// rollbackWithoutRecord rebuilds a missing record from the source volume,
+// either still bound to the data claim or retained with the move's annotations,
+// and rolls the move back. If a local-storage move has neither source, it clears
+// the fence and marks and starts the service on its current data claim because
+// that claim may hold the only remaining data. An encryption move without a
+// recoverable source returns an error and leaves the service stopped.
 func (m *StorageMove) rollbackWithoutRecord(svc *MoveService) error {
 	m.printf("The move record for %s is missing, so kip rebuilds it from the remaining volumes.\n", m.Service)
-	sts, err := m.Cluster.ReadStatefulSet(m.Namespace, m.Service)
+	rec, err := m.rebuildRecord(svc)
 	if err != nil {
 		return err
+	}
+	found, err := m.recoverVolume(rec)
+	if err != nil {
+		return err
+	}
+	if !found {
+		m.printf("No local copy of the data for %s could be recovered, so kip clears the move and starts the service on its data claim %s. Check its data, and restore it from a backup if anything is missing.\n", m.Service, ServiceDataClaim(m.Service))
+		if err := m.removeCopyPod(rec); err != nil {
+			return err
+		}
+		return m.restart(rec)
+	}
+	if err := m.save(rec); err != nil {
+		return fmt.Errorf("writing the move record: %w", err)
+	}
+	return m.rollback(rec)
+}
+
+// rebuildRecord starts the record of a rollback whose own record is gone from
+// the service, its StatefulSet and its dump claim.
+func (m *StorageMove) rebuildRecord(svc *MoveService) (*MoveRecord, error) {
+	sts, err := m.Cluster.ReadStatefulSet(m.Namespace, m.Service)
+	if err != nil {
+		return nil, err
 	}
 	// The controller recreates a missing StatefulSet with one pod.
 	replicas := int32(1)
@@ -560,24 +616,10 @@ func (m *StorageMove) rollbackWithoutRecord(svc *MoveService) error {
 		StartedAt:       m.now().UTC().Format(time.RFC3339),
 		Operator:        m.Operator,
 	}
-	if err := m.findDump(rec); err != nil {
-		return err
+	if m.Encryption != nil {
+		rec.SourceKind = MoveSourceLonghorn
 	}
-	found, err := m.recoverVolume(rec)
-	if err != nil {
-		return err
-	}
-	if !found {
-		m.printf("No local copy of the data for %s could be recovered, so kip clears the move and starts the service on its data claim %s. Check its data, and restore it from a backup if anything is missing.\n", m.Service, ServiceDataClaim(m.Service))
-		if err := m.removeCopyPod(rec); err != nil {
-			return err
-		}
-		return m.restart(rec)
-	}
-	if err := m.save(rec); err != nil {
-		return fmt.Errorf("writing the move record: %w", err)
-	}
-	return m.rollback(rec)
+	return rec, m.findDump(rec)
 }
 
 // findDump fills in the dump claim of a move whose record is gone, found by
@@ -607,14 +649,18 @@ func (m *StorageMove) findDump(rec *MoveRecord) error {
 	return nil
 }
 
-// recoverVolume fills in the local volume of a move whose record is gone:
-// the data claim's own volume while it is still bound, or else the volume
-// the move kept for this service. It reports false when neither exists.
+// recoverVolume fills in the source volume of a move whose record is gone,
+// using the data claim's original volume or the volume retained for this service.
+// A missing source returns false for a local-storage move and an error for an
+// encryption move, whose current claim may hold an unfinished copy.
 func (m *StorageMove) recoverVolume(rec *MoveRecord) (bool, error) {
 	c := m.Cluster
 	claim, err := c.ReadClaim(rec.Namespace, ServiceDataClaim(rec.Service))
 	if err != nil {
 		return false, err
+	}
+	if rec.encrypts() {
+		return true, m.recoverUnencryptedVolume(rec, claim)
 	}
 	if claim != nil && claim.Class == platform.LocalPathClass && claim.Phase == "Bound" && !claim.Deleting {
 		pv, err := c.ReadPV(claim.VolumeName)
@@ -664,6 +710,15 @@ func (m *StorageMove) load() (*MoveService, *MoveRecord, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	// Each kind of move recovers only its own: without a record, the other
+	// kind would take an unfinished copy for the source.
+	mark := svc.Mark
+	if rec != nil {
+		mark = rec.mark()
+	}
+	if mark != "" && platform.StorageMoveEncrypts(mark) != (m.Encryption != nil) {
+		return nil, nil, fmt.Errorf("service %s has an unfinished move that '%s' started. Finish it with that command, or undo it by adding --rollback", m.Service, platform.StorageMoveCommand(mark, m.Service))
+	}
 	return svc, rec, nil
 }
 
@@ -701,39 +756,88 @@ func (m *StorageMove) start(svc *MoveService) (*MoveRecord, error) {
 	return rec, nil
 }
 
-func (m *StorageMove) preflight(svc *MoveService) (*MoveRecord, MovePlan, error) {
+// movableClaim returns the service's data claim once the service's state
+// allows a move: Longhorn storage, a StatefulSet that no fence or move stopped,
+// and no deletion under way.
+func (m *StorageMove) movableClaim() (*MoveClaim, error) {
 	c := m.Cluster
 	mode, err := c.StorageMode()
 	if err != nil {
-		return nil, MovePlan{}, err
+		return nil, err
 	}
 	if platform.StorageMode(mode) != platform.StorageLonghorn {
-		return nil, MovePlan{}, fmt.Errorf("this cluster uses %s storage. Run 'kip cluster storage longhorn' first", mode)
+		return nil, fmt.Errorf("this cluster uses %s storage. Run 'kip cluster storage longhorn' first", mode)
 	}
 	sts, err := c.ReadStatefulSet(m.Namespace, m.Service)
 	if err != nil {
-		return nil, MovePlan{}, err
+		return nil, err
 	}
 	switch {
 	case sts == nil:
-		return nil, MovePlan{}, fmt.Errorf("service %s has no StatefulSet yet. Wait until it is running and try again", m.Service)
+		return nil, fmt.Errorf("service %s has no StatefulSet yet. Wait until it is running and try again", m.Service)
 	case sts.FenceStopped:
-		return nil, MovePlan{}, fmt.Errorf("service %s was stopped by 'kip node fence'. Recover it with 'kip node fence' first", m.Service)
+		return nil, fmt.Errorf("service %s was stopped by 'kip node fence'. Recover it with 'kip node fence' first", m.Service)
 	case sts.Mark != "":
-		return nil, MovePlan{}, fmt.Errorf("the StatefulSet of %s carries the storage move mark %s without a move record", m.Service, sts.Mark)
+		return nil, fmt.Errorf("the StatefulSet of %s carries the storage move mark %s without a move record", m.Service, sts.Mark)
 	}
 	if d, err := c.NamespaceTerminating(m.Namespace); err != nil {
-		return nil, MovePlan{}, err
+		return nil, err
 	} else if d.Why != "" {
-		return nil, MovePlan{}, fmt.Errorf("%s, so kip does not start moving %s", d.Why, m.Service)
+		return nil, fmt.Errorf("%s, so kip does not start moving %s", d.Why, m.Service)
 	}
 
 	claim, err := c.ReadClaim(m.Namespace, ServiceDataClaim(m.Service))
 	if err != nil {
-		return nil, MovePlan{}, err
+		return nil, err
 	}
 	if claim == nil {
-		return nil, MovePlan{}, fmt.Errorf("service %s has no data volume %s", m.Service, ServiceDataClaim(m.Service))
+		return nil, fmt.Errorf("service %s has no data volume %s", m.Service, ServiceDataClaim(m.Service))
+	}
+	return claim, nil
+}
+
+// backupPlan starts the plan of a move once backups and transfers allow one
+// and the name of its source claim is free.
+func (m *StorageMove) backupPlan() (MovePlan, error) {
+	c := m.Cluster
+	if src, err := c.ReadClaim(m.Namespace, moveSourceClaim(m.Service)); err != nil {
+		return MovePlan{}, err
+	} else if src != nil {
+		return MovePlan{}, fmt.Errorf("a claim %s exists in %s, and the move needs that name for its read-only view of the data. Rename or remove it, then try again", src.Name, m.Namespace)
+	}
+
+	backups, err := c.BackupState(m.Namespace)
+	if err != nil {
+		return MovePlan{}, err
+	}
+	if len(backups.Running) > 0 {
+		return MovePlan{}, fmt.Errorf("a backup or restore is running (%s). Try again once it finishes", strings.Join(backups.Running, ", "))
+	}
+	if len(backups.Transfers) > 0 {
+		return MovePlan{}, fmt.Errorf("a migration transfer exists in %s (%s). Try again once the migration finishes", m.Namespace, strings.Join(backups.Transfers, ", "))
+	}
+	plan := MovePlan{Namespace: m.Namespace, Service: m.Service, NoBackup: m.NoBackup}
+	switch {
+	case backups.Configured && backups.LatestCompleted.IsZero():
+		return MovePlan{}, fmt.Errorf("no completed backup covers %s. Run 'kip backup create' and try again", m.Namespace)
+	case backups.Configured:
+		plan.BackupAge = m.now().Sub(backups.LatestCompleted)
+		plan.NoBackup = false
+	case !m.NoBackup:
+		return MovePlan{}, fmt.Errorf("this cluster has no backups, so nothing could restore %s if the move went wrong. "+
+			"Add backups by running kip install again with --backup-storage-bucket and its related flags, or pass --no-backup to move it anyway", m.Service)
+	}
+	return plan, nil
+}
+
+func (m *StorageMove) preflight(svc *MoveService) (*MoveRecord, MovePlan, error) {
+	c := m.Cluster
+	claim, err := m.movableClaim()
+	if err != nil {
+		return nil, MovePlan{}, err
+	}
+	if m.Encryption != nil {
+		return m.preflightEncryption(svc, claim)
 	}
 	if claim.Class != platform.LocalPathClass {
 		return nil, MovePlan{}, fmt.Errorf("the data volume of %s uses %s, so there is nothing to move", m.Service, claim.Class)
@@ -766,34 +870,10 @@ func (m *StorageMove) preflight(svc *MoveService) (*MoveRecord, MovePlan, error)
 		return nil, MovePlan{}, fmt.Errorf("the directory %s of volume %s is missing on the server", pv.Path, pv.Name)
 	}
 
-	if src, err := c.ReadClaim(m.Namespace, moveSourceClaim(m.Service)); err != nil {
-		return nil, MovePlan{}, err
-	} else if src != nil {
-		return nil, MovePlan{}, fmt.Errorf("a claim %s exists in %s, and the move needs that name for its read-only view of the data. Rename or remove it, then try again", src.Name, m.Namespace)
-	}
-
-	backups, err := c.BackupState(m.Namespace)
+	plan, err := m.backupPlan()
 	if err != nil {
 		return nil, MovePlan{}, err
 	}
-	if len(backups.Running) > 0 {
-		return nil, MovePlan{}, fmt.Errorf("a backup or restore is running (%s). Try again once it finishes", strings.Join(backups.Running, ", "))
-	}
-	if len(backups.Transfers) > 0 {
-		return nil, MovePlan{}, fmt.Errorf("a migration transfer exists in %s (%s). Try again once the migration finishes", m.Namespace, strings.Join(backups.Transfers, ", "))
-	}
-	plan := MovePlan{Namespace: m.Namespace, Service: m.Service, NoBackup: m.NoBackup}
-	switch {
-	case backups.Configured && backups.LatestCompleted.IsZero():
-		return nil, MovePlan{}, fmt.Errorf("no completed backup covers %s. Run 'kip backup create' and try again", m.Namespace)
-	case backups.Configured:
-		plan.BackupAge = m.now().Sub(backups.LatestCompleted)
-		plan.NoBackup = false
-	case !m.NoBackup:
-		return nil, MovePlan{}, fmt.Errorf("this cluster has no backups, so nothing could restore %s if the move went wrong. "+
-			"Add backups by running kip install again with --backup-storage-bucket and its related flags, or pass --no-backup to move it anyway", m.Service)
-	}
-
 	used, err := c.UsedBytes(pv.Path)
 	if err != nil {
 		return nil, MovePlan{}, err
@@ -958,6 +1038,14 @@ func (m *StorageMove) forward(rec *MoveRecord) error {
 	if done < 0 {
 		return fmt.Errorf("the move record of %s names an unknown step %q", m.Service, rec.Step)
 	}
+	if rec.encrypts() && done < stepIndex(MoveCommitted) {
+		if err := m.dropCommitMark(rec); err != nil {
+			return err
+		}
+		if err := m.requireKey(rec); err != nil {
+			return err
+		}
+	}
 	if done >= stepIndex(MoveStopped) && done < stepIndex(MoveCommitted) {
 		// The stop and the second verification may send the move back to copy again.
 		if err := m.stop(rec); err != nil {
@@ -1041,24 +1129,30 @@ func (m *StorageMove) stop(rec *MoveRecord) error {
 	} else if err := m.dropStrangeHelperPods(rec); err != nil {
 		return err
 	}
-	if err := m.Cluster.MarkService(rec.Namespace, rec.Service, StorageMoveRecordName(rec.ServiceUID)); err != nil {
+	if err := m.Cluster.MarkService(rec.Namespace, rec.Service, rec.mark()); err != nil {
 		return fmt.Errorf("marking %s: %w", rec.Service, err)
 	}
 	save := int32(-1)
 	if resumed {
 		save = rec.Replicas
 	}
-	replicas, err := m.Cluster.StopStatefulSet(rec.Namespace, rec.Service, StorageMoveRecordName(rec.ServiceUID), save)
+	replicas, err := m.Cluster.StopStatefulSet(rec.Namespace, rec.Service, rec.mark(), save)
 	switch {
 	case resumed && errors.Is(err, errStatefulSetGone):
 		// The saved count lets the move resume. The service marker prevents
 		// the controller from recreating the StatefulSet while existing pods drain.
 	case errors.Is(err, errStatefulSetGone):
-		return fmt.Errorf("stopping %s: %w. Run 'kip service storage longhorn %s --rollback' to end the move", rec.Service, err, rec.Service)
+		return fmt.Errorf("stopping %s: %w. Run '%s --rollback' to end the move", rec.Service, err, m.command())
 	case err != nil:
 		return fmt.Errorf("stopping %s: %w", rec.Service, err)
 	default:
 		rec.Replicas, rec.ReplicasSaved = replicas, true
+	}
+	holds := rec.encrypts() && rec.Direction == MoveForward && stepIndex(rec.Step) < stepIndex(MoveReleased)
+	if holds {
+		if err := m.holdCopies(rec); err != nil {
+			return err
+		}
 	}
 	if err := m.waitFor("the pods of "+rec.Service+" to stop", 150, func() (bool, error) {
 		pods, err := m.foreignPods(rec, true)
@@ -1068,6 +1162,9 @@ func (m *StorageMove) stop(rec *MoveRecord) error {
 		return len(pods) == 0, nil
 	}); err != nil {
 		return err
+	}
+	if holds {
+		return m.requireSettledCopies(rec)
 	}
 	if rec.Direction == MoveForward && stepIndex(rec.Step) < stepIndex(MoveReleased) {
 		return m.measureStopped(rec)
@@ -1141,7 +1238,7 @@ func (m *StorageMove) stepAside(rec *MoveRecord, why string) error {
 	if err := m.Cluster.DeleteRecord(StorageMoveRecordName(rec.ServiceUID)); err != nil {
 		return fmt.Errorf("deleting the move record: %w", err)
 	}
-	return fmt.Errorf("%s, so kip stopped the move of %s before changing its storage. The service keeps running on its local volume", why, rec.Service)
+	return fmt.Errorf("%s, so kip stopped the move of %s before changing its storage. The service keeps running on its %s volume", why, rec.Service, m.oldKind())
 }
 
 // measureStopped measures data after writers have stopped and increases the
@@ -1442,23 +1539,33 @@ func (m *StorageMove) retain(rec *MoveRecord) error {
 		return err
 	}
 	if pv == nil || pv.UID != rec.OldPVUID {
-		return fmt.Errorf("the local volume %s of %s is gone or was replaced, so kip stops before touching the claim", rec.OldPV, rec.Service)
+		return fmt.Errorf("the %s volume %s of %s is gone or was replaced, so kip stops before touching the claim", m.oldKind(), rec.OldPV, rec.Service)
 	}
 	if pv.ClaimUID != rec.OldClaimUID {
-		return fmt.Errorf("the local volume %s is no longer bound to the claim the move recorded", rec.OldPV)
+		return fmt.Errorf("the %s volume %s is no longer bound to the claim the move recorded", m.oldKind(), rec.OldPV)
+	}
+	annotations := map[string]*string{
+		platform.RetainedLocalCopyStateAnnotation:     strPtr(platform.RetainedLocalCopyMoving),
+		platform.RetainedLocalCopyServiceAnnotation:   strPtr(rec.Namespace + "/" + rec.Service),
+		retainedServiceUIDAnnotation:                  strPtr(rec.ServiceUID),
+		retainedClaimUIDAnnotation:                    strPtr(rec.OldClaimUID),
+		platform.RetainedLocalCopyUsedBytesAnnotation: strPtr(strconv.FormatInt(rec.UsedBytes, 10)),
+	}
+	if rec.encrypts() {
+		if pv.Handle != rec.SourceHandle {
+			return fmt.Errorf("the volume %s names Longhorn volume %q, not %q as the move recorded, so kip stops before touching the claim", rec.OldPV, pv.Handle, rec.SourceHandle)
+		}
+		annotations[retainedHandleAnnotation] = strPtr(rec.SourceHandle)
+		annotations[retainedKeyAnnotation] = strPtr(rec.KeyFingerprint)
+		annotations[retainedReclaimAnnotation] = strPtr(rec.SourceReclaim)
+	} else {
+		annotations[retainedPathAnnotation] = strPtr(rec.Path)
 	}
 	return m.Cluster.PatchPV(rec.OldPV, PVPatch{
 		ResourceVersion: pv.ResourceVersion,
 		Reclaim:         "Retain",
 		Labels:          map[string]*string{platform.RetainedLocalCopyLabel: strPtr("true")},
-		Annotations: map[string]*string{
-			platform.RetainedLocalCopyStateAnnotation:     strPtr(platform.RetainedLocalCopyMoving),
-			platform.RetainedLocalCopyServiceAnnotation:   strPtr(rec.Namespace + "/" + rec.Service),
-			retainedServiceUIDAnnotation:                  strPtr(rec.ServiceUID),
-			retainedClaimUIDAnnotation:                    strPtr(rec.OldClaimUID),
-			retainedPathAnnotation:                        strPtr(rec.Path),
-			platform.RetainedLocalCopyUsedBytesAnnotation: strPtr(strconv.FormatInt(rec.UsedBytes, 10)),
-		},
+		Annotations:     annotations,
 	})
 }
 
@@ -1471,6 +1578,15 @@ const (
 	// retainedDestinationAnnotation holds the UID of the Longhorn claim the
 	// move verified, so prune can tell it from a later replacement.
 	retainedDestinationAnnotation = "kipper.run/retained-local-copy-destination-uid"
+	// retainedHandleAnnotation names the Longhorn volume behind a copy kept by
+	// a move that encrypted the service's data. Local copies do not carry it.
+	retainedHandleAnnotation = "kipper.run/retained-local-copy-longhorn-volume"
+	// retainedKeyAnnotation holds the fingerprint of the key the data was
+	// encrypted with, so prune can check that the cluster still has it.
+	retainedKeyAnnotation = "kipper.run/retained-local-copy-key-fingerprint"
+	// retainedReclaimAnnotation holds the reclaim policy the volume had before
+	// the move, which a rollback restores.
+	retainedReclaimAnnotation = "kipper.run/retained-local-copy-reclaim"
 )
 
 func retainedAnnotationKeys() []string {
@@ -1482,6 +1598,9 @@ func retainedAnnotationKeys() []string {
 		retainedClaimUIDAnnotation,
 		retainedPathAnnotation,
 		retainedDestinationAnnotation,
+		retainedHandleAnnotation,
+		retainedKeyAnnotation,
+		retainedReclaimAnnotation,
 		platform.RetainedLocalCopyUsedBytesAnnotation,
 	}
 }
@@ -1501,10 +1620,10 @@ func (m *StorageMove) release(rec *MoveRecord) error {
 		return err
 	}
 	if pv == nil || pv.UID != rec.OldPVUID || pv.Reclaim != "Retain" {
-		return fmt.Errorf("the local volume %s of %s is not kept on Retain, so kip stops before releasing its claim", rec.OldPV, rec.Service)
+		return fmt.Errorf("the %s volume %s of %s is not kept on Retain, so kip stops before releasing its claim", m.oldKind(), rec.OldPV, rec.Service)
 	}
 	name := ServiceDataClaim(rec.Service)
-	return m.waitFor("the old claim "+name+" to go", 150, func() (bool, error) {
+	if err := m.waitFor("the old claim "+name+" to go", 150, func() (bool, error) {
 		claim, err := m.Cluster.ReadClaim(rec.Namespace, name)
 		if err != nil {
 			return false, err
@@ -1513,15 +1632,22 @@ func (m *StorageMove) release(rec *MoveRecord) error {
 			return true, nil
 		}
 		return false, m.Cluster.DeleteClaim(rec.Namespace, name, rec.OldClaimUID)
-	})
+	}); err != nil {
+		return err
+	}
+	if rec.encrypts() {
+		_, err := m.waitHandover(rec)
+		return err
+	}
+	return nil
 }
 
 // isMoveClaim reports whether claim is the Longhorn claim this move created,
 // recognized by its annotation, class and planned or grown size when its UID
 // was not recorded.
 func isMoveClaim(rec *MoveRecord, claim *MoveClaim) bool {
-	return claim.Annotations[platform.StorageMoveAnnotation] == StorageMoveRecordName(rec.ServiceUID) &&
-		claim.Class == platform.LonghornSingleClass &&
+	return claim.Annotations[platform.StorageMoveAnnotation] == rec.mark() &&
+		claim.Class == rec.destinationClass() &&
 		(sameQuantity(claim.Size, rec.TargetSize) || (rec.ExpandedTo != "" && sameQuantity(claim.Size, rec.ExpandedTo)))
 }
 
@@ -1550,7 +1676,7 @@ func (m *StorageMove) claim(rec *MoveRecord) error {
 		return err
 	}
 	if existing != nil && !ownDestination(rec, existing) {
-		if !isStrayClaim(existing) {
+		if rec.encrypts() || !isStrayClaim(existing) {
 			return fmt.Errorf("a claim %s that the move did not create exists (class %s, %s). Remove it or run with --rollback", name, existing.Class, strings.ToLower(existing.Phase))
 		}
 		if err := m.requireNoPods(rec); err != nil {
@@ -1569,10 +1695,10 @@ func (m *StorageMove) claim(rec *MoveRecord) error {
 		if err := m.Cluster.CreateClaim(MoveClaim{
 			Namespace:   rec.Namespace,
 			Name:        name,
-			Class:       platform.LonghornSingleClass,
+			Class:       rec.destinationClass(),
 			Size:        rec.TargetSize,
 			Labels:      moveClaimLabels(rec.OldClaimLabels, rec.Service),
-			Annotations: map[string]string{platform.StorageMoveAnnotation: StorageMoveRecordName(rec.ServiceUID)},
+			Annotations: map[string]string{platform.StorageMoveAnnotation: rec.mark()},
 		}); err != nil {
 			return fmt.Errorf("creating the Longhorn claim %s: %w", name, err)
 		}
@@ -1592,6 +1718,9 @@ func (m *StorageMove) claim(rec *MoveRecord) error {
 		return err
 	}
 	rec.NewClaimUID, rec.NewPV = bound.UID, bound.VolumeName
+	if rec.encrypts() {
+		return nil
+	}
 	if raise, err := smallerThan(rec.OriginalStorage, rec.TargetSize); err != nil {
 		return err
 	} else if raise {
@@ -1647,6 +1776,11 @@ func (m *StorageMove) copyData(rec *MoveRecord) error {
 	if err != nil {
 		return err
 	}
+	if rec.encrypts() {
+		if _, err := m.encryptedDestination(rec); err != nil {
+			return err
+		}
+	}
 	if !rec.CopyDone {
 		if err := m.copyGrowingOnce(rec, pv); err != nil {
 			return err
@@ -1654,8 +1788,8 @@ func (m *StorageMove) copyData(rec *MoveRecord) error {
 	}
 	if err := m.verify(rec, pv); err != nil {
 		if errors.Is(err, errCopyDiffers) {
-			return fmt.Errorf("the copy of %s does not match its source when read back from the Longhorn volume, so the service stays stopped with its local copy intact. "+
-				"Run 'kip service storage longhorn %s' to copy again, or add --rollback to return to the local volume. Verification found that %w", rec.Service, rec.Service, err)
+			return fmt.Errorf("the copy of %[1]s does not match its source when read back from the Longhorn volume, so the service stays stopped with its %[2]s copy intact. "+
+				"Run '%[3]s' to copy again, or add --rollback to return to the %[2]s volume. Verification found that %[4]w", rec.Service, m.oldKind(), m.command(), err)
 		}
 		return err
 	}
@@ -1668,8 +1802,8 @@ func (m *StorageMove) retainedSource(rec *MoveRecord) (*MovePV, error) {
 	if err != nil {
 		return nil, err
 	}
-	if pv == nil || pv.UID != rec.OldPVUID {
-		return nil, fmt.Errorf("the retained local volume %s is gone, so there is nothing to copy. Restore %s from a backup", rec.OldPV, rec.Service)
+	if pv == nil || pv.UID != rec.OldPVUID || pv.Handle != rec.SourceHandle {
+		return nil, fmt.Errorf("the retained %s volume %s is gone, so there is nothing to copy. Restore %s from a backup", m.oldKind(), rec.OldPV, rec.Service)
 	}
 	return pv, nil
 }
@@ -1696,8 +1830,8 @@ func (m *StorageMove) copyGrowingOnce(rec *MoveRecord, pv *MovePV) error {
 		err = m.copyOnce(rec, pv)
 	}
 	if errors.As(err, &full) {
-		return fmt.Errorf("the copy of %s ran out of room again on its volume, which kip already grew to %s, so the service stays stopped with its local copy intact. "+
-			"Run 'kip service storage longhorn %s --rollback' to return to the local volume. %s", rec.Service, rec.ExpandedTo, rec.Service, full.detail)
+		return fmt.Errorf("the copy of %[1]s ran out of room again on its volume, which kip already grew to %[2]s, so the service stays stopped with its %[3]s copy intact. "+
+			"Run '%[4]s --rollback' to return to the %[3]s volume. %[5]s", rec.Service, rec.ExpandedTo, m.oldKind(), m.command(), full.detail)
 	}
 	return err
 }
@@ -1748,7 +1882,7 @@ func (m *StorageMove) ensureExpanded(rec *MoveRecord) error {
 	}
 	if current.Cmp(want) < 0 {
 		if err := m.checkExpansion(rec, want.Value()-current.Value(), want.Value()); err != nil {
-			return fmt.Errorf("the copy of %s needs its Longhorn volume grown to %s, and %w. Run the command again once there is room, or add --rollback to return to the local volume", rec.Service, rec.ExpandedTo, err)
+			return fmt.Errorf("the copy of %s needs its Longhorn volume grown to %s, and %w. Run the command again once there is room, or add --rollback to return to the %s volume", rec.Service, rec.ExpandedTo, err, m.oldKind())
 		}
 		if err := m.Cluster.ExpandClaim(rec.Namespace, name, rec.ExpandedTo); err != nil {
 			return fmt.Errorf("growing %s to %s: %w", name, rec.ExpandedTo, err)
@@ -1800,10 +1934,8 @@ func (m *StorageMove) checkExpansion(rec *MoveRecord, added, size int64) error {
 			return err
 		}
 	}
-	if m.CheckRoom != nil {
-		if err := m.CheckRoom(added, dump); err != nil {
-			return err
-		}
+	if err := m.checkRoom(rec.destinationClass(), added, dump); err != nil {
+		return err
 	}
 	res, err := m.Cluster.ResourceState(rec.Namespace)
 	if err != nil {
@@ -1812,7 +1944,7 @@ func (m *StorageMove) checkExpansion(rec *MoveRecord, added, size int64) error {
 	longhorn := *resource.NewQuantity(added+dump, resource.BinarySI)
 	add := corev1.ResourceList{
 		corev1.ResourceRequestsStorage: longhorn,
-		corev1.ResourceName(platform.LonghornSingleClass + ".storageclass.storage.k8s.io/requests.storage"): longhorn,
+		corev1.ResourceName(rec.destinationClass() + ".storageclass.storage.k8s.io/requests.storage"): longhorn,
 	}
 	free := corev1.ResourceList{corev1.ResourceRequestsStorage: *resource.NewQuantity(min(localDump, dump), resource.BinarySI)}
 	if err := quotaRefusal(res.Quotas, "growing the volume of "+rec.Service, func(q corev1.ResourceQuota) (corev1.ResourceList, corev1.ResourceList, error) {
@@ -1871,9 +2003,9 @@ func (m *StorageMove) copyOnce(rec *MoveRecord, pv *MovePV) error {
 			return err
 		}
 		detail := copyFailure(result, "copy")
-		err := fmt.Errorf("the copy of %s failed, so the service stays stopped with its local copy intact. "+
-			"Run 'kip service storage longhorn %s' to copy again, or add --rollback to return to the local volume. %s",
-			rec.Service, rec.Service, detail)
+		err := fmt.Errorf("the copy of %[1]s failed, so the service stays stopped with its %[2]s copy intact. "+
+			"Run '%[3]s' to copy again, or add --rollback to return to the %[2]s volume. %[4]s",
+			rec.Service, m.oldKind(), m.command(), detail)
 		if strings.Contains(result.Log, "No space left on device") {
 			return copyOutOfRoom{err, detail}
 		}
@@ -1908,7 +2040,7 @@ func (m *StorageMove) verify(rec *MoveRecord, pv *MovePV) error {
 	if err := m.waitFor("the Longhorn volume "+rec.NewPV+" to detach", verifyDetachWait, func() (bool, error) {
 		return m.Cluster.VolumeDetached(rec.NewPV)
 	}); err != nil {
-		return fmt.Errorf("%w, so the copy cannot be read back from a fresh mount yet. Run 'kip service storage longhorn %s' again to verify it", err, rec.Service)
+		return fmt.Errorf("%w, so the copy cannot be read back from a fresh mount yet. Run '%s' again to verify it", err, m.command())
 	}
 	if err := m.freshSourceView(rec, pv); err != nil {
 		return err
@@ -1934,7 +2066,7 @@ func (m *StorageMove) verify(rec *MoveRecord, pv *MovePV) error {
 		if derr := m.deletePod(rec.Namespace, name); derr != nil {
 			m.printf("Deleting the verify pod %s failed: %v\n", name, derr)
 		}
-		return fmt.Errorf("%w. The copy is kept: run 'kip service storage longhorn %s' to verify it again, or add --rollback to return to the local volume", err, rec.Service)
+		return fmt.Errorf("%w. The copy is kept: run '%s' to verify it again, or add --rollback to return to the %s volume", err, m.command(), m.oldKind())
 	}
 	if err := m.deletePod(rec.Namespace, name); err != nil {
 		return err
@@ -1954,9 +2086,9 @@ func (m *StorageMove) verify(rec *MoveRecord, pv *MovePV) error {
 	if err := m.save(rec); err != nil {
 		return err
 	}
-	return fmt.Errorf("the verification of the copy of %s did not finish, so the service stays stopped with its local copy intact. "+
-		"Run 'kip service storage longhorn %s' to verify again, or add --rollback to return to the local volume. %s",
-		rec.Service, rec.Service, copyFailure(result, "verification"))
+	return fmt.Errorf("the verification of the copy of %[1]s did not finish, so the service stays stopped with its %[2]s copy intact. "+
+		"Run '%[3]s' to verify again, or add --rollback to return to the %[2]s volume. %[4]s",
+		rec.Service, m.oldKind(), m.command(), copyFailure(result, "verification"))
 }
 
 // ownCopy matches the pod against the recorded UID and accepts an active pod
@@ -1984,6 +2116,11 @@ func (m *StorageMove) startCopy(rec *MoveRecord, pv *MovePV, pod CopyPod) error 
 	if err := m.removeCopyPod(rec); err != nil {
 		return err
 	}
+	if rec.encrypts() {
+		if err := m.requireKey(rec); err != nil {
+			return err
+		}
+	}
 	if err := m.freshSourceView(rec, pv); err != nil {
 		return err
 	}
@@ -1999,10 +2136,13 @@ func (m *StorageMove) startCopy(rec *MoveRecord, pv *MovePV, pod CopyPod) error 
 	return nil
 }
 
-// freshSourceView replaces the read-only view of the retained directory
-// with a new one and waits for its claim to bind. No pod may mount the
-// view when it is called.
+// freshSourceView replaces the read-only view of a retained local directory
+// or binds an encryption move's temporary claim to its original source volume.
+// It waits for the source claim to bind. No pod may mount the view when called.
 func (m *StorageMove) freshSourceView(rec *MoveRecord, pv *MovePV) error {
+	if rec.encrypts() {
+		return m.bindSource(rec)
+	}
 	src := moveSource(rec)
 	src.Capacity = pv.Capacity
 	if err := m.removeSource(rec); err != nil {
@@ -2044,7 +2184,7 @@ func copyFailure(r CopyResult, what string) string {
 }
 
 // afterCopy removes the move's helper pods and its source view, then the
-// local dump claim.
+// old dump claim.
 func (m *StorageMove) afterCopy(rec *MoveRecord) error {
 	if err := m.removeCopyPod(rec); err != nil {
 		return err
@@ -2067,7 +2207,7 @@ func (m *StorageMove) requireDestination(rec *MoveRecord) error {
 	if stepIndex(rec.Step) >= stepIndex(MoveCommitted) {
 		return fmt.Errorf("the claim %s is not the Longhorn claim the move created, so %s stays stopped. The copied data is in volume %s", name, rec.Service, rec.NewPV)
 	}
-	return fmt.Errorf("the claim %s is not the Longhorn claim the move created, so kip stops before using it. Run the command with --rollback to return to the local volume", name)
+	return fmt.Errorf("the claim %s is not the Longhorn claim the move created, so kip stops before using it. Run the command with --rollback to return to the %s volume", name, m.oldKind())
 }
 
 // removeCopyPod deletes the copy and verify pods and, once they are gone, the
@@ -2086,10 +2226,14 @@ func (m *StorageMove) removeCopyPod(rec *MoveRecord) error {
 	return m.removeSource(rec)
 }
 
-// removeSource deletes the source view after checking its path and Retain
-// policy, which protects the data when its bound claim is deleted. Matching
-// names alone are insufficient to delete either the claim or the volume.
+// removeSource deletes a local source view after checking its path and Retain
+// policy, which protects the data when its bound claim is deleted. For an
+// encryption move, it releases only the temporary source claim and keeps the
+// original volume. Matching names alone are insufficient to authorize deletion.
 func (m *StorageMove) removeSource(rec *MoveRecord) error {
+	if rec.encrypts() {
+		return m.releaseSource(rec)
+	}
 	src := moveSource(rec)
 	pv, err := m.Cluster.ReadPV(src.PV)
 	if err != nil {
@@ -2168,7 +2312,7 @@ func (m *StorageMove) releaseDump(rec *MoveRecord) error {
 		return nil
 	}
 	if err := m.Cluster.DeleteClaim(rec.Namespace, rec.DumpClaim, claim.UID); err != nil {
-		return fmt.Errorf("deleting the local dump volume %s: %w", rec.DumpClaim, err)
+		return fmt.Errorf("deleting the %s dump volume %s: %w", m.oldKind(), rec.DumpClaim, err)
 	}
 	return m.waitGone(rec.Namespace, rec.DumpClaim, claim.UID)
 }
@@ -2179,7 +2323,13 @@ func (m *StorageMove) commit(rec *MoveRecord) error {
 	if err := m.requireDestination(rec); err != nil {
 		return err
 	}
-	return m.requireNoPods(rec)
+	if err := m.requireNoPods(rec); err != nil {
+		return err
+	}
+	if rec.encrypts() {
+		return m.commitEncryption(rec)
+	}
+	return nil
 }
 
 // finish ends a committed move: the retained copy is marked moved, the
@@ -2190,21 +2340,27 @@ func (m *StorageMove) finish(rec *MoveRecord) error {
 	}
 	// The data is on the verified Longhorn claim by now, so a retained copy
 	// that is already gone does not keep the service from starting.
-	pv, err := m.Cluster.ReadPV(rec.OldPV)
-	if err != nil {
-		return err
+	var pv *MovePV
+	if rec.OldPV != "" {
+		var err error
+		if pv, err = m.Cluster.ReadPV(rec.OldPV); err != nil {
+			return err
+		}
 	}
 	if pv != nil && pv.UID == rec.OldPVUID {
 		if err := m.Cluster.PatchPV(rec.OldPV, PVPatch{ResourceVersion: pv.ResourceVersion, Annotations: map[string]*string{
-			platform.RetainedLocalCopyStateAnnotation:   strPtr(platform.RetainedLocalCopyMoved),
+			platform.RetainedLocalCopyStateAnnotation:   strPtr(rec.keptState()),
 			platform.RetainedLocalCopyMovedAtAnnotation: strPtr(m.now().UTC().Format(time.RFC3339)),
 			retainedDestinationAnnotation:               strPtr(rec.NewClaimUID),
 		}}); err != nil {
-			return fmt.Errorf("marking the local copy %s as moved: %w", rec.OldPV, err)
+			return fmt.Errorf("marking the %s copy %s as moved: %w", m.oldKind(), rec.OldPV, err)
 		}
 	}
 	if err := m.restart(rec); err != nil {
 		return err
+	}
+	if rec.encrypts() {
+		return m.reportEncrypted(rec, pv != nil && pv.UID == rec.OldPVUID)
 	}
 	if pv == nil || pv.UID != rec.OldPVUID {
 		m.printf("Moved %s onto Longhorn. Its old local directory is already gone.\n", rec.Service)
@@ -2276,10 +2432,15 @@ func rollbackIndex(step string) int {
 	return -1
 }
 
-// rollback returns an unfinished move to the retained local volume. Each step
+// rollback returns an unfinished move to the retained source volume. Each step
 // decides from the live objects, since a forward step may have half-run.
 func (m *StorageMove) rollback(rec *MoveRecord) error {
-	m.printf("Rolling back the move of %s to its local volume...\n", rec.Service)
+	m.printf("Rolling back the move of %s to its %s volume...\n", rec.Service, m.oldKind())
+	if rec.encrypts() {
+		if err := m.dropCommitMark(rec); err != nil {
+			return err
+		}
+	}
 	// Rebinding needs the fence until the restart lifts it, which is all
 	// that remains once the rollback is done.
 	if rec.stopped() && rollbackIndex(rec.Step) < rollbackIndex(MoveRollbackDone) {
@@ -2314,7 +2475,7 @@ func (m *StorageMove) rollback(rec *MoveRecord) error {
 	if err := m.restart(rec); err != nil {
 		return err
 	}
-	m.printf("Rolled back %s. It runs on its local volume again.\n", rec.Service)
+	m.printf("Rolled back %s. It runs on its %s volume again.\n", rec.Service, m.oldKind())
 	return nil
 }
 
@@ -2339,14 +2500,14 @@ func (m *StorageMove) rollbackClean(rec *MoveRecord) error {
 		return err
 	}
 	if pv == nil || pv.UID != rec.OldPVUID {
-		return fmt.Errorf("the retained local volume %s is gone, so there is nothing to roll back to. Restore %s from a backup", rec.OldPV, rec.Service)
+		return fmt.Errorf("the retained %s volume %s is gone, so there is nothing to roll back to. Restore %s from a backup", m.oldKind(), rec.OldPV, rec.Service)
 	}
 	switch {
 	case claim == nil, boundToRetained(claim, pv):
 		return nil
 	case claim.Annotations[StorageMoveRollbackAnnotation] == StorageMoveRecordName(rec.ServiceUID):
 		return nil
-	case ownDestination(rec, claim), isStrayClaim(claim):
+	case ownDestination(rec, claim), !rec.encrypts() && isStrayClaim(claim):
 		if err := m.requireNoPods(rec); err != nil {
 			return err
 		}
@@ -2377,7 +2538,7 @@ func (m *StorageMove) rollbackBind(rec *MoveRecord) error {
 		return err
 	}
 	if pv == nil || pv.UID != rec.OldPVUID {
-		return fmt.Errorf("the retained local volume %s is gone", rec.OldPV)
+		return fmt.Errorf("the retained %s volume %s is gone", m.oldKind(), rec.OldPV)
 	}
 	claim, err := m.Cluster.ReadClaim(rec.Namespace, name)
 	if err != nil {
@@ -2385,17 +2546,25 @@ func (m *StorageMove) rollbackBind(rec *MoveRecord) error {
 	}
 	if !boundToRetained(claim, pv) {
 		if claim == nil {
+			class, annotations := platform.LocalPathClass, map[string]string{StorageMoveRollbackAnnotation: StorageMoveRecordName(rec.ServiceUID)}
+			if rec.encrypts() {
+				if pv, err = m.waitHandover(rec); err != nil {
+					return err
+				}
+				class = rec.SourceClass
+				annotations[platform.StorageMoveAnnotation] = StorageMoveRecordName(rec.ServiceUID)
+			}
 			if err := m.Cluster.PatchPV(rec.OldPV, PVPatch{ResourceVersion: pv.ResourceVersion, RebindTo: &ClaimRef{Namespace: rec.Namespace, Name: name}}); err != nil {
 				return fmt.Errorf("freeing %s for its claim: %w", rec.OldPV, err)
 			}
 			if err := m.Cluster.CreateClaim(MoveClaim{
 				Namespace:   rec.Namespace,
 				Name:        name,
-				Class:       platform.LocalPathClass,
+				Class:       class,
 				VolumeName:  rec.OldPV,
 				Size:        pv.Capacity,
 				Labels:      moveClaimLabels(rec.OldClaimLabels, rec.Service),
-				Annotations: map[string]string{StorageMoveRollbackAnnotation: StorageMoveRecordName(rec.ServiceUID)},
+				Annotations: annotations,
 			}); err != nil {
 				return fmt.Errorf("creating the claim on %s: %w", rec.OldPV, err)
 			}
@@ -2412,7 +2581,7 @@ func (m *StorageMove) rollbackBind(rec *MoveRecord) error {
 				return false, err
 			}
 			if p == nil || p.UID != rec.OldPVUID {
-				return false, fmt.Errorf("the local volume %s was replaced while its claim was binding", rec.OldPV)
+				return false, fmt.Errorf("the %s volume %s was replaced while its claim was binding", m.oldKind(), rec.OldPV)
 			}
 			claim, pv = c, p
 			return boundToRetained(c, p), nil
@@ -2426,10 +2595,10 @@ func (m *StorageMove) rollbackBind(rec *MoveRecord) error {
 	return nil
 }
 
-// rollbackRestore gives the volume back its delete policy and the service
-// its original storage setting. Delete hands the volume to the provisioner
-// once its claim goes, so the binding is checked again first. A saved
-// checkpoint cannot establish the claim's current state.
+// rollbackRestore gives the volume back its reclaim policy and the service
+// its original storage setting. Local volumes use Delete, which hands the
+// volume to the provisioner once its claim is gone, so the binding is checked
+// again first. A saved checkpoint cannot establish the claim's current state.
 func (m *StorageMove) rollbackRestore(rec *MoveRecord) error {
 	if err := m.rollbackBind(rec); err != nil {
 		return err
@@ -2443,19 +2612,28 @@ func (m *StorageMove) rollbackRestore(rec *MoveRecord) error {
 		return err
 	}
 	if pv == nil || pv.UID != rec.OldPVUID || !boundToRetained(claim, pv) || claim.Deleting {
-		return fmt.Errorf("the local volume %s is no longer bound to the claim of %s, so kip keeps it on Retain. Run the command with --rollback again", rec.OldPV, rec.Service)
+		return fmt.Errorf("the %s volume %s is no longer bound to the claim of %s, so kip keeps it on Retain. Run the command with --rollback again", m.oldKind(), rec.OldPV, rec.Service)
 	}
 	annotations := map[string]*string{}
 	for _, k := range retainedAnnotationKeys() {
 		annotations[k] = nil
 	}
+	reclaim := "Delete"
+	if rec.encrypts() {
+		reclaim = rec.SourceReclaim
+	}
 	if err := m.Cluster.PatchPV(rec.OldPV, PVPatch{
 		ResourceVersion: pv.ResourceVersion,
-		Reclaim:         "Delete",
+		Reclaim:         reclaim,
 		Labels:          map[string]*string{platform.RetainedLocalCopyLabel: nil},
 		Annotations:     annotations,
 	}); err != nil {
 		return fmt.Errorf("restoring %s: %w", rec.OldPV, err)
+	}
+	if rec.encrypts() {
+		if err := m.Encryption.AnnotateClaim(rec.Namespace, claim.Name, claim.UID, map[string]*string{platform.StorageMoveAnnotation: nil}); err != nil {
+			return fmt.Errorf("releasing the claim %s for copy changes: %w", claim.Name, err)
+		}
 	}
 	svc, err := m.Cluster.ReadService(rec.Namespace, rec.Service)
 	if err != nil {

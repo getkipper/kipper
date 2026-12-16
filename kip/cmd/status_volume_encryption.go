@@ -20,6 +20,7 @@ import (
 
 	"github.com/getkipper/kipper/controller/pkg/platform"
 	"github.com/getkipper/kipper/kip/internal/installer"
+	"github.com/getkipper/kipper/kip/internal/manifest"
 	"github.com/getkipper/kipper/kip/internal/service"
 )
 
@@ -153,10 +154,30 @@ func reportVolumeEncryption(ctx context.Context, out io.Writer, client kubernete
 		for _, name := range volumes.plaintext {
 			say(out, "         %s\n", name)
 		}
+		if names := servicesOnVolumes(ctx, dyn, volumes.plaintext); rec.State == "on" && len(names) > 0 {
+			say(out, "       Encrypt a service's data with 'kip service storage encrypt <name>', which stops the service while its data is copied: %s\n", strings.Join(names, ", "))
+		}
 	}
 	reportUnencryptedLocalVolumes(ctx, out, client)
 	say(out, "%s", classes.String())
 	say(out, "%s", key.String())
+}
+
+// servicesOnVolumes returns the sorted namespace/name pairs of the services
+// whose data claim is among claims, or nil if services cannot be read.
+func servicesOnVolumes(ctx context.Context, dyn dynamic.Interface, claims []string) []string {
+	services, err := dyn.Resource(manifest.ServiceGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil
+	}
+	var names []string
+	for _, s := range services.Items {
+		if slices.Contains(claims, s.GetNamespace()+"/"+installer.ServiceDataClaim(s.GetName())) {
+			names = append(names, s.GetNamespace()+"/"+s.GetName())
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // reportUnencryptedLocalVolumes reports bound local and host-path volumes,

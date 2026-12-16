@@ -165,6 +165,24 @@ func encryptedRenderGates(client CommandRunner, rec *VolumeEncryptionRecord) err
 		return errors.New("kip has not checked the backup schedules for volume encryption yet. Run 'kip cluster volume-encryption enable' to finish, then run this command again")
 	}
 
+	if err := requireRecordedKey(client, rec); err != nil {
+		return err
+	}
+
+	blockers, err := longhornEncryptionBlockers(client)
+	if err != nil {
+		return err
+	}
+	if len(blockers) > 0 {
+		return fmt.Errorf("creating or updating the encrypted Longhorn storage classes is blocked. %s", strings.Join(blockers, ". "))
+	}
+
+	return shareManagerPinEnforced(client)
+}
+
+// requireRecordedKey returns an error that says what to do unless the key
+// Secret holds the recorded key in the form kip writes, excluded from backups.
+func requireRecordedKey(client CommandRunner, rec *VolumeEncryptionRecord) error {
 	live, err := readVolumeKeySecret(client)
 	if err != nil {
 		return err
@@ -180,16 +198,7 @@ func encryptedRenderGates(client CommandRunner, rec *VolumeEncryptionRecord) err
 	case !live.safe():
 		return fmt.Errorf("the key Secret %s lacks its backup exclusion label or keeps a copy of the key in its last-applied annotation, so a backup could copy the key. %s, then run this command again", secret, RewriteKeyAdvice(*rec))
 	}
-
-	blockers, err := longhornEncryptionBlockers(client)
-	if err != nil {
-		return err
-	}
-	if len(blockers) > 0 {
-		return fmt.Errorf("creating or updating the encrypted Longhorn storage classes is blocked. %s", strings.Join(blockers, ". "))
-	}
-
-	return shareManagerPinEnforced(client)
+	return nil
 }
 
 // shareManagerPinBound returns an error unless the share-manager pin policy

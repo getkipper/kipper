@@ -22,7 +22,7 @@ spec:
         oldObject == null || !has(oldObject.metadata.labels) ||
         !('kipper.run/storage-move' in oldObject.metadata.labels) ||
         oldObject.metadata.labels['kipper.run/storage-move'] != 'true'
-      message: "This namespace holds a volume moving to Longhorn. Finish the move with 'kip service storage longhorn <service>' or undo it with --rollback, then delete the namespace."
+      message: "This namespace holds a volume moving to Longhorn or onto an encrypted volume. Use the command that started the move, 'kip service storage longhorn <service>' or 'kip service storage encrypt <service>', to finish it or undo it with --rollback. Then delete the namespace."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

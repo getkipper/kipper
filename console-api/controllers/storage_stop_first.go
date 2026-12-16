@@ -226,7 +226,7 @@ func (s storageConverter) stop(ctx context.Context, pvc *corev1.PersistentVolume
 			return nil, err
 		}
 		if sts.Annotations[platform.StorageMoveAnnotation] != "" {
-			return nil, errStorageMoveHolds
+			return nil, storageMoveHold{sts.Annotations[platform.StorageMoveAnnotation]}
 		}
 		replicas := int32(1)
 		if sts.Spec.Replicas != nil {
@@ -263,6 +263,12 @@ func podList(pods []string) string {
 // Later reconciles wait at the service's move gate while that marker remains.
 var errStorageMoveHolds = goerrors.New("a storage move holds the StatefulSet, so the copy change waits for the move")
 
+// storageMoveHold is errStorageMoveHolds with the mark of the move.
+type storageMoveHold struct{ mark string }
+
+func (h storageMoveHold) Error() string { return errStorageMoveHolds.Error() }
+func (h storageMoveHold) Unwrap() error { return errStorageMoveHolds }
+
 // keepStopped scales the StatefulSet to zero unless it is there already, so
 // a scale-up by anything else is undone while the stop lasts.
 func (s storageConverter) keepStopped(ctx context.Context, namespace string) error {
@@ -274,7 +280,7 @@ func (s storageConverter) keepStopped(ctx context.Context, namespace string) err
 		return err
 	}
 	if sts.Annotations[platform.StorageMoveAnnotation] != "" {
-		return errStorageMoveHolds
+		return storageMoveHold{sts.Annotations[platform.StorageMoveAnnotation]}
 	}
 	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
 		return nil
@@ -541,7 +547,7 @@ func (s storageConverter) restore(ctx context.Context, pvc *corev1.PersistentVol
 		case err != nil:
 			return false, fmt.Errorf("reading the StatefulSet %s: %w", s.StatefulSet, err)
 		case read.Annotations[platform.StorageMoveAnnotation] != "":
-			return false, errStorageMoveHolds
+			return false, storageMoveHold{read.Annotations[platform.StorageMoveAnnotation]}
 		default:
 			sts = &read
 		}

@@ -98,7 +98,7 @@ func (s storageConverter) waitForMove(ctx context.Context, pvc *corev1.Persisten
 	case err != nil:
 		return fmt.Errorf("reading the StatefulSet %s: %w", s.StatefulSet, err)
 	case sts.Annotations[platform.StorageMoveAnnotation] != "":
-		return errStorageMoveHolds
+		return storageMoveHold{sts.Annotations[platform.StorageMoveAnnotation]}
 	}
 	return nil
 }
@@ -418,9 +418,10 @@ func (s storageConverter) convertOrBlock(ctx context.Context, pvc *corev1.Persis
 	if err == nil {
 		return c, nil
 	}
-	if goerrors.Is(err, errStorageMoveHolds) {
+	var hold storageMoveHold
+	if goerrors.As(err, &hold) {
 		return &metav1.Condition{Type: kipperv1.ConditionStorageCopies, Status: metav1.ConditionFalse, Reason: kipperv1.StorageCopiesMoving,
-			Message: storageMoveMessage(s.StatefulSet)}, nil
+			Message: storageMoveMessage(hold.mark, s.StatefulSet)}, nil
 	}
 	transient := errors.IsConflict(err) || errors.IsTimeout(err) || errors.IsServerTimeout(err) || errors.IsTooManyRequests(err)
 	if !transient {

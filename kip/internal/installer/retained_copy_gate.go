@@ -14,16 +14,24 @@ import (
 )
 
 // RetainedCopyReadyFor is how long a moved service's pod must have been Ready
-// before its local copy can be deleted.
+// before its retained copy can be deleted.
 const RetainedCopyReadyFor = time.Hour
 
-// RetainedCopySoak is how long after a move a healthy service's local copy is
+// RetainedCopySoak is how long after a move a healthy service's retained copy is
 // kept when no backup holds its data from Longhorn.
 const RetainedCopySoak = 24 * time.Hour
 
 // RetainedDestinationAnnotation on a retained volume holds the UID of the
 // Longhorn claim its move verified.
 const RetainedDestinationAnnotation = retainedDestinationAnnotation
+
+// RetainedHandleAnnotation names the Longhorn volume behind a copy kept by a
+// move that encrypted its service's data, and RetainedKeyAnnotation the
+// fingerprint of the key the data was encrypted with.
+const (
+	RetainedHandleAnnotation = retainedHandleAnnotation
+	RetainedKeyAnnotation    = retainedKeyAnnotation
+)
 
 const (
 	retainedDataVolume    = "data"
@@ -67,12 +75,18 @@ type VeleroPodVolumeBackup struct {
 
 // RetainedCopyFacts is the live state behind the decision on one moved copy.
 // A nil Claim, ServiceState or Pod means the object does not exist. A zero
-// MovedAt means the move recorded no valid time.
+// MovedAt means the move recorded no valid time. Unencrypted marks a Longhorn
+// volume kept by a move that encrypted the service's data. For such a copy,
+// InUse says what still uses the volume, and KeyProblem why the key that
+// decrypts the service's new volume cannot be relied on.
 type RetainedCopyFacts struct {
 	Namespace        string
 	Service          string
 	Destination      string
 	MovedAt          time.Time
+	Unencrypted      bool
+	InUse            string
+	KeyProblem       string
 	Claim            *corev1.PersistentVolumeClaim
 	ServiceState     *RetainedService
 	Pod              *corev1.Pod
@@ -103,17 +117,25 @@ type RetainedCopyDecision struct {
 	ConsistentBackups bool
 }
 
-// DecideRetainedCopy decides whether a moved local copy can be deleted.
+// DecideRetainedCopy decides whether a retained copy can be deleted.
 // The service's data claim must be the bound Longhorn claim the move verified
 // and any remaining service must have no move mark, or the service and claim
 // must both be gone. With a remaining claim, the service's pod must be Ready
 // on it for RetainedCopyReadyFor, and neither the service's status nor the
 // claim's stop record may indicate an unfinished copy change.
 // A qualifying backup from Longhorn or RetainedCopySoak since the move is
-// also required. Waivers skip only the
-// health or backup wait checks they name. This function reads no external state.
+// also required. Waivers skip only the health or backup wait checks they name.
+// An unencrypted copy stays while it is in use or its service depends on a key
+// that cannot be relied on, regardless of waivers. This function reads no
+// external state.
 func DecideRetainedCopy(f RetainedCopyFacts, now time.Time, w PruneWaivers) RetainedCopyDecision {
+	if f.InUse != "" {
+		return RetainedCopyDecision{Note: "kept: " + f.InUse}
+	}
 	prunable, gone, note := retainedCopyVerdict(f)
+	if prunable && !gone && f.KeyProblem != "" {
+		return RetainedCopyDecision{Note: "kept: this copy is the only readable one if the key of the encrypted volume is lost, and " + f.KeyProblem}
+	}
 	if !prunable || gone {
 		return RetainedCopyDecision{Prunable: prunable, Gone: gone, Note: note}
 	}
@@ -195,7 +217,7 @@ func retainedCopyVerdict(f RetainedCopyFacts) (prunable, gone bool, note string)
 		return false, false, "kept: the service's data volume was replaced after the move, so this copy may hold the only original data"
 	}
 	if f.ServiceState != nil && f.ServiceState.MoveMark != "" {
-		return false, false, fmt.Sprintf("kept: its move is unfinished. Finish it with 'kip service storage longhorn %s --project %s'", f.Service, f.Namespace)
+		return false, false, fmt.Sprintf("kept: its move is unfinished. Finish it with '%s --project %s'", platform.StorageMoveCommand(f.ServiceState.MoveMark, f.Service), f.Namespace)
 	}
 	if note := copiesChangeNote(f); note != "" {
 		return false, false, note
@@ -306,16 +328,18 @@ func roundUp(d time.Duration) string {
 // kubectl. It lists Velero's backups at most once.
 type retainedCopyReader struct {
 	cluster KubectlMoveCluster
+	pvs     *corev1.PersistentVolumeList
 	velero  *struct {
 		backups []VeleroBackup
 		pvbs    []VeleroPodVolumeBackup
 	}
 }
 
-// facts reads the state for the retained volume with annotations a. The pod
-// and backups are read only when the checks on the data claim pass, since the
-// decision needs them only then.
-func (r *retainedCopyReader) facts(a map[string]string) (RetainedCopyFacts, error) {
+// facts reads the state for the retained volume. The pod and backups are read
+// only when the checks on the data claim pass, since the decision needs them
+// only then.
+func (r *retainedCopyReader) facts(pv *MovePV) (RetainedCopyFacts, error) {
+	a := pv.Annotations
 	ns, svc, _ := strings.Cut(a[platform.RetainedLocalCopyServiceAnnotation], "/")
 	f := RetainedCopyFacts{Namespace: ns, Service: svc, Destination: a[retainedDestinationAnnotation]}
 	f.MovedAt, _ = time.Parse(time.RFC3339, a[platform.RetainedLocalCopyMovedAtAnnotation])
@@ -336,6 +360,15 @@ func (r *retainedCopyReader) facts(a map[string]string) (RetainedCopyFacts, erro
 	}
 	if s != nil {
 		f.ServiceState = &RetainedService{MoveMark: s.Mark, ConsistentBackups: s.ConsistentBackups, CopiesChange: s.CopiesChange}
+	}
+	if handle := a[retainedHandleAnnotation]; handle != "" {
+		f.Unencrypted = true
+		if f.InUse, err = r.inUse(pv, handle); err != nil {
+			return f, err
+		}
+		if f.NeedsServiceHealth() {
+			f.KeyProblem = r.keyProblem(&claim, a[retainedKeyAnnotation])
+		}
 	}
 	if !f.NeedsServiceHealth() {
 		return f, nil
@@ -363,6 +396,55 @@ func (r *retainedCopyReader) facts(a map[string]string) (RetainedCopyFacts, erro
 	}
 	f.Backups, f.PodVolumeBackups = r.velero.backups, r.velero.pvbs
 	return f, nil
+}
+
+// inUse explains why the retained volume cannot be deleted: its handle changed,
+// a claim still binds it, or another persistent volume references its handle.
+// It returns an empty string when these checks pass and caches the volume list.
+func (r *retainedCopyReader) inUse(pv *MovePV, handle string) (string, error) {
+	switch {
+	case pv.Handle != handle:
+		return "its persistent volume no longer names the Longhorn volume the move recorded", nil
+	case pv.Phase == string(corev1.VolumeBound):
+		return fmt.Sprintf("the claim %s/%s still uses it", pv.ClaimNamespace, pv.ClaimName), nil
+	}
+	if r.pvs == nil {
+		pvs := &corev1.PersistentVolumeList{}
+		if err := kubectlJSON(r.cluster.Server, "the persistent volumes", "kubectl get pv -o json", pvs); err != nil {
+			return "", err
+		}
+		r.pvs = pvs
+	}
+	for _, other := range r.pvs.Items {
+		if other.Name != pv.Name && other.Spec.CSI != nil && other.Spec.CSI.VolumeHandle == handle {
+			return fmt.Sprintf("the volume %s uses the same Longhorn volume", other.Name), nil
+		}
+	}
+	return "", nil
+}
+
+// keyProblem says why the key the service's data was encrypted with, known by
+// its fingerprint, cannot be relied on now, or "".
+func (r *retainedCopyReader) keyProblem(claim *corev1.PersistentVolumeClaim, fingerprint string) string {
+	class := ""
+	if claim.Spec.StorageClassName != nil {
+		class = *claim.Spec.StorageClassName
+	}
+	current, err := r.cluster.EncryptionKey(class)
+	if err != nil {
+		return err.Error()
+	}
+	return KeyChangedProblem(fingerprint, current)
+}
+
+// KeyChangedProblem compares the recorded and current key fingerprints.
+// It returns an empty string only when both are nonempty and equal. Otherwise,
+// it explains the mismatch and how to restore the key that encrypted the data.
+func KeyChangedProblem(recorded, current string) string {
+	if recorded == current && current != "" {
+		return ""
+	}
+	return fmt.Sprintf("the cluster's key (fingerprint %s) is not the one the data was encrypted with (%s). Restore that key with 'kip cluster volume-encryption key import --from <file>'", current, recorded)
 }
 
 // veleroList reads a Velero list. A cluster without Velero reads as an empty

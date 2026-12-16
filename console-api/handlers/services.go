@@ -191,9 +191,10 @@ func (s *Services) Delete(w http.ResponseWriter, r *http.Request) {
 	// console-api has admin admission privileges, so this check protects moving
 	// services from console users. The version checks on the data-deletion mark
 	// and delete below also catch a storage move marked after this read.
-	if svc.Annotations[platform.StorageMoveAnnotation] != "" {
+	if mark := svc.Annotations[platform.StorageMoveAnnotation]; mark != "" {
 		respondError(w, http.StatusConflict, fmt.Sprintf(
-			"service %q is moving its volume to Longhorn. An admin finishes the move with 'kip service storage longhorn %s', or undoes it with --rollback, before it can be deleted", name, name))
+			"service %q is moving its volume to %s. An admin finishes the move with '%s', or undoes it with --rollback, before it can be deleted",
+			name, platform.StorageMoveDestination(mark), platform.StorageMoveCommand(mark, name)))
 		return
 	}
 
