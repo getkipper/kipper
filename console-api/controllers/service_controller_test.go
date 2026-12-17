@@ -2037,6 +2037,61 @@ func TestReconcileUIIngress_RefusesACollidingRouteName(t *testing.T) {
 	assert.Equal(t, reasonRouteNameTaken, cond.Reason)
 }
 
+func TestReconcileUIIngress_ClaimsItsHost(t *testing.T) {
+	svc := uiCatalogFixtureSvc()
+	const host = "mailhog-blog-test.example.com"
+	newReconciler := func(objects ...crclient.Object) *ServiceReconciler {
+		return &ServiceReconciler{
+			Client: crfake.NewClientBuilder().WithScheme(testScheme()).
+				WithObjects(append(objects, svc, namespaceObj(svc.Namespace), namespaceObj("project-b"))...).
+				WithStatusSubresource(svc).Build(),
+			Scheme: testScheme(), Domain: "example.com",
+			ConsoleAuthCheckURL: "https://console.example.com/api/v1/auth/check",
+		}
+	}
+	ctx := context.Background()
+
+	t.Run("an app in another project cannot take it", func(t *testing.T) {
+		app := appWithRoute("phish", "project-b", host)
+		r := newReconciler(app)
+		require.NoError(t, r.reconcileUIIngress(ctx, svc.DeepCopy()))
+		require.True(t, ingressExists(t, r.Client, svc.Namespace, "mailhog-ui"))
+
+		apps := &AppReconciler{Client: r.Client, Scheme: testScheme(), Domain: "example.com"}
+		require.NoError(t, apps.reconcileIngress(ctx, app))
+		assert.False(t, ingressExists(t, r.Client, "project-b", "phish"))
+	})
+
+	t.Run("a host another project holds withdraws the UI", func(t *testing.T) {
+		serving := platformIngress("mailhog-ui", svc.Namespace, host)
+		serving.Labels = map[string]string{"app": svc.Name, kipperLabel: kipperValue}
+		r := newReconciler(routeClaim(host, "project-b"), serving)
+		var stored kipperv1.Service
+		require.NoError(t, r.Get(ctx, crclient.ObjectKeyFromObject(svc), &stored))
+		require.NoError(t, r.reconcileUIIngress(ctx, &stored))
+
+		assert.False(t, ingressExists(t, r.Client, svc.Namespace, "mailhog-ui"))
+		require.NoError(t, r.Get(ctx, crclient.ObjectKeyFromObject(svc), &stored))
+		cond := meta.FindStatusCondition(stored.Status.Conditions, kipperv1.ConditionRouteReady)
+		require.NotNil(t, cond)
+		assert.Equal(t, `service UI host "`+host+`" is already claimed by another project`, cond.Message)
+		assert.Equal(t, routeNameTakenRetry, serviceRouteNameRetry(&stored), "the UI returns once the host is free")
+	})
+
+	t.Run("a refused UI leaves an app's Ingress of the same name", func(t *testing.T) {
+		app := appWithRoute("mailhog-ui", svc.Namespace, "shop.example.net")
+		app.UID = "uid-app"
+		r := newReconciler(routeClaim(host, "project-b"), app)
+		apps := &AppReconciler{Client: r.Client, Scheme: testScheme(), Domain: "example.com"}
+		require.NoError(t, apps.reconcileIngress(ctx, app))
+
+		var stored kipperv1.Service
+		require.NoError(t, r.Get(ctx, crclient.ObjectKeyFromObject(svc), &stored))
+		require.NoError(t, r.reconcileUIIngress(ctx, &stored))
+		assert.True(t, ingressExists(t, r.Client, svc.Namespace, "mailhog-ui"))
+	})
+}
+
 func TestServiceRouteNameRetry(t *testing.T) {
 	svc := &kipperv1.Service{}
 	assert.Zero(t, serviceRouteNameRetry(svc))

@@ -12,17 +12,17 @@ import (
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 )
 
-// resourceTypeLabel distinguishes the children of the three workload kinds,
-// which are otherwise labelled identically and may share a name in one
+// resourceTypeLabel distinguishes children of different workload kinds,
+// which are otherwise labeled identically and may share a name in one
 // namespace.
 const resourceTypeLabel = "kipper.run/resource-type"
 
 // workloadOwner is a workload whose children the provenance rule governs.
 //
-// The rule is the same for an App, a Function and a Job, and it must stay the
-// same: three copies of it drift, and a drifted provenance rule either strands
-// an object or deletes somebody else's. What differs between them is only the
-// kind a controller reference names and the label their children carry.
+// Apps, Functions, Services, and Jobs share this rule so separate implementations
+// cannot drift and strand objects or delete another workload's children. They
+// differ only in the kind a controller reference names and the resource-type
+// label their children carry.
 type workloadOwner struct {
 	obj          client.Object
 	kind         string
@@ -35,6 +35,10 @@ func appOwner(app *kipperv1.App) workloadOwner {
 
 func functionOwner(fn *kipperv1.Function) workloadOwner {
 	return workloadOwner{obj: fn, kind: "Function", resourceType: "function"}
+}
+
+func serviceOwner(svc *kipperv1.Service) workloadOwner {
+	return workloadOwner{obj: svc, kind: "Service", resourceType: "service"}
 }
 
 func jobOwner(job *kipperv1.Job) workloadOwner {
@@ -57,7 +61,7 @@ func childProvenance(obj client.Object, owner workloadOwner) (bool, string) {
 	if l[kipperLabel] != kipperValue || l["app"] != owner.obj.GetName() {
 		return false, "was not created by Kipper"
 	}
-	// An App, a Function and a Job may share a name in one namespace and their
+	// Apps, Functions, Services, and Jobs may share a name in one namespace. Their
 	// children carry the same two labels. The resource-type label is what tells
 	// them apart, as it does for the CLI's workloadDeployment.
 	//

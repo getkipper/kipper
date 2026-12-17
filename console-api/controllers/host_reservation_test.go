@@ -10,9 +10,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -306,6 +308,87 @@ func TestAppReconcile_PropagatesNamespaceReadError(t *testing.T) {
 	var claims corev1.ConfigMapList
 	require.NoError(t, c.List(context.Background(), &claims))
 	assert.Empty(t, claims.Items, "no host is reserved when the environment could not be read")
+}
+
+// A wildcard host matches every hostname one level below a domain, and the guard
+// Ingresses of its route outrank the ordinary routes of those hostnames.
+func TestAppReconcile_RefusesWildcardHost(t *testing.T) {
+	for _, host := range []string{"*.example.com", " *.Example.com", "*.shop.example.net"} {
+		t.Run(host, func(t *testing.T) {
+			scheme := testScheme()
+			app := appWithRoute("web", "project-a", "web.example.net")
+			app.Spec.Route.InternalPaths = []string{"/api"}
+			app.Spec.Route.PublicPaths = []string{"/api/v1/login"}
+			c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(app, namespaceObj("project-a")).
+				WithStatusSubresource(app).Build()
+			r := &AppReconciler{Client: c, Scheme: scheme, Domain: "example.com"}
+			ctx := context.Background()
+
+			require.NoError(t, r.reconcileIngress(ctx, app))
+			var ingresses networkingv1.IngressList
+			require.NoError(t, c.List(ctx, &ingresses, crclient.InNamespace("project-a")))
+			require.Len(t, ingresses.Items, 3, "the exact host is served with both guards")
+
+			app.Spec.Route.Host = host
+			require.NoError(t, r.reconcileIngress(ctx, app))
+
+			require.NoError(t, c.List(ctx, &ingresses, crclient.InNamespace("project-a")))
+			assert.Empty(t, ingresses.Items, "a refused host leaves none of the app's Ingresses serving")
+			cond := apimeta.FindStatusCondition(app.Status.Conditions, kipperv1.ConditionRouteReady)
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Equal(t, "HostUnavailable", cond.Reason)
+			assert.Contains(t, cond.Message, "wildcard")
+			var claims corev1.ConfigMapList
+			require.NoError(t, c.List(ctx, &claims))
+			for _, claim := range claims.Items {
+				assert.NotContains(t, claim.Data["host"], "*", "a refused host is not claimed")
+			}
+		})
+	}
+}
+
+// Withdraw an existing wildcard route even if reconciliation fails before
+// reaching the Ingress step.
+func TestAppReconcile_WithdrawsWildcardRouteBeforeAFailingStep(t *testing.T) {
+	scheme := testScheme()
+	app := appWithRoute("web", "project-a", "*.example.com")
+	app.UID = "uid-web"
+	app.Finalizers = []string{appFinalizer}
+	objects := []crclient.Object{app, namespaceObj("project-a")}
+	names := []string{"web", PublicPathsIngressName("web"), InternalPathsIngressName("web")}
+	for _, name := range names {
+		ing := platformIngress(name, "project-a", "*.example.com")
+		ing.Labels = map[string]string{"app": "web", kipperLabel: kipperValue}
+		objects = append(objects, ing)
+	}
+	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(app).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, cl crclient.WithWatch, obj crclient.Object, opts ...crclient.CreateOption) error {
+				return fmt.Errorf("refusing every create")
+			},
+		}).Build()
+	r := &AppReconciler{Client: c, Scheme: scheme, Domain: "example.com"}
+	ctx := context.Background()
+
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "web", Namespace: "project-a"}})
+	require.Error(t, err, "an earlier step fails")
+	for _, name := range names {
+		assert.False(t, ingressExists(t, c, "project-a", name), name)
+	}
+	var stored kipperv1.App
+	require.NoError(t, c.Get(ctx, crclient.ObjectKeyFromObject(app), &stored))
+	cond := apimeta.FindStatusCondition(stored.Status.Conditions, kipperv1.ConditionRouteReady)
+	require.NotNil(t, cond, "the reason is recorded")
+	assert.Contains(t, cond.Message, "wildcard")
+}
+
+func TestHostReservedForPlatform_AIBundleHosts(t *testing.T) {
+	c := crfake.NewClientBuilder().WithScheme(testScheme()).
+		WithObjects(platformIngress("librechat", "kipper-ai", "chat.example.com")).Build()
+	reserved, err := hostReservedForPlatform(context.Background(), c, "chat.example.com", "example.com")
+	require.NoError(t, err)
+	assert.True(t, reserved)
 }
 
 func TestAppReconcile_RefusesHijackOfHostOwnedByAnotherProject(t *testing.T) {
