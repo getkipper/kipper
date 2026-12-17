@@ -320,7 +320,8 @@ func (s *Services) Info(w http.ResponseWriter, r *http.Request) {
 	prefix := kipperv1.DefaultBindingPrefix(svc.Spec.Type)
 	uiURL := ""
 	if serviceui.Browseable(svc.Spec.Type) {
-		if host := serviceui.Hostname(name, ns, s.Domain); host != "" {
+		// Another project may hold the hostname, so link only to a published UI.
+		if host := serviceui.Hostname(name, ns, s.Domain); host != "" && s.serviceUIPublished(ctx, ns, name, host) {
 			uiURL = "https://" + host
 		}
 	}
@@ -347,6 +348,13 @@ func (s *Services) Info(w http.ResponseWriter, r *http.Request) {
 		InjectedEnvTemplate: kipperv1.InjectedEnvNames(svc.Spec.Type, prefix),
 		UIURL:               uiURL,
 	})
+}
+
+// serviceUIPublished reports whether the expected UI Ingress has host in its
+// first rule. It returns false on read errors.
+func (s *Services) serviceUIPublished(ctx context.Context, namespace, name, host string) bool {
+	ing, err := s.Client.NetworkingV1().Ingresses(namespace).Get(ctx, name+"-ui", metav1.GetOptions{})
+	return err == nil && len(ing.Spec.Rules) > 0 && ing.Spec.Rules[0].Host == host
 }
 
 // findServiceCR looks up a Service CR scoped to a namespace. Two

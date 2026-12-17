@@ -36,11 +36,11 @@ const (
 )
 
 // platformIngressNamespaces are the namespaces whose Ingress rule hosts are the
-// authoritative platform serving set. console and console-api live in
-// kipper-system; Dex lives in its own namespace. Reading them covers
+// platform serving set. Console and console-api live in kipper-system.
+// Dex and the AI bundle live in their own namespaces. Reading them covers
 // CONSOLE_DOMAIN/DEX_DOMAIN overrides and both sides of a ClusterIdentity domain
 // transition, so a tenant may not claim any host the platform actually serves.
-var platformIngressNamespaces = []string{"kipper-system", "dex"}
+var platformIngressNamespaces = []string{"kipper-system", "dex", "kipper-ai"}
 
 // reservedPlatformPrefixes are the subdomains the platform serves under the
 // cluster domain. A tenant route may never claim one, or it could hijack the
@@ -53,6 +53,10 @@ func canonicalRouteHost(host string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 
+func wildcardHost(host string) bool {
+	return strings.Contains(host, "*")
+}
+
 // routeClaimName derives the claim object's name from the canonical host. The
 // hash keeps it DNS-safe and fixed-length regardless of the host.
 func routeClaimName(host string) string {
@@ -63,13 +67,13 @@ func routeClaimName(host string) string {
 // hostReservedForPlatform reports whether host is one the platform serves, so a
 // tenant route may not claim it. It layers three guards:
 //   - the conventional subdomains of the configured cluster domain (the standard
-//     hosts, reserved even before their Ingress exists);
-//   - every host the ClusterIdentity singleton declares — spec host overrides,
-//     the active serving set, and both sides of an in-flight or rolled-back
-//     domain transition — which is authoritative and covers hosts declared but
-//     not yet serving;
-//   - any host a live platform Ingress in kipper-system or dex already serves,
-//     as defence in depth against drift between the declaration and reality.
+//     hosts, reserved even before their Ingress exists).
+//   - every host the ClusterIdentity singleton declares, including spec host
+//     overrides, the active serving set, and both sides of an in-flight or
+//     rolled-back domain transition. This authoritative declaration also
+//     reserves hosts before they begin serving.
+//   - any host a live Ingress in platformIngressNamespaces already serves,
+//     as defense in depth against drift between the declaration and reality.
 func hostReservedForPlatform(ctx context.Context, reader client.Reader, host, clusterDomain string) (bool, error) {
 	canon := canonicalRouteHost(host)
 	if isReservedPlatformSubdomain(canon, clusterDomain) {

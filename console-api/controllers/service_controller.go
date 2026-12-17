@@ -191,9 +191,11 @@ func (r *ServiceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return ctrl.Result{RequeueAfter: after}, nil
 }
 
-// serviceRouteNameRetry retries name collisions so a freed name can be claimed.
+// serviceRouteNameRetry returns the retry delay for name or host conflicts so
+// freed names and hosts can be claimed. It returns zero for other conditions.
 func serviceRouteNameRetry(svc *kipperv1.Service) time.Duration {
-	if c := meta.FindStatusCondition(svc.Status.Conditions, kipperv1.ConditionRouteReady); c != nil && c.Reason == reasonRouteNameTaken {
+	if c := meta.FindStatusCondition(svc.Status.Conditions, kipperv1.ConditionRouteReady); c != nil &&
+		(c.Reason == reasonRouteNameTaken || c.Reason == reasonUIHostUnavailable) {
 		return routeNameTakenRetry
 	}
 	return 0
@@ -1077,7 +1079,19 @@ func (r *ServiceReconciler) reconcileUIIngress(ctx context.Context, svc *kipperv
 	stripName := svc.Name + "-cookie-strip"
 
 	if catalog.ui == nil || r.Domain == "" || r.ConsoleAuthCheckURL == "" {
-		return r.deleteUIRoutingResources(ctx, svc.Namespace, ingressName, middlewareName, stripName)
+		return r.deleteUIRoutingResources(ctx, svc, ingressName, middlewareName, stripName)
+	}
+
+	// Claim the host as app routes do to prevent apps in other projects from
+	// serving it and receiving session cookies intended for this UI.
+	host := r.uiHostname(svc)
+	refusal, err := r.claimUIHost(ctx, svc, host)
+	if err != nil {
+		return err
+	}
+	if refusal != "" {
+		r.refuseUIRoute(ctx, svc, reasonUIHostUnavailable, fmt.Sprintf("service UI host %q is %s", host, refusal))
+		return r.deleteUIRoutingResources(ctx, svc, ingressName, middlewareName, stripName)
 	}
 
 	if err := r.reconcileForwardAuthMiddleware(ctx, svc, middlewareName); err != nil {
@@ -1087,7 +1101,6 @@ func (r *ServiceReconciler) reconcileUIIngress(ctx context.Context, svc *kipperv
 		return err
 	}
 
-	host := r.uiHostname(svc)
 	pathType := networkingv1.PathTypePrefix
 	path := "/"
 	if catalog.ui.path != "" {
@@ -1162,7 +1175,7 @@ func (r *ServiceReconciler) reconcileUIIngress(ctx context.Context, svc *kipperv
 	}
 
 	var existing networkingv1.Ingress
-	err := r.Get(ctx, types.NamespacedName{Name: ingressName, Namespace: svc.Namespace}, &existing)
+	err = r.Get(ctx, types.NamespacedName{Name: ingressName, Namespace: svc.Namespace}, &existing)
 	if errors.IsNotFound(err) {
 		return r.createUIIngress(ctx, svc, desired)
 	}
@@ -1282,25 +1295,35 @@ func (r *ServiceReconciler) reconcileCookieStripMiddleware(ctx context.Context, 
 	return r.Update(ctx, &existing)
 }
 
-// deleteUIRoutingResources tears down the Ingress + Middlewares that
-// reconcileUIIngress would have written. Called on the no-UI path
-// so a catalog change that removes a `ui` block (or a Domain
-// unset) reverses cleanly.
-func (r *ServiceReconciler) deleteUIRoutingResources(ctx context.Context, namespace, ingressName string, middlewareNames ...string) error {
-	ing := &networkingv1.Ingress{ObjectMeta: metav1.ObjectMeta{Name: ingressName, Namespace: namespace}}
-	if err := r.Delete(ctx, ing); err != nil && !errors.IsNotFound(err) {
+// deleteUIRoutingResources removes the service's UI Ingress and Middlewares
+// when the host is refused, the catalog UI block is removed, or the domain or
+// auth-check URL is unset. It preserves objects owned by other workloads.
+func (r *ServiceReconciler) deleteUIRoutingResources(ctx context.Context, svc *kipperv1.Service, ingressName string, middlewareNames ...string) error {
+	if err := r.deleteOwnedUIObject(ctx, svc, ingressName, &networkingv1.Ingress{}); err != nil {
 		return err
 	}
 	for _, name := range middlewareNames {
 		mw := &unstructured.Unstructured{}
 		mw.SetGroupVersionKind(schema.GroupVersionKind{Group: "traefik.io", Version: "v1alpha1", Kind: "Middleware"})
-		mw.SetName(name)
-		mw.SetNamespace(namespace)
-		if err := r.Delete(ctx, mw); err != nil && !errors.IsNotFound(err) {
+		if err := r.deleteOwnedUIObject(ctx, svc, name, mw); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (r *ServiceReconciler) deleteOwnedUIObject(ctx context.Context, svc *kipperv1.Service, name string, obj client.Object) error {
+	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: svc.Namespace}, obj)
+	if errors.IsNotFound(err) || meta.IsNoMatchError(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !ownedByWorkload(obj, serviceOwner(svc)) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, obj))
 }
 
 // ingressControllerSelector is the resolved identity of the cluster's
@@ -2154,6 +2177,29 @@ func (r *ServiceReconciler) createUIIngress(ctx context.Context, svc *kipperv1.S
 		}
 	}
 	return r.Create(ctx, desired)
+}
+
+const reasonUIHostUnavailable = "HostUnavailable"
+
+// claimUIHost reserves the service UI's host for the service's namespace. It
+// returns a refusal reason, or an empty string on success. Reservation errors
+// are returned separately.
+func (r *ServiceReconciler) claimUIHost(ctx context.Context, svc *kipperv1.Service, host string) (string, error) {
+	reserved, err := hostReservedForPlatform(ctx, r.hostReader(), host, r.Domain)
+	if err != nil {
+		return "", err
+	}
+	if reserved {
+		return "reserved for a platform service", nil
+	}
+	owned, err := reserveHost(ctx, r.hostReader(), r.Client, svc.Namespace, host)
+	if err != nil {
+		return "", err
+	}
+	if !owned {
+		return "already claimed by another project", nil
+	}
+	return "", nil
 }
 
 // refuseUIRoute records on the Service why its UI route was not published.

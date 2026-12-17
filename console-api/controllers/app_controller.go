@@ -162,6 +162,16 @@ func (r *AppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl
 		return ctrl.Result{}, r.removeFinalizer(ctx, &app)
 	}
 
+	// Withdraw wildcard routes here because failures in earlier reconciliation
+	// steps could otherwise prevent the Ingress step from refusing them.
+	if app.Spec.Route != nil && wildcardHost(app.Spec.Route.Host) {
+		r.refuseWildcardHost(&app, app.Spec.Route.Host)
+		if err := r.deleteOwnedRouteIngresses(ctx, &app); err != nil {
+			return ctrl.Result{}, fmt.Errorf("withdrawing a wildcard route: %w", err)
+		}
+		r.writeStatusIfChanged(ctx, &app, statusAtEntry)
+	}
+
 	// Sweep unused credentials before unrelated failures can block cleanup.
 	// Defer cleanup errors until after updating link access so revoked access
 	// is withdrawn even when credential or status cleanup fails.
@@ -1313,8 +1323,7 @@ func restoreCondition(conditions *[]metav1.Condition, previous metav1.Condition,
 	*conditions = slices.Insert(list, min(index, len(list)), c)
 }
 
-// setRouteConflict marks the app's route as unavailable and logs why, so a
-// refused hostname surfaces on status instead of failing silently.
+// setRouteConflict records why the app's route is unavailable in its status.
 func (r *AppReconciler) setRouteConflict(app *kipperv1.App, host, reason string) {
 	apimeta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
 		Type:    kipperv1.ConditionRouteReady,
@@ -1322,6 +1331,10 @@ func (r *AppReconciler) setRouteConflict(app *kipperv1.App, host, reason string)
 		Reason:  "HostUnavailable",
 		Message: fmt.Sprintf("route host %q is %s", host, reason),
 	})
+}
+
+func (r *AppReconciler) refuseWildcardHost(app *kipperv1.App, host string) {
+	r.setRouteConflict(app, host, "a wildcard. Routes require an exact hostname")
 }
 
 // deleteOwnedIngress removes the app's Ingress when its route is refused, so a
@@ -1394,6 +1407,13 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	blockDefaults, err := RouteGuardEnabled(ctx, r.Client)
 	if err != nil {
 		return err
+	}
+
+	// A wildcard would match hostnames that other projects and the platform
+	// serve, and host claims compare exact names only.
+	if wildcardHost(host) {
+		r.refuseWildcardHost(app, host)
+		return r.deleteOwnedRouteIngresses(ctx, app)
 	}
 
 	// Claim the host cluster-wide before creating the Ingress. A host the
