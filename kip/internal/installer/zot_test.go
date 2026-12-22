@@ -160,6 +160,20 @@ func TestZotCertTemplateCoversAllAccessPaths(t *testing.T) {
 	assert.Contains(t, rendered, "secretName: zot-tls")
 }
 
+// Since 2.1.17 Zot cuts every request and response at 60 seconds unless told
+// otherwise, which a large layer pushed by a build easily exceeds.
+func TestZotConfigAllowsLongTransfers(t *testing.T) {
+	var cfg struct {
+		HTTP struct {
+			ReadTimeout  string `json:"readTimeout"`
+			WriteTimeout string `json:"writeTimeout"`
+		} `json:"http"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(zotConfigJSON), &cfg))
+	assert.Equal(t, "30m", cfg.HTTP.ReadTimeout)
+	assert.Equal(t, "30m", cfg.HTTP.WriteTimeout)
+}
+
 // Nodes trust the registry through a copy of the CA certificate in
 // registries.yaml, which only verifies while the CA keeps its key.
 func TestZotCAKeepsItsKeyOnRenewal(t *testing.T) {
