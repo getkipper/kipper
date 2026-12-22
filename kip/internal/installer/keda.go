@@ -5,15 +5,22 @@ import (
 )
 
 const (
-	kedaVersion        = "2.16.1"
+	kedaVersion = "2.21.2"
+	// Chart 0.16 grants the internet-facing interceptor get, list and watch on
+	// every ConfigMap in the cluster, with no value to narrow it, and Dex keeps
+	// console password hashes in its dex-config ConfigMap.
 	kedaHTTPAddonChart = "0.14.1"
 )
 
 // InstallKEDA applies the upstream KEDA and HTTP Add-on charts via k3s HelmChart
 // resources. The minimum HTTP interceptor count is one for ProfileNano and three
 // for all other profile values. A successful return means both resources were
-// applied, not that their workloads are ready.
+// applied, not that their workloads are ready. On a Kubernetes below KEDA's
+// supported minimum it applies nothing and returns componentSkipped.
 func InstallKEDA(client CommandRunner, profile string) error {
+	if err := kedaKubernetesFloor.require(client); err != nil {
+		return err
+	}
 	manifest := fmt.Sprintf(`apiVersion: helm.cattle.io/v1
 kind: HelmChart
 metadata:
@@ -42,8 +49,7 @@ spec:
         limits:
           memory: 128Mi
     # Keeps the CRDs, and with them every ScaledObject, when the Helm
-    # controller reinstalls a failed release. Chart 2.16.1 applies this to
-    # every CRD except ClusterCloudEventSource.
+    # controller reinstalls a failed release.
     crds:
       additionalAnnotations:
         helm.sh/resource-policy: keep
