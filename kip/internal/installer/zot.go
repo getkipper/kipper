@@ -97,6 +97,8 @@ const zotConfigJSON = `{
   "http": {
     "address": "0.0.0.0",
     "port": "5000",
+    "readTimeout": "30m",
+    "writeTimeout": "30m",
     "tls": {
       "cert": "/etc/zot-tls/tls.crt",
       "key": "/etc/zot-tls/tls.key"
@@ -180,7 +182,7 @@ spec:
         node-role.kubernetes.io/control-plane: "true"
       containers:
         - name: zot
-          image: ghcr.io/project-zot/zot-linux-amd64:v2.1.3
+          image: ghcr.io/project-zot/zot-linux-amd64:v2.1.24
           ports:
             - containerPort: 5000
           volumeMounts:
