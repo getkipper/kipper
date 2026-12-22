@@ -47,8 +47,10 @@ func ExcludedNamespaces() []string {
 // Excluding Dex's signing keys and sessions prevents their reuse from backups
 // to create or renew console sessions. Restores also exclude these resources
 // from older backups and preserve the target cluster's current keys and sessions.
-// Dex passwords, OAuth clients and connectors remain eligible. Resource names
-// match Dex's Kubernetes storage registrations, including their unusual plurals.
+// Dex passwords, OAuth clients, connectors and user identities remain eligible,
+// while browser sessions (authsessions, from Dex 2.46) count as session state.
+// Resource names match Dex's Kubernetes storage registrations, including their
+// unusual plurals.
 func TransientResources() []string {
 	return []string{
 		"certificaterequests.cert-manager.io",
@@ -61,6 +63,7 @@ func TransientResources() []string {
 		"offlinesessionses.dex.coreos.com",
 		"devicerequests.dex.coreos.com",
 		"devicetokens.dex.coreos.com",
+		"authsessions.dex.coreos.com",
 	}
 }
 

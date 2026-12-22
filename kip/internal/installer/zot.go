@@ -249,9 +249,12 @@ spec:
   commonName: kipper-zot-ca
   secretName: zot-ca
   duration: 87600h
+  # A renewed CA keeps its key, so nodes holding the old CA certificate
+  # still trust the registry. cert-manager rotates the key unless told not to.
   privateKey:
     algorithm: ECDSA
     size: 256
+    rotationPolicy: Never
   issuerRef:
     name: zot-selfsigned
     kind: Issuer

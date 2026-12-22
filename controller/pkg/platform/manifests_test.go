@@ -304,6 +304,8 @@ func TestNodeExporterTLSManifests_IssueTheProxyCertificate(t *testing.T) {
 	}
 	require.NotNil(t, caCert, "no Certificate writes the CA secret %s", caSecret)
 	assert.Equal(t, true, nestedValue(t, caCert, "spec", "isCA"))
+	assert.Equal(t, "Never", nestedValue(t, caCert, "spec", "privateKey", "rotationPolicy"),
+		"a renewed CA keeps its key, so certificates it issued before still verify")
 }
 
 // Preserve the immutable claim template even when its claim has expanded.

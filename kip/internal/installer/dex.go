@@ -4,8 +4,21 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"regexp"
 	"strings"
 )
+
+// dexImage is digest-pinned: Dex signs the identities the whole platform and
+// the Kubernetes API server trust, and a version tag is mutable where a digest
+// is not. Digest of the v2.46.1 multi-arch index, verified 2026-12-22 against
+// ghcr.
+const dexImage = "ghcr.io/dexidp/dex:" + dexVersion + "@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab"
+
+const dexVersion = "v2.46.1"
+
+// dexReadinessPath is Dex's health check on its web port. Dex serves every
+// route under the issuer's path, and the issuer is always https://<host>/dex.
+const dexReadinessPath = "/dex/healthz"
 
 const dexManifestTemplate = `apiVersion: v1
 kind: Namespace
@@ -117,11 +130,7 @@ spec:
       serviceAccountName: dex
       containers:
         - name: dex
-          # Digest-pinned: Dex signs the identities the whole platform (and
-          # soon the Kubernetes API server) trusts, and a version tag is
-          # mutable where a digest is not. Digest of v2.41.1, verified
-          # 2026-07-20 against ghcr.
-          image: ghcr.io/dexidp/dex:v2.41.1@sha256:bc7cfce7c17f52864e2bb2a4dc1d2f86a41e3019f6d42e81d92a301fad0c8a1d
+          image: ` + dexImage + `
           command: ["dex", "serve", "/etc/dex/config.yaml"]
           env:
             # Dex expands secretEnv (staticClients[0].secretEnv) from this. The
@@ -141,6 +150,10 @@ spec:
                 optional: true
           ports:
             - containerPort: 5556
+          readinessProbe:
+            httpGet:
+              path: ` + dexReadinessPath + `
+              port: 5556
           volumeMounts:
             - name: config
               mountPath: /etc/dex
@@ -218,6 +231,91 @@ func InstallDex(client CommandRunner, dexHost, consoleHost, adminEmailDomain, ad
 
 	return true, nil
 }
+
+const dexStateDone = "dex-state-done"
+
+// dexImageQuery prints the Dex Deployment's name and the image of its dex
+// container, each between markers, then a completion line. A missing Dex
+// prints only the completion line.
+var dexImageQuery = `kubectl -n dex get deployment dex --ignore-not-found ` +
+	`-o jsonpath='{"dex-deployment["}{.metadata.name}{"]dex-image["}{.spec.template.spec.containers[?(@.name=="dex")].image}{"]"}' && ` +
+	`echo ` + dexStateDone
+
+var dexImagePayload = regexp.MustCompile(`dex-deployment\[[^\]]*\]dex-image\[([^\]]*)\]`)
+
+// dexUpgradePatch moves the dex container to dexImage and gives it the
+// install manifest's readiness probe, so the rollout waits until Dex serves.
+// The probe replaces any earlier one whole, since two handlers are invalid.
+var dexUpgradePatch = `{"spec":{"template":{"spec":{"containers":[{"name":"dex","image":"` + dexImage +
+	`","readinessProbe":{"$patch":"replace","httpGet":{"path":"` + dexReadinessPath + `","port":5556}}}]}}}}`
+
+// UpgradeDex moves the Dex Deployment to dexImage and waits for the rollout,
+// also when the image is already set, so a retry after a failed rollout does
+// not report success. Only the image and its readiness probe change: the
+// console keeps users in Dex's ConfigMap and connector secrets in its
+// environment, and the install manifest would overwrite both. A cluster
+// without Dex, or with a newer or unreadable Dex release, returns
+// componentSkipped and is left unchanged.
+func UpgradeDex(client CommandRunner) error {
+	out, err := client.Run(dexImageQuery)
+	if err != nil {
+		return fmt.Errorf("reading the Dex image: %w", err)
+	}
+	if !strings.Contains(out, dexStateDone) {
+		return fmt.Errorf("unexpected output reading the Dex image: %q", strings.TrimSpace(out))
+	}
+	m := dexImagePayload.FindStringSubmatch(out)
+	if len(m) < 2 && (strings.Contains(out, "dex-deployment[") || strings.Contains(out, "dex-image[")) {
+		return fmt.Errorf("unexpected output reading the Dex image: %q", strings.TrimSpace(out))
+	}
+	if len(m) < 2 {
+		return &componentSkipped{reason: "this cluster has no Dex Deployment"}
+	}
+	image := strings.TrimSpace(m[1])
+	if image == "" {
+		return fmt.Errorf("the dex Deployment has no dex container")
+	}
+	needed, err := DexUpgradeNeeded(image)
+	if err != nil {
+		return err
+	}
+	if needed {
+		if _, err := client.Run("kubectl -n dex patch deployment dex --type=strategic -p '" + dexUpgradePatch + "'"); err != nil {
+			return fmt.Errorf("updating the Dex image: %w", err)
+		}
+	}
+	if _, err := client.Run("kubectl -n dex rollout status deployment/dex --timeout=180s"); err != nil {
+		return fmt.Errorf("waiting for dex: %w", err)
+	}
+	return nil
+}
+
+// DexUpgradeNeeded reports whether UpgradeDex changes a Dex running image:
+// false for dexImage itself, true for any other image of an older or equal
+// release. A newer release, or an image without a release tag kip can read,
+// such as a digest alone or a vendor tag, returns componentSkipped, because it
+// may be newer than the pin.
+func DexUpgradeNeeded(image string) (bool, error) {
+	if image == dexImage {
+		return false, nil
+	}
+	have, err := parseReleaseVersion(imageTag(image))
+	if err != nil {
+		shown, _, _ := strings.Cut(image, "@")
+		return false, &componentSkipped{reason: fmt.Sprintf("kip cannot read a Dex release from %s, so it keeps that image", shown)}
+	}
+	pinned, _ := parseReleaseVersion(dexVersion)
+	if pinned.less(have) {
+		return false, &componentSkipped{reason: fmt.Sprintf("it runs %s, newer than %s, which this kip installs", imageTag(image), dexVersion)}
+	}
+	return true, nil
+}
+
+// DexImage returns the digest-pinned image this kip gives Dex.
+func DexImage() string { return dexImage }
+
+// DexTarget returns the Dex release this kip installs and upgrades to.
+func DexTarget() string { return dexVersion }
 
 // ensureDexClientSecret provisions the kipper-console client secret into the
 // dex-oidc-client Secret in both the dex and kipper-system namespaces, reusing an

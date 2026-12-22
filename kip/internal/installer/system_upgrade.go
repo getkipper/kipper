@@ -20,9 +20,9 @@ type SystemComponent struct {
 // BackupNone omits Velero. Otherwise, BackupStorage selects its destination,
 // with nil selecting in-cluster MinIO. The Velero action requires an Uploader
 // that also implements LeaseServer and FirewallRunner.
-// Dex's full manifest would overwrite users. A full cert-manager install needs
-// the admin email, so only its DNS settings are reconciled here.
-// Console and k3s upgrades have separate paths.
+// cert-manager moves to this kip's release without its ClusterIssuer, which
+// needs the admin email. Dex gets only its image, because its full manifest
+// would overwrite users. Console and k3s upgrades have separate paths.
 func SystemComponents(domain string, dnsResolvers, trustedProxies []string, state PlatformState) []SystemComponent {
 	components := []SystemComponent{
 		{Name: "traefik", Apply: func(c CommandRunner) error {
@@ -31,7 +31,7 @@ func SystemComponents(domain string, dnsResolvers, trustedProxies []string, stat
 			}
 			return RestartTraefikOntoCopy(c)
 		}},
-		{Name: "cert-manager-dns", Apply: func(c CommandRunner) error { return patchCertManagerDNSConfig(c, dnsResolvers) }},
+		{Name: "cert-manager", Apply: func(c CommandRunner) error { return upgradeCertManager(c, dnsResolvers) }},
 		{Name: "service-ca", Apply: InstallServiceCA},
 		{Name: "security-middleware", Apply: InstallSecurityHardening},
 	}
@@ -72,6 +72,9 @@ func SystemComponents(domain string, dnsResolvers, trustedProxies []string, stat
 		// new builder code would fail every build. Reapplying also refreshes the
 		// egress policy's node-IP except-list for nodes added since install.
 		SystemComponent{Name: "build-isolation", Apply: InstallBuildIsolation},
+		// Nothing above needs the new Dex, so a Dex that fails to roll out
+		// holds up only placement.
+		SystemComponent{Name: "dex", Apply: UpgradeDex},
 		// Apply placement after the components above create their workloads.
 		SystemComponent{Name: "placement", Apply: PinPlatformToServer},
 	)
@@ -119,6 +122,16 @@ type componentSkipped struct{ reason string }
 
 func (e *componentSkipped) Error() string { return e.reason }
 
+// SkipReason returns why a component leaves itself unchanged, and false when
+// err is not such a skip.
+func SkipReason(err error) (string, bool) {
+	var skipped *componentSkipped
+	if errors.As(err, &skipped) {
+		return skipped.reason, true
+	}
+	return "", false
+}
+
 // RunSystemUpgrade reapplies each system component in order and prints its
 // status. It reports componentSkipped results and continues with the next
 // component. Any other error stops the upgrade and is wrapped with the
@@ -138,6 +151,30 @@ func RunSystemUpgrade(client CommandRunner, components []SystemComponent) error 
 		fmt.Printf("  ✔  %s\n", c.Name)
 	}
 	return nil
+}
+
+// upgradeCertManager moves cert-manager to this kip's release and reapplies its
+// DNS settings. A cert-manager left as it is still gets the DNS settings where
+// it can, and is reported as skipped either way, so the upgrade goes on.
+func upgradeCertManager(c CommandRunner, dnsResolvers []string) error {
+	// Below the floor nothing is written, the DNS settings included, because
+	// patching them restarts the controller.
+	if err := certManagerKubernetesFloor.require(c); err != nil {
+		return err
+	}
+	applyErr := ApplyCertManager(c)
+	var skipped *componentSkipped
+	if applyErr != nil && !errors.As(applyErr, &skipped) {
+		return applyErr
+	}
+	dnsErr := patchCertManagerDNSConfig(c, dnsResolvers)
+	switch {
+	case skipped != nil && dnsErr != nil:
+		return &componentSkipped{reason: fmt.Sprintf("%s; its DNS settings could not be applied either: %v", skipped.reason, dnsErr)}
+	case skipped != nil:
+		return &componentSkipped{reason: skipped.reason + "; its DNS settings were applied"}
+	}
+	return dnsErr
 }
 
 // upgradeVelero reapplies the backup setup. If an unfinished repository key

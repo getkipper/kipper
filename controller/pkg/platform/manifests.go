@@ -309,9 +309,12 @@ spec:
   commonName: kipper-node-exporter-ca
   secretName: node-exporter-ca
   duration: 87600h
+  # A renewed CA keeps its key, so certificates it issued before the renewal
+  # still verify. cert-manager rotates the key unless told not to.
   privateKey:
     algorithm: ECDSA
     size: 256
+    rotationPolicy: Never
   issuerRef:
     name: node-exporter-selfsigned
     kind: Issuer

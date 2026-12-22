@@ -97,10 +97,11 @@ func TestBackupsLeaveDexSessionsAndKeysOut(t *testing.T) {
 		"offlinesessionses.dex.coreos.com",
 		"devicerequests.dex.coreos.com",
 		"devicetokens.dex.coreos.com",
+		"authsessions.dex.coreos.com",
 	} {
 		assert.Contains(t, TransientResources(), kind)
 	}
-	for _, kind := range []string{"passwords.dex.coreos.com", "oauth2clients.dex.coreos.com", "connectors.dex.coreos.com"} {
+	for _, kind := range []string{"passwords.dex.coreos.com", "oauth2clients.dex.coreos.com", "connectors.dex.coreos.com", "useridentities.dex.coreos.com"} {
 		assert.NotContains(t, TransientResources(), kind)
 	}
 

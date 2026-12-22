@@ -13,7 +13,7 @@ Upgrades the cluster to the versions pinned in this kip build. Before making cha
 
 1. **Kipper CRDs** are updated (so newer console features that need new CRD fields work).
 2. **Console and console-api** are restarted to pull the latest images. console-api also gets the pod security settings this kip build ships (non-root, no privilege escalation, dropped capabilities, a read-only root filesystem), so a cluster installed a while ago ends up with the same posture as a fresh install. Anything you added to the Deployment by hand, such as an extra volume, is kept. Each component is then waited for: kip only moves on once the new pods are actually running, and stops with the reason if one of them cannot start. That matters because a rollout keeps the previous pod serving while the new one fails, so without the wait a broken upgrade looks exactly like a working one.
-3. **Cluster system components** (Traefik, Longhorn, KEDA, Loki, Prometheus, Grafana, Velero, Zot, security middleware) are reconciled. Each chart is re-applied at the version pinned in kip, and helm-controller upgrades it in place. Longhorn is the exception: a plain upgrade re-applies the Longhorn release the cluster already runs, with the settings this kip pins, and `--longhorn` moves it to a newer release. See [Longhorn upgrades](#longhorn-upgrades). The Zot step restarts k3s only when the server's registry CA certificate or `registries.yaml` changes, or when an earlier attempt leaves a pending marker. The marker ensures that a retry loads any changes left by an interrupted run. It is cleared after any required restart and node readiness check succeed.
+3. **Cluster system components** (Traefik, cert-manager, Dex, Longhorn, KEDA, Loki, Prometheus, Grafana, Velero, Zot, security middleware) are reconciled. Each chart is re-applied at the version pinned in kip, and helm-controller upgrades it in place. cert-manager moves one minor release at a time, as cert-manager asks, and waits for each release to run before applying the next. Before the first move into 1.18, which renews certificates with a new key unless told otherwise, kip sets Kipper's own CA certificates to keep their keys. Once cert-manager runs the target release, kip deletes the `cert-manager-tokenrequest` Role and its RoleBindings, which cert-manager 1.21 no longer ships, so give a grant of your own that an issuer still needs a different name. Below Kubernetes 1.33 the upgrade keeps cert-manager's release, and below 1.34 it keeps KEDA's, because the releases this kip installs need those, and both `--check` and the upgrade's own summary say so. Dex gets only its new image and a readiness probe on its `/dex/healthz` health check, so its configuration and console-created users stay, and the upgrade waits until the new Dex serves. Longhorn is the exception: a plain upgrade re-applies the Longhorn release the cluster already runs, with the settings this kip pins, and `--longhorn` moves it to a newer release. See [Longhorn upgrades](#longhorn-upgrades). The Zot step restarts k3s only when the server's registry CA certificate or `registries.yaml` changes, or when an earlier attempt leaves a pending marker. The marker ensures that a retry loads any changes left by an interrupted run. It is cleared after any required restart and node readiness check succeed.
 
 On a cluster that uses a `*.kipper.run` name, the upgrade also records that name and the address the cluster registers with on the ClusterIdentity, which is where the console reads them from when it renews the registration. It keeps the address already recorded rather than replacing it, and tells you when the cluster answers somewhere else: a server that has genuinely moved needs a fresh registration, because the gateway ties a name to one address. A cluster that has never registered is left alone and told so, since only you know whether it should hold a kipper.run name.
 
@@ -66,7 +66,7 @@ kip upgrade --yes --repair-autoscaling  # also apply autoscaling fixes without a
 
 | Flag | Default | Description |
 |---|---|---|
-| `--skip-system` | `false` | Skip the cluster components (Traefik, Longhorn, KEDA, Velero, Zot, monitoring). CRDs, console, and the cluster's own trust material are still updated, and Traefik is restarted when its copy of the hop certificate changes. Services still restart when the new console-api changes how they run (see above). Use this in production to avoid touching component versions. |
+| `--skip-system` | `false` | Skip the cluster components (Traefik, cert-manager, Dex, Longhorn, KEDA, Velero, Zot, monitoring). CRDs, console, and the cluster's own trust material are still updated, and Traefik is restarted when its copy of the hop certificate changes. Services still restart when the new console-api changes how they run (see above). Use this in production to avoid touching component versions. |
 | `--yes` | `false` | Confirm recovery of an interrupted pod network change, cluster-component upgrades and removal of app routes that collide with installed platform routes. Required for these steps in non-interactive contexts (CI, scripts). Autoscaling fixes are confirmed separately, so a run without a terminal also needs `--repair-autoscaling` when there are fixes to apply |
 | `--k3s` | `false` | Also upgrade k3s to the release pinned by this kip version, before the CRDs and console: the server first, then each ready worker. Stops before upgrading k3s when the server is more than one Kubernetes minor behind the pin, a node runs a newer release, or a worker would cross the limit of three minor versions behind. With `--check`, reports the planned upgrade. See [k3s upgrades](#k3s-upgrades) |
 | `--longhorn` | `false` | Also upgrade Longhorn to the release pinned by this kip version, one minor at a time. Needs external backup storage. Before each step it checks every volume, takes a Velero backup and saves Longhorn's objects, then waits for every volume to settle. Running it again resumes a step that did not finish. Cannot be combined with `--skip-system`. See [Longhorn upgrades](#longhorn-upgrades) |
@@ -85,7 +85,20 @@ Upgrade `kip` first, then run the check before every upgrade:
 kip upgrade --check
 ```
 
-The check lists findings and proposed fixes without changing the cluster. It reads apps, Deployments and Ingresses through the Kubernetes API, so it needs no SSH key. It exits non-zero if a check fails or an app needs a decision; otherwise it exits zero.
+The check lists findings and proposed fixes without changing the cluster. It reads apps, Deployments and Ingresses through the Kubernetes API, so it needs no SSH key. It exits non-zero if a check fails or any finding needs a decision; otherwise it exits zero.
+
+The check also shows how the upgrade moves cert-manager and Dex, such as `cert-manager: the upgrade moves v1.17.2 to v1.21.4 one minor at a time: v1.18.6, v1.19.6, v1.20.5, v1.21.4.` kip reads cert-manager's release from its Certificate CRD and all three of its Deployments and starts from the oldest, so an interrupted step is applied again. The upgrade keeps cert-manager's release, with a warning, and goes on with the rest when it runs a release newer than the one this kip installs, a release older than v1.17, which kip cannot upgrade one minor at a time, parts more than one minor apart, a part already past the next step (bring every part onto the release that part runs, then upgrade again), or an image kip cannot read a release from. Below Kubernetes 1.33 it keeps cert-manager's release too, and below 1.34 KEDA's.
+
+The check counts these as decisions, because the upgrade would stop on them:
+
+- A cert-manager or Dex rollout that has not finished, where the upgrade waits for it. A move waits for every cert-manager Deployment, and a Dex at the pinned image is waited for directly. A release the upgrade keeps, and a Dex image it leaves alone, are waited for only when kip places the platform on the server, which skips Deployments with an owner. An older Dex image is replaced, and the upgrade waits for the new rollout instead.
+- Below v1.18, where kip first sets its CA certificates to keep their keys, and on a release the upgrade keeps: a missing Certificate CRD, and a `cert-manager-webhook` that is missing, scaled to zero or has no available pod, because the upgrade writes Certificates before any manifest could restore them.
+- On a release the upgrade keeps: missing Issuer or ClusterIssuer CRDs, a missing cert-manager Deployment, and a controller with no available pod, owner or not, because nothing recreates them and the Certificates written later need the controller.
+- Below Kubernetes 1.33, a cert-manager that is not installed at all.
+- A paused cert-manager or Dex Deployment, because the release, the DNS settings or server placement can each change its pod template, and a paused Deployment never rolls that out.
+- A `dex` Deployment without a `dex` container.
+
+From Kubernetes 1.33 on, the upgrade also re-applies the DNS settings of a release it keeps and waits for that, but a failure there is only a warning. With `--skip-system` the check leaves these components out, as the upgrade does. A plain `kip upgrade` prints the same lines with its list of system components, before it asks to continue.
 
 The check covers app [autoscaling settings](/en/deploying-apps#autoscaling). Older apps can have invalid policies or stored counts outside their bounds:
 
@@ -181,9 +194,9 @@ Check this table before upgrading to see which components are included and which
 | **Longhorn release** | **With `--longhorn`** | See [Longhorn upgrades](#longhorn-upgrades) |
 | Loki, Prometheus, Grafana | Yes, when enabled | — |
 | Security-header middleware, build isolation | Yes | — |
-| cert-manager DNS resolvers | Yes | — |
-| **cert-manager version** | **No** | Re-run `kip install` |
-| **Dex** (version and configuration) | **No** | See the warning below |
+| cert-manager version, one minor at a time, and DNS resolvers | Yes | — |
+| Dex image | Yes | — |
+| **Dex configuration** | **No** | See the warning below |
 | **Console deployment manifest** | **No** | Image moves on upgrade; the manifest does not |
 | **Initial admin ClusterRoleBinding** | **No, deliberately** | Managed as you add and remove admins |
 | **k3s** | **No** | `kip upgrade --k3s` |
@@ -230,8 +243,10 @@ runs.
 **Dex.** Its configuration lives in a ConfigMap that `kip install` renders from
 install-time values, and the console writes users into that same ConfigMap. So
 re-running `kip install` on a cluster removes every user account created through
-the console since. There is no supported way to move Dex on an existing cluster
-today, and re-running the installer is not a workaround for it.
+the console since. `kip upgrade` therefore changes only the Dex image and its
+readiness probe, and leaves the ConfigMap alone. A Dex image kip cannot read a
+release from, such as a digest alone or a vendor tag, stays as it is. When the image changes, Dex restarts once, and people
+signed in to the console may have to sign in again.
 
 **The initial admin binding** is left alone on purpose. Its subject list changes
 as admins are added and removed, so re-applying the install-time copy would
@@ -240,8 +255,8 @@ reset the cluster to a single admin and revoke everyone else.
 ::: warning Re-running `kip install` is not a general upgrade path
 It is idempotent for some things and destructive for others. It replaces the
 Velero credentials Secret in place, which is why it is the documented way to
-rotate backup keys, and it moves k3s and cert-manager onto the versions this kip
-pins. It also re-renders the Dex ConfigMap, losing console-created users, and
+rotate backup keys, and it moves k3s and an older cert-manager onto the versions
+this kip pins. It also re-renders the Dex ConfigMap, losing console-created users, and
 re-runs the rest of the install. Use it for the specific tasks named in these
 docs, not as a way to catch up a cluster.
 :::

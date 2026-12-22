@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
+	"sigs.k8s.io/yaml"
 
 	"github.com/getkipper/kipper/controller/pkg/platform"
 )
@@ -157,6 +158,22 @@ func TestZotCertTemplateCoversAllAccessPaths(t *testing.T) {
 	assert.Contains(t, rendered, "- 10.43.0.17")
 	assert.Contains(t, rendered, "- 127.0.0.1")
 	assert.Contains(t, rendered, "secretName: zot-tls")
+}
+
+// Nodes trust the registry through a copy of the CA certificate in
+// registries.yaml, which only verifies while the CA keeps its key.
+func TestZotCAKeepsItsKeyOnRenewal(t *testing.T) {
+	rendered := strings.Replace(zotCertManifestTemplate, "%s", "10.43.0.17", 1)
+	var ca map[string]any
+	for _, part := range strings.Split(rendered, "\n---\n") {
+		var doc map[string]any
+		require.NoError(t, yaml.Unmarshal([]byte(part), &doc))
+		if doc["kind"] == "Certificate" && doc["metadata"].(map[string]any)["name"] == "zot-ca" {
+			ca = doc
+		}
+	}
+	require.NotNil(t, ca, "no zot-ca Certificate")
+	assert.Equal(t, "Never", ca["spec"].(map[string]any)["privateKey"].(map[string]any)["rotationPolicy"])
 }
 
 // Include configuration errors from pod logs in rollout diagnostics.

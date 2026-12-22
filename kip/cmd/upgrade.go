@@ -46,9 +46,10 @@ var upgradeCmd = &cobra.Command{
 	Short: "Upgrade Kipper components on the current cluster",
 	Long: `Updates CRD schemas, restarts console and console-api with the latest
 images, and reconciles cluster system components (KEDA, Longhorn, Traefik,
-Loki, Prometheus, Grafana, Velero, Zot). Components use the versions pinned
-in this kip build. Longhorn keeps its installed release unless --longhorn
-is set, or resumes applying a recorded upgrade target.
+cert-manager, Dex, Loki, Prometheus, Grafana, Velero, Zot). Components use
+the versions pinned in this kip build. cert-manager moves one minor at a
+time, and Dex gets only its image. Longhorn keeps its installed release
+unless --longhorn is set, or resumes applying a recorded upgrade target.
 
 By default, system component upgrades require explicit confirmation
 because a chart upgrade can fail mid-rollout and disrupt running
@@ -75,8 +76,12 @@ and fixes to apply stops unless that flag is given, and so does any app
 that needs a decision unless --skip-autoscaling-check is given. The
 fixes are written once the new console-api is serving alone.
 
---check runs these data checks on their own, changes nothing and needs
-no SSH key. It exits non-zero when something needs a decision.
+--check runs these data checks on their own, lists how cert-manager and
+Dex would move and which components the upgrade keeps on a Kubernetes
+older than they need, changes nothing and needs no SSH key. It exits
+non-zero when something needs a decision. A plain upgrade prints the
+same component lines before it asks to continue with the system
+components.
 
 --k3s also upgrades k3s to the release pinned by this kip version, before the CRDs
 and console: the server first, then each ready worker. It stops
@@ -151,7 +156,7 @@ func runUpgrade(cmd *cobra.Command, _ []string) error {
 	clientset := k8sClient.Clientset()
 
 	if checkOnly {
-		checkErr := runUpgradeChecks(ctx, clientset, k8sClient.Dynamic(), os.Stdout, cliVersion())
+		checkErr := runUpgradeChecks(ctx, clientset, k8sClient.Dynamic(), os.Stdout, cliVersion(), !skipSystem)
 		if upgradeK3s {
 			if err := checkK3sUpgrade(ctx, clientset, os.Stdout); err != nil && checkErr == nil {
 				checkErr = err
@@ -489,7 +494,11 @@ func runUpgrade(cmd *cobra.Command, _ []string) error {
 			return err
 		}
 	}
-	return runSystemUpgrade(cluster, explicitKey, fallbackKey, cluster.Domain, cluster.DNSResolvers, cluster.TrustedProxies, state, autoYes, longhorn)
+	componentMoves := func(out io.Writer) error {
+		_, err := checkComponentVersions(ctx, clientset, k8sClient.Dynamic(), out, cliVersion())
+		return err
+	}
+	return runSystemUpgrade(cluster, explicitKey, fallbackKey, cluster.Domain, cluster.DNSResolvers, cluster.TrustedProxies, state, autoYes, longhorn, componentMoves)
 }
 
 // ensureTrustMaterial brings the host's copy of the cluster's certificate
@@ -1330,10 +1339,11 @@ func veleroWritesElsewhere(ctx context.Context, dyn dynamic.Interface) (bool, er
 
 // runSystemUpgrade re-applies cluster system components (Traefik, Longhorn,
 // KEDA, etc.) at the versions pinned in this kip build. The longhorn argument decides
-// whether Longhorn is re-applied at its installed release or upgraded. Prompts
-// for confirmation unless autoYes is set. Without autoYes, non-terminal
-// input returns an error.
-func runSystemUpgrade(cluster *config.Cluster, explicitKey, fallbackKey, domain string, dnsResolvers, trustedProxies []string, state installer.PlatformState, autoYes bool, longhorn longhornStep) error {
+// whether Longhorn is re-applied at its installed release or upgraded. It
+// prints the plan, with componentMoves saying how cert-manager and Dex move,
+// then prompts for confirmation unless autoYes is set. Without autoYes,
+// non-terminal input returns an error.
+func runSystemUpgrade(cluster *config.Cluster, explicitKey, fallbackKey, domain string, dnsResolvers, trustedProxies []string, state installer.PlatformState, autoYes bool, longhorn longhornStep, componentMoves func(io.Writer) error) error {
 	components := longhorn.apply(installer.SystemComponents(domain, dnsResolvers, trustedProxies, state))
 	host := cluster.Host
 
@@ -1353,18 +1363,8 @@ func runSystemUpgrade(cluster *config.Cluster, explicitKey, fallbackKey, domain 
 		return err
 	}
 
-	fmt.Printf("\n  System components to reconcile on %s:\n", host)
-	if network.Needed() {
-		fmt.Printf("    - pod network\n")
-	}
-	for _, c := range components {
-		fmt.Printf("    - %s\n", c.Name)
-	}
-	fmt.Printf("\n  Components use the versions pinned in this kip build, except Longhorn, which keeps its installed release or resumes a recorded upgrade target. Use --longhorn to upgrade it.\n")
-	fmt.Printf("  Helm-controller upgrades charts in place. A failed chart can disrupt running workloads.\n\n")
-	longhorn.preview(os.Stdout)
-	if network.Needed() {
-		fmt.Printf("%s\n", network.Describe())
+	if err := printSystemPlan(os.Stdout, host, components, network, longhorn, componentMoves); err != nil {
+		return err
 	}
 
 	if !autoYes {
@@ -1398,6 +1398,31 @@ func runSystemUpgrade(cluster *config.Cluster, explicitKey, fallbackKey, domain 
 
 	fmt.Printf("\n  Upgrade complete. Cluster components reconciled.\n")
 	fmt.Printf("  Apps adopt platform changes on their next rollout; this upgrade does not restart them.\n\n")
+	return nil
+}
+
+// printSystemPlan writes what the system-component step will change, for the
+// prompt that confirms it: the components, Longhorn's step, how componentMoves
+// reports cert-manager, Dex and the Kubernetes floors (the --check report), and
+// any pod network change. A report it cannot read is an error.
+func printSystemPlan(out io.Writer, host string, components []installer.SystemComponent, network installer.NetworkChange, longhorn longhornStep, componentMoves func(io.Writer) error) error {
+	_, _ = fmt.Fprintf(out, "\n  System components to reconcile on %s:\n", host)
+	if network.Needed() {
+		_, _ = fmt.Fprintf(out, "    - pod network\n")
+	}
+	for _, c := range components {
+		_, _ = fmt.Fprintf(out, "    - %s\n", c.Name)
+	}
+	_, _ = fmt.Fprintf(out, "\n  Components use the versions pinned in this kip build, except Longhorn, which keeps its installed release or resumes a recorded upgrade target. Use --longhorn to upgrade it.\n")
+	_, _ = fmt.Fprintf(out, "  Helm-controller upgrades charts in place. A failed chart can disrupt running workloads.\n\n")
+	longhorn.preview(out)
+	if err := componentMoves(out); err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintln(out)
+	if network.Needed() {
+		_, _ = fmt.Fprintf(out, "%s\n", network.Describe())
+	}
 	return nil
 }
 
