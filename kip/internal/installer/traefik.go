@@ -30,22 +30,23 @@ spec:
   targetNamespace: traefik
   version: 41.0.2
   valuesContent: |-
-    # Pin v3.7.19 by digest to protect this entrypoint's path-based access controls.
+    # Pin v3.7.23 by digest to protect this entrypoint's path-based access controls.
     # The chart defaults to v3.7.6. Versions v3.0.0 through v3.7.12 route rootless
     # HTTP/1 request targets as "/" but forward them unchanged, bypassing router
     # path rules and path-scoped forwardAuth policies (GHSA-f52w-8j3h-j724, fixed
-    # in v3.7.13). Version v3.7.18 fixes five additional security advisories.
+    # in v3.7.13). Versions v3.7.18, v3.7.20, v3.7.21 and v3.7.23 fix further
+    # security advisories.
     # The chart pulls repository@digest regardless of the tag. As the chart
     # documents, pair image.digest with versionOverride so version checks use
     # the running version, which the chart cannot infer from a digest.
-    versionOverride: v3.7.19
+    versionOverride: v3.7.23
     # Keep reporting disabled across chart upgrades.
     global:
       checkNewVersion: false
       sendAnonymousUsage: false
     image:
-      tag: v3.7.19
-      digest: sha256:aa942a00bce033c909bf1f7e861d93761be4b31a035f10d2410d33e38a8f41cf
+      tag: v3.7.23
+      digest: sha256:b6dce0b5902ca369f049d44a97f4932856472682764e2572f760694a9e61c968
     ingressRoute:
       dashboard:
         enabled: false
