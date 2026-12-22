@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -30,12 +31,19 @@ var upgradeDataChecks = []func(context.Context, kubernetes.Interface, dynamic.In
 }
 
 // runUpgradeChecks runs every data check the upgrade runs, without changing
-// anything, and fails when a finding needs a decision. It reads through the
-// Kubernetes API only, so it needs no SSH key.
-func runUpgradeChecks(ctx context.Context, clientset kubernetes.Interface, dyn dynamic.Interface, out io.Writer, version string) error {
+// anything, and fails when a finding needs a decision. With components it also
+// reports how the system component step moves cert-manager and Dex, and which
+// components it keeps below their Kubernetes floor, which --skip-system leaves
+// out. It reads through the Kubernetes API only, so it
+// needs no SSH key.
+func runUpgradeChecks(ctx context.Context, clientset kubernetes.Interface, dyn dynamic.Interface, out io.Writer, version string, components bool) error {
 	_, _ = fmt.Fprintf(out, "\n  Checking this cluster's data against the rules of kip %s...\n\n", version)
+	checks := upgradeDataChecks
+	if components {
+		checks = append(slices.Clone(upgradeDataChecks), checkComponentVersions)
+	}
 	decisions := 0
-	for _, check := range upgradeDataChecks {
+	for _, check := range checks {
 		n, err := check(ctx, clientset, dyn, out, version)
 		if err != nil {
 			return err

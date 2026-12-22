@@ -64,7 +64,7 @@ Not automatically. `kip upgrade` moves the cluster to the current release, and t
 
 Yes, but not as a general way to catch a cluster up. Parts of it are idempotent and parts of it replace state.
 
-It is the documented way to rotate backup credentials, and it moves k3s and cert-manager onto the versions your `kip` pins. It also re-renders the Dex configuration from install-time values, which removes every user account created through the console since, and it re-runs the rest of the install.
+It is the documented way to rotate backup credentials, and it moves k3s and an older cert-manager onto the versions your `kip` pins. It also re-renders the Dex configuration from install-time values, which removes every user account created through the console since, and it re-runs the rest of the install.
 
 For routine updates use `kip upgrade`, which is designed for a running cluster. See [what an upgrade moves](/en/maintenance#what-an-upgrade-moves-and-what-it-does-not) for the full list of what each one covers.
 

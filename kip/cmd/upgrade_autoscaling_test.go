@@ -509,7 +509,7 @@ func TestUpgradeCheckExitsNonZeroOnADecisionAndWritesNothing(t *testing.T) {
 		autoscaledApp("api", block(true, 2, 5), i64(3)))
 	var out bytes.Buffer
 
-	err := runUpgradeChecks(context.Background(), clientset, dyn, &out, repairVersion)
+	err := runUpgradeChecks(context.Background(), clientset, dyn, &out, repairVersion, false)
 
 	require.Error(t, err)
 	assert.Contains(t, out.String(), "shop-prod/api")
@@ -521,7 +521,7 @@ func TestUpgradeCheckPassesWithFixesOnlyAndShowsThem(t *testing.T) {
 	clientset, dyn := fixOnlyCluster()
 	var out bytes.Buffer
 
-	require.NoError(t, runUpgradeChecks(context.Background(), clientset, dyn, &out, repairVersion))
+	require.NoError(t, runUpgradeChecks(context.Background(), clientset, dyn, &out, repairVersion, false))
 	assert.Contains(t, out.String(), "replicas: 0 → 3")
 	assert.Zero(t, appWrites(dyn))
 }
@@ -531,7 +531,7 @@ func TestUpgradeCheckOnACleanCluster(t *testing.T) {
 	dyn := dynamicfake.NewSimpleDynamicClient(appScheme())
 	var out bytes.Buffer
 
-	require.NoError(t, runUpgradeChecks(context.Background(), clientset, dyn, &out, repairVersion))
+	require.NoError(t, runUpgradeChecks(context.Background(), clientset, dyn, &out, repairVersion, false))
 	assert.Contains(t, out.String(), "nothing for the upgrade to fix")
 }
 

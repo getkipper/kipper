@@ -144,3 +144,166 @@ func TestDexLoadsTheConnectorSecretsIntoItsEnvironment(t *testing.T) {
 	require.NotNil(t, envFrom[0].SecretRef.Optional)
 	assert.True(t, *envFrom[0].SecretRef.Optional, "Dex starts before the first connector exists")
 }
+
+// dexHost answers the Dex image query with the given image.
+func dexHost(image string) *hostScript {
+	return &hostScript{reply: func(command string) (string, error) {
+		if command == dexImageQuery && image != "" {
+			return "dex-deployment[dex]dex-image[" + image + "]\n" + dexStateDone + "\n", nil
+		}
+		if command == dexImageQuery {
+			return dexStateDone + "\n", nil
+		}
+		return "", nil
+	}}
+}
+
+func TestDexInstallsThePinnedImage(t *testing.T) {
+	manifest := renderDexManifest("dex.example.com", "console.example.com", "example.com", "$2a$10$hash")
+	assert.Contains(t, manifest, "          image: "+dexImage+"\n")
+	assert.Contains(t, dexImage, "ghcr.io/dexidp/dex:"+dexVersion+"@sha256:")
+}
+
+// The upgrade must move only the image and its readiness probe: the console
+// writes users into the Dex ConfigMap, and the install manifest would replace it.
+func TestUpgradeDexChangesOnlyTheImageAndItsReadinessProbe(t *testing.T) {
+	host := dexHost("ghcr.io/dexidp/dex:v2.41.1@sha256:bc7cfce7c17f52864e2bb2a4dc1d2f86a41e3019f6d42e81d92a301fad0c8a1d")
+	require.NoError(t, UpgradeDex(host))
+	require.Len(t, host.commands, 3)
+	patch := host.commands[1]
+	assert.True(t, strings.HasPrefix(patch, "kubectl -n dex patch deployment dex --type=strategic -p "), patch)
+	assert.Contains(t, patch, `"name":"dex","image":"`+dexImage+`"`)
+	assert.Contains(t, patch, `"readinessProbe":{"$patch":"replace","httpGet":{"path":"/dex/healthz","port":5556}`)
+	assert.Contains(t, host.commands[2], "rollout status deployment/dex")
+	assert.Empty(t, host.stdins, "nothing was applied from a manifest")
+}
+
+// Without a readiness probe a Dex that starts and then fails still counts as
+// rolled out. Dex serves its health check under the issuer path on its web port.
+func TestDexManifestWaitsForDexToServe(t *testing.T) {
+	manifest := renderDexManifest("dex.example.com", "console.example.com", "example.com", "$2a$10$hash")
+	assert.Contains(t, manifest, `          readinessProbe:
+            httpGet:
+              path: /dex/healthz
+              port: 5556
+`)
+	assert.Contains(t, manifest, "    issuer: https://dex.example.com/dex\n", "the probe path follows the issuer path")
+}
+
+// A Dex already on the pin is not restarted, but its rollout is still waited
+// for: a retry after a failed rollout finds the image already set.
+func TestUpgradeDexWaitsForThePinnedImageWithoutChangingIt(t *testing.T) {
+	host := dexHost(dexImage)
+	require.NoError(t, UpgradeDex(host))
+	require.Len(t, host.commands, 2)
+	assert.Contains(t, host.commands[1], "rollout status deployment/dex")
+
+	host = dexHost(dexImage)
+	host.reply = func(command string) (string, error) {
+		if strings.Contains(command, "rollout status") {
+			return "", assert.AnError
+		}
+		return "dex-deployment[dex]dex-image[" + dexImage + "]\n" + dexStateDone + "\n", nil
+	}
+	require.Error(t, UpgradeDex(host), "an unfinished rollout on the pin is not a success")
+}
+
+// A Dex Deployment without its dex container is broken, not absent.
+func TestUpgradeDexRefusesADeploymentWithoutItsContainer(t *testing.T) {
+	host := &hostScript{reply: func(string) (string, error) { return "dex-deployment[dex]dex-image[]\n" + dexStateDone + "\n", nil }}
+	err := UpgradeDex(host)
+	require.Error(t, err)
+	_, skipped := SkipReason(err)
+	assert.False(t, skipped)
+	assert.Contains(t, err.Error(), "no dex container")
+}
+
+func TestUpgradeDexSkipsAMissingOrNewerDex(t *testing.T) {
+	for name, image := range map[string]string{
+		"missing": "",
+		"newer":   "ghcr.io/dexidp/dex:v2.47.0",
+	} {
+		t.Run(name, func(t *testing.T) {
+			host := dexHost(image)
+			err := UpgradeDex(host)
+			var skipped *componentSkipped
+			require.True(t, errors.As(err, &skipped), "want componentSkipped, got %v", err)
+			assert.Len(t, host.commands, 1, "nothing was changed")
+		})
+	}
+}
+
+// Only the exact pinned reference counts as up to date: the same tag under
+// another digest is moved to the pin.
+func TestDexUpgradeNeeded(t *testing.T) {
+	for _, tc := range []struct {
+		image string
+		want  bool
+	}{
+		{dexImage, false},
+		{"ghcr.io/dexidp/dex:" + dexVersion, true},
+		{"ghcr.io/dexidp/dex:" + dexVersion + "@sha256:" + strings.Repeat("0", 64), true},
+		{"ghcr.io/dexidp/dex:v2.41.1", true},
+	} {
+		needed, err := DexUpgradeNeeded(tc.image)
+		require.NoError(t, err, tc.image)
+		assert.Equal(t, tc.want, needed, tc.image)
+	}
+}
+
+// A release kip cannot read may be newer than the pin, so it is kept rather
+// than replaced.
+func TestDexUpgradeNeededKeepsAnUnreadableRelease(t *testing.T) {
+	for _, image := range []string{
+		"registry.example.com/dex:custom",
+		"ghcr.io/dexidp/dex:v2.47.0-distroless",
+		"ghcr.io/dexidp/dex@sha256:" + strings.Repeat("0", 64),
+		"ghcr.io/dexidp/dex",
+	} {
+		needed, err := DexUpgradeNeeded(image)
+		reason, skipped := SkipReason(err)
+		require.True(t, skipped, "%s: want a skip, got %v", image, err)
+		assert.False(t, needed, image)
+		assert.Contains(t, reason, "kip cannot read a Dex release from", image)
+	}
+}
+
+func TestUpgradeDexKeepsAnUnreadableRelease(t *testing.T) {
+	host := dexHost("registry.example.com/dex:custom")
+	_, skipped := SkipReason(UpgradeDex(host))
+	assert.True(t, skipped)
+	assert.Len(t, host.commands, 1, "nothing was changed")
+}
+
+func TestUpgradeDexStopsWhenTheRolloutFails(t *testing.T) {
+	host := dexHost("ghcr.io/dexidp/dex:v2.41.1")
+	inner := host.reply
+	host.reply = func(command string) (string, error) {
+		if strings.Contains(command, "rollout status") {
+			return "", assert.AnError
+		}
+		return inner(command)
+	}
+	require.Error(t, UpgradeDex(host))
+}
+
+// A cut-off answer must not read as "no Dex", or the upgrade would leave the
+// old image running without saying so.
+func TestUpgradeDexRefusesAnIncompleteAnswer(t *testing.T) {
+	for name, out := range map[string]string{
+		"empty":   "",
+		"noise":   "Warning: something\n",
+		"cut off": "dex-deployment[dex]dex-image[ghcr.io/dexidp",
+		"broken":  "dex-deployment[dex]dex-ima\n" + dexStateDone + "\n",
+		"orphan":  "dex-image[example/dex:v2.47.0]" + dexStateDone + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			host := &hostScript{reply: func(string) (string, error) { return out, nil }}
+			err := UpgradeDex(host)
+			require.Error(t, err)
+			_, skipped := SkipReason(err)
+			assert.False(t, skipped)
+			assert.Len(t, host.commands, 1)
+		})
+	}
+}

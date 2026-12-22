@@ -44,24 +44,41 @@ func (f kubernetesFloor) check(versionDocument string) error {
 	var doc struct {
 		GitVersion string `json:"gitVersion"`
 	}
-	var m []string
 	// The runner returns stderr with stdout, so a warning line may surround
 	// the document.
 	start, end := strings.Index(versionDocument, "{"), strings.LastIndex(versionDocument, "}")
-	if start >= 0 && end > start && json.Unmarshal([]byte(versionDocument[start:end+1]), &doc) == nil {
-		m = kubernetesGitVersion.FindStringSubmatch(doc.GitVersion)
-	}
-	if m == nil {
+	if start < 0 || end <= start || json.Unmarshal([]byte(versionDocument[start:end+1]), &doc) != nil || !kubernetesGitVersion.MatchString(doc.GitVersion) {
 		return fmt.Errorf("unexpected output reading the Kubernetes version: %q", strings.TrimSpace(versionDocument))
+	}
+	return f.checkGitVersion(doc.GitVersion)
+}
+
+// checkGitVersion compares a gitVersion such as v1.36.8+k3s1 with the floor.
+func (f kubernetesFloor) checkGitVersion(gitVersion string) error {
+	m := kubernetesGitVersion.FindStringSubmatch(gitVersion)
+	if m == nil {
+		return fmt.Errorf("unexpected Kubernetes version %q", gitVersion)
 	}
 	major, errMajor := strconv.Atoi(m[1])
 	minor, errMinor := strconv.Atoi(m[2])
 	if errMajor != nil || errMinor != nil {
-		return fmt.Errorf("unexpected Kubernetes version %q", doc.GitVersion)
+		return fmt.Errorf("unexpected Kubernetes version %q", gitVersion)
 	}
 	if major > f.major || (major == f.major && minor >= f.minor) {
 		return nil
 	}
 	return &componentSkipped{reason: fmt.Sprintf("this cluster runs Kubernetes %s, and %s needs Kubernetes %d.%d or later; move k3s there one minor at a time first, with the kip releases that install each minor",
-		doc.GitVersion, f.component, f.major, f.minor)}
+		gitVersion, f.component, f.major, f.minor)}
+}
+
+// CertManagerKubernetesFloor returns a skip (see SkipReason) when a cluster on
+// Kubernetes gitVersion is below the oldest minor this kip's cert-manager
+// supports, and an error when gitVersion cannot be read.
+func CertManagerKubernetesFloor(gitVersion string) error {
+	return certManagerKubernetesFloor.checkGitVersion(gitVersion)
+}
+
+// KEDAKubernetesFloor is CertManagerKubernetesFloor for KEDA.
+func KEDAKubernetesFloor(gitVersion string) error {
+	return kedaKubernetesFloor.checkGitVersion(gitVersion)
 }

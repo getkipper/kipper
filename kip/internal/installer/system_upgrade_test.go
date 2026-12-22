@@ -13,7 +13,7 @@ func TestSystemComponents(t *testing.T) {
 		components := SystemComponents("example.com", nil, nil, PlatformState{Profile: ProfileMedium})
 		// Order matters: traefik (ingress) must come before things that
 		// rely on it; storage (longhorn) before workloads that need PVCs.
-		// `cert-manager-dns` re-applies the cert-manager pod's
+		// `cert-manager` moves the release and re-applies the pod's
 		// dnsConfig override (idempotent strategic merge patch) so
 		// HTTP-01 self-checks keep bypassing the cluster's CoreDNS
 		// chain even if the controller pod was recreated for some
@@ -21,7 +21,7 @@ func TestSystemComponents(t *testing.T) {
 		// in the diff.
 		want := []string{
 			"traefik",
-			"cert-manager-dns",
+			"cert-manager",
 			"service-ca",
 			"security-middleware",
 			"longhorn",
@@ -33,6 +33,7 @@ func TestSystemComponents(t *testing.T) {
 			"velero",
 			"zot",
 			"build-isolation",
+			"dex",
 			"placement",
 		}
 		got := make([]string, len(components))
@@ -56,8 +57,8 @@ func TestSystemComponents(t *testing.T) {
 			got[i] = c.Name
 		}
 		assert.Equal(t, []string{
-			"traefik", "cert-manager-dns", "service-ca", "security-middleware", "keda", "authz",
-			"node-exporter-tls", "velero", "zot", "build-isolation", "placement",
+			"traefik", "cert-manager", "service-ca", "security-middleware", "keda", "authz",
+			"node-exporter-tls", "velero", "zot", "build-isolation", "dex", "placement",
 		}, got)
 	})
 

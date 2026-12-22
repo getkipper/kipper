@@ -81,6 +81,7 @@ spec:
             - offlinesessionses.dex.coreos.com
             - devicerequests.dex.coreos.com
             - devicetokens.dex.coreos.com
+            - authsessions.dex.coreos.com
           includedClusterScopedResources:
             - projects.kipper.run
             - resourceadjustments.kipper.run
@@ -114,6 +115,7 @@ spec:
             - offlinesessionses.dex.coreos.com
             - devicerequests.dex.coreos.com
             - devicetokens.dex.coreos.com
+            - authsessions.dex.coreos.com
           includedClusterScopedResources:
             - projects.kipper.run
             - resourceadjustments.kipper.run
