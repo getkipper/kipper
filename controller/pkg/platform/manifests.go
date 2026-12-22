@@ -11,6 +11,16 @@ const (
 	KubePrometheusStackVersion = "82.10.5"
 )
 
+// Image tags set inside those charts, whose own defaults stop at the images
+// each chart release shipped with.
+const (
+	LokiImageTag          = "3.6.24"
+	LokiGatewayRepository = "nginx/nginx-unprivileged"
+	LokiGatewayImageTag   = "1.31.11-alpine"
+	PrometheusImageTag    = "v3.13.7"
+	GrafanaImageTag       = "12.4.17"
+)
+
 // HelmChartNamespace is where helm-controller HelmChart resources live and
 // where the resulting releases land. Both the installer and the reconciler
 // agree on this so create/delete/patch all target the same object.
@@ -104,6 +114,8 @@ spec:
   valuesContent: |-
     deploymentMode: SingleBinary
     loki:
+      image:
+        tag: "%s"
       auth_enabled: false
       analytics:
         reporting_enabled: false
@@ -165,6 +177,10 @@ spec:
           maxUnavailable: 1
       nodeSelector:
         node-role.kubernetes.io/control-plane: "true"
+      image:
+        registry: docker.io
+        repository: %s
+        tag: "%s"
     read:
       replicas: 0
     write:
@@ -185,7 +201,7 @@ spec:
     # The chart's Helm test requires the canary.
     test:
       enabled: false
-`, HelmChartNamespace, LokiChartVersion, res.LokiMemoryRequest, res.LokiMemoryLimit, storage, lokiClassValue(class))
+`, HelmChartNamespace, LokiChartVersion, LokiImageTag, res.LokiMemoryRequest, res.LokiMemoryLimit, storage, lokiClassValue(class), LokiGatewayRepository, LokiGatewayImageTag)
 }
 
 // lokiClassValue renders the storageClass line under singleBinary.persistence.
@@ -381,6 +397,8 @@ spec:
         cAdvisorInterval: 10s
     prometheus:
       prometheusSpec:
+        image:
+          tag: %s
         retention: 3d
         nodeSelector:
           node-role.kubernetes.io/control-plane: "true"
@@ -394,6 +412,8 @@ spec:
         podMonitorSelectorNilUsesHelmValues: false
     grafana:
       enabled: true
+      image:
+        tag: "%s"
       nodeSelector:
         node-role.kubernetes.io/control-plane: "true"
       # Avoid reserving CPU for a surge pod on a capacity-constrained node.
@@ -529,8 +549,8 @@ spec:
               secret:
                 name: `+NodeExporterCertName+`
                 key: ca.crt
-`, HelmChartNamespace, KubePrometheusStackVersion,
-		res.PrometheusMemoryRequest, res.PrometheusMemoryLimit,
+`, HelmChartNamespace, KubePrometheusStackVersion, PrometheusImageTag,
+		res.PrometheusMemoryRequest, res.PrometheusMemoryLimit, GrafanaImageTag,
 		GrafanaAdminSecretName, GrafanaAdminUserKey, GrafanaAdminPasswordKey)
 }
 

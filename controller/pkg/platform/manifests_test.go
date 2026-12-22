@@ -380,3 +380,21 @@ func TestMonitoringSidecarsReadSecretsOnlyInTheMonitoringNamespace(t *testing.T)
 	loki := seededValues(t, LokiHelmChart(ResourcesForProfile(ProfileMedium), LokiDefaultStorage, nil))
 	assert.Equal(t, true, loki["rbac"].(map[string]interface{})["namespaced"], "Loki's rules sidecar gets only a namespaced Role.")
 }
+
+// The pinned charts default to the images they shipped with, which have
+// known flaws. Each override must sit where its chart reads it.
+func TestObservabilityChartsRunThePatchedImages(t *testing.T) {
+	res := ResourcesForProfile(ProfileMedium)
+
+	loki := seededValues(t, LokiHelmChart(res, "10Gi", nil))
+	assert.Equal(t, "3.6.24", nestedValue(t, loki, "loki", "image", "tag"))
+	assert.Equal(t, "docker.io", nestedValue(t, loki, "gateway", "image", "registry"))
+	assert.Equal(t, "nginx/nginx-unprivileged", nestedValue(t, loki, "gateway", "image", "repository"))
+	assert.Equal(t, "1.31.11-alpine", nestedValue(t, loki, "gateway", "image", "tag"))
+
+	stack := seededValues(t, KubePrometheusStackHelmChart(res))
+	assert.Equal(t, "v3.13.7", nestedValue(t, stack, "prometheus", "prometheusSpec", "image", "tag"))
+	assert.Equal(t, "12.4.17", nestedValue(t, stack, "grafana", "image", "tag"))
+	assert.Equal(t, res.PrometheusMemoryLimit, nestedValue(t, stack, "prometheus", "prometheusSpec", "resources", "limits", "memory"))
+	assert.Equal(t, GrafanaAdminSecretName, nestedValue(t, stack, "grafana", "admin", "existingSecret"))
+}
