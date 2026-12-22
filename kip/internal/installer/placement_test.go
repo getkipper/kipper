@@ -160,7 +160,7 @@ func (h *stuckRolloutHost) Run(cmd string) (string, error) {
 // or charts finish installing after the placement step.
 func TestPlatformManifestsPinToTheServer(t *testing.T) {
 	res := platform.EffectiveResources(ProfileMedium, nil)
-	keda := &recordingRunner{}
+	keda := kedaHost("v1.36.8+k3s1")
 	require.NoError(t, InstallKEDA(keda, ProfileSmall))
 	minio := &stdinRecorder{}
 	require.NoError(t, installInClusterMinIO(minio, "pw", platform.LonghornSingleClass))

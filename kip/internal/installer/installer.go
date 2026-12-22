@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -802,7 +803,13 @@ func Run(opts Options) (*Result, error) {
 			return setUpLonghornStorage(client, opts.Harden, opts.NoVolumeEncryption)
 		}},
 		{"Installing KEDA autoscaler", func() error {
-			return InstallKEDA(client, effectivePlatform.Profile)
+			err := InstallKEDA(client, effectivePlatform.Profile)
+			var skipped *componentSkipped
+			if errors.As(err, &skipped) {
+				fmt.Printf("  !  KEDA keeps its release: %s\n", skipped.reason)
+				return nil
+			}
+			return err
 		}},
 	}...)
 
