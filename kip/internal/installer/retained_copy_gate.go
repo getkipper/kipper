@@ -272,7 +272,8 @@ func retainedHealthNote(f RetainedCopyFacts, now time.Time) string {
 	return ""
 }
 
-// consistentBackups reports whether the service backs up a Postgres dump.
+// consistentBackups reports whether the service has consistent backups enabled.
+// A missing service state counts as disabled.
 func consistentBackups(f RetainedCopyFacts) bool {
 	return f.ServiceState != nil && f.ServiceState.ConsistentBackups
 }

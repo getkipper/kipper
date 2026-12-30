@@ -159,7 +159,7 @@ func init() {
 	serviceAddCmd.Flags().String("cpu", "", "fixed CPU size, request and limit alike (e.g. 500m, 1)")
 	serviceAddCmd.Flags().String("version", "", "image version override (e.g. 16, 8.0, 7)")
 	serviceAddCmd.Flags().String("tls", "", "Postgres only: TLS with a certificate from the cluster's service CA: required (default), on (plaintext still accepted) or off")
-	serviceAddCmd.Flags().Bool("consistent-backups", true, "Postgres only. Add a pg_dump of every database to each backup. Use --consistent-backups=false to disable.")
+	serviceAddCmd.Flags().Bool("consistent-backups", true, "Postgres and MySQL only. Add a consistent dump of every user database to each backup. Use --consistent-backups=false to disable.")
 	serviceAddCmd.Flags().Int32("copies", 1, copiesFlagHelp)
 	_ = serviceAddCmd.MarkFlagRequired("name")
 
@@ -178,7 +178,7 @@ func init() {
 	serviceUpdateCmd.Flags().String("version", "", "new image version")
 	serviceUpdateCmd.Flags().Bool("major-upgrade", false, "With --version, confirm a major upgrade or an unrecognized version tag. Data format changes can prevent rollback.")
 	serviceUpdateCmd.Flags().String("tls", "", "Postgres only: required, on or off. The database restarts once to switch")
-	serviceUpdateCmd.Flags().Bool("consistent-backups", false, "Postgres only. Add a pg_dump of every database to each backup. Use --consistent-backups=false to disable. Changing this setting restarts the database once.")
+	serviceUpdateCmd.Flags().Bool("consistent-backups", false, "Postgres and MySQL only. Add a consistent dump of every user database to each backup. Use --consistent-backups=false to disable. Changing this setting restarts the database once.")
 	serviceUpdateCmd.Flags().Int32("copies", 0, copiesUpdateHelp)
 	serviceUpdateCmd.Flags().Bool("wait", false, "with --copies, wait until every copy is built and healthy. The command exits non-zero when the change is blocked")
 	serviceUpdateCmd.Flags().Bool("force", false, "with --tls required, switch even while clients are connected without TLS")
@@ -625,6 +625,12 @@ func runServiceUpdate(cmd *cobra.Command, args []string) error {
 
 	mgr := &service.Manager{Client: k8sClient.Clientset(), Dynamic: k8sClient.Dynamic()}
 	ctx := context.Background()
+	confirmDumps := func() error {
+		if !dumpSet || !dumpOn {
+			return nil
+		}
+		return confirmDumpHook(ctx, k8sClient.Clientset(), namespace, name, confirmRestartWithin)
+	}
 
 	fmt.Printf("\n  Updating service %s...\n", name)
 
@@ -703,7 +709,7 @@ func runServiceUpdate(cmd *cobra.Command, args []string) error {
 		}
 		if storage == "" && memory == "" && cpu == "" && version == "" {
 			fmt.Println()
-			return nil
+			return confirmDumps()
 		}
 	}
 
@@ -746,7 +752,7 @@ func runServiceUpdate(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println()
 
-	return nil
+	return confirmDumps()
 }
 
 func runServiceDelete(cmd *cobra.Command, args []string) error {

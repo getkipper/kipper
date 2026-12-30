@@ -24,6 +24,7 @@ import (
 	"github.com/getkipper/kipper/controller/pkg/dexsecrets"
 	"github.com/getkipper/kipper/controller/pkg/migrate"
 	"github.com/getkipper/kipper/controller/pkg/usergrants"
+	"github.com/getkipper/kipper/kip/internal/velerolabel"
 )
 
 const importedKey = "KIPPER_GITHUB_CLIENT_SECRET_ABCDEFGHIJKL"
@@ -96,6 +97,7 @@ func accountImportCluster(phase string, backedUp map[string][]runtime.Object, ba
 			for _, obj := range backedUp[namespaces[0]] {
 				copied := obj.DeepCopyObject()
 				copied.(metav1.Object).SetNamespace(drillNamespace)
+				copied.(metav1.Object).SetLabels(map[string]string{"velero.io/restore-name": velerolabel.ValidName(restore.GetName())})
 				if err := clientset.Tracker().Add(copied); err != nil {
 					return true, nil, err
 				}
@@ -125,7 +127,7 @@ func TestAccountImportBringsBackAccountsRolesAndConnectors(t *testing.T) {
 	clientset, dyn, submitted := accountImportCluster("Completed", backedUpCluster(), accountsBackup("daily-1"))
 	ctx := context.Background()
 
-	result, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1")
+	result, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1", false)
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"dev@example.com"}, result.dex.StaticPasswordsAdded)
@@ -160,7 +162,7 @@ func TestAccountImportBringsBackAccountsRolesAndConnectors(t *testing.T) {
 func TestAccountImportRestoresOnlyWhatItReads(t *testing.T) {
 	clientset, dyn, submitted := accountImportCluster("Completed", backedUpCluster(), accountsBackup("daily-1"))
 
-	_, err := importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1")
+	_, err := importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1", false)
 	require.NoError(t, err)
 
 	byNamespace := map[string]map[string]interface{}{}
@@ -178,11 +180,29 @@ func TestAccountImportRestoresOnlyWhatItReads(t *testing.T) {
 		"the old cluster's system Secrets stay in the backup")
 }
 
+func TestAccountImportFromAPartialBackupNeedsConsent(t *testing.T) {
+	partial := accountsBackup("daily-1")
+	require.NoError(t, unstructured.SetNestedField(partial.Object, "PartiallyFailed", "status", "phase"))
+	clientset, dyn, submitted := accountImportCluster("Completed", backedUpCluster(), partial)
+
+	_, err := importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1", false)
+	require.ErrorContains(t, err, "--allow-partial")
+	assert.Empty(t, *submitted)
+
+	var result accountImport
+	out := captureStdout(t, func() {
+		result, err = importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1", true)
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"dev@example.com"}, result.roles)
+	assert.Contains(t, out, "accounts or connectors may be missing")
+}
+
 func TestAccountImportNamesABackupThatHoldsTheAccounts(t *testing.T) {
 	clientset, dyn, submitted := accountImportCluster("Completed", backedUpCluster(),
 		accountsBackup("apps-only", "dex", "kipper-system"), accountsBackup("daily-1"))
 
-	_, err := importAccountsFromBackup(context.Background(), clientset, dyn, "apps-only")
+	_, err := importAccountsFromBackup(context.Background(), clientset, dyn, "apps-only", false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "daily-1")
@@ -194,7 +214,7 @@ func TestAccountImportRefusesWhileTheDrillNamespaceIsInUse(t *testing.T) {
 	_, err := clientset.CoreV1().Namespaces().Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace}}, metav1.CreateOptions{})
 	require.NoError(t, err)
 
-	_, err = importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1")
+	_, err = importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1", false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--clean")
@@ -207,7 +227,7 @@ func TestAccountImportChangesNothingWhenARestoreFails(t *testing.T) {
 	clientset, dyn, _ := accountImportCluster("PartiallyFailed", backedUpCluster(), accountsBackup("daily-1"))
 	ctx := context.Background()
 
-	_, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1")
+	_, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1", false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "PartiallyFailed")
@@ -216,10 +236,58 @@ func TestAccountImportChangesNothingWhenARestoreFails(t *testing.T) {
 	assert.Equal(t, liveAccounts, cm.Data["config.yaml"])
 }
 
+func TestAccountImportChangesNothingOnceTheDrillNamespaceWasReplaced(t *testing.T) {
+	clientset, dyn, _ := accountImportCluster("Completed", backedUpCluster(), accountsBackup("daily-1"))
+	ctx := context.Background()
+	clientset.PrependReactor("get", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		other := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace, UID: "other"}}
+		return false, nil, clientset.Tracker().Update(corev1.SchemeGroupVersion.WithResource("namespaces"), other, "")
+	})
+
+	_, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1", false)
+
+	require.ErrorIs(t, err, errDrillReplaced)
+	cm, err := clientset.CoreV1().ConfigMaps(migrate.DexNamespace).Get(ctx, migrate.DexConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, liveAccounts, cm.Data["config.yaml"])
+	users, err := clientset.CoreV1().ConfigMaps(usergrants.Namespace).Get(ctx, usergrants.ConfigMapName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"admin@example.com":"admin"}`, users.Data[usergrants.UsersKey])
+	_, err = clientset.CoreV1().Namespaces().Get(ctx, drillNamespace, metav1.GetOptions{})
+	assert.NoError(t, err, "the other run's namespace stays")
+}
+
+func TestAccountImportRefusesCopiesOfAnotherRun(t *testing.T) {
+	for name, get := range map[string]string{"accounts": migrate.DexConfigMapName, "connector secrets": dexsecrets.SecretName, "roles": usergrants.ConfigMapName} {
+		t.Run(name, func(t *testing.T) {
+			clientset, dyn, _ := accountImportCluster("Completed", backedUpCluster(), accountsBackup("daily-1"))
+			ctx := context.Background()
+			clientset.PrependReactor("get", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.GetNamespace() != drillNamespace || action.(k8stesting.GetAction).GetName() != get {
+					return false, nil, nil
+				}
+				obj, err := clientset.Tracker().Get(action.GetResource(), drillNamespace, get)
+				if err == nil {
+					obj = obj.DeepCopyObject()
+					obj.(metav1.Object).SetLabels(map[string]string{"velero.io/restore-name": "drill-accounts-of-another-run"})
+				}
+				return true, obj, err
+			})
+
+			_, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1", false)
+
+			require.ErrorIs(t, err, errDrillReplaced)
+			users, err := clientset.CoreV1().ConfigMaps(usergrants.Namespace).Get(ctx, usergrants.ConfigMapName, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"admin@example.com":"admin"}`, users.Data[usergrants.UsersKey])
+		})
+	}
+}
+
 func TestAccountImportWithoutAccountsInTheBackupSaysSo(t *testing.T) {
 	clientset, dyn, _ := accountImportCluster("Completed", map[string][]runtime.Object{}, accountsBackup("daily-1"))
 
-	_, err := importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1")
+	_, err := importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1", false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "dex-config")
@@ -230,7 +298,7 @@ func TestAccountImportWithoutConnectorSecretsSkipsTheConnectors(t *testing.T) {
 	backedUp[migrate.DexNamespace] = backedUp[migrate.DexNamespace][:1]
 	clientset, dyn, _ := accountImportCluster("Completed", backedUp, accountsBackup("daily-1"))
 
-	result, err := importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1")
+	result, err := importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1", false)
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{"github"}, result.dex.ConnectorsSkipped)
@@ -243,7 +311,7 @@ func TestAccountImportKeepsTheDrillNamespaceWhileARestoreMayStillWrite(t *testin
 		return true, nil, errors.New("the server is currently unable to handle the request")
 	})
 
-	_, err := importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1")
+	_, err := importAccountsFromBackup(context.Background(), clientset, dyn, "daily-1", false)
 
 	require.Error(t, err)
 	_, err = clientset.CoreV1().Namespaces().Get(context.Background(), drillNamespace, metav1.GetOptions{})
@@ -255,7 +323,7 @@ func TestAnInterruptedAccountImportKeepsTheDrillNamespaceForTheRunningRestore(t 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1")
+	_, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1", false)
 
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = clientset.CoreV1().Namespaces().Get(context.Background(), drillNamespace, metav1.GetOptions{})
@@ -289,7 +357,7 @@ func TestAccountImportWithoutRolesInTheBackupChangesNothing(t *testing.T) {
 	clientset, dyn, _ := accountImportCluster("Completed", backedUp, accountsBackup("daily-1"))
 	ctx := context.Background()
 
-	_, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1")
+	_, err := importAccountsFromBackup(ctx, clientset, dyn, "daily-1", false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), usergrants.ConfigMapName)

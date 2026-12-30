@@ -29,9 +29,8 @@ func refuseWithoutStorageRoom(ctx context.Context, out io.Writer, mgr *service.M
 	return err
 }
 
-// newVolumesInPlans lists the volumes a manifest would add: those of the
-// services and shared volumes it creates, and dump volumes for existing
-// Postgres services whose consistent backups it enables.
+// newVolumesInPlans lists new service volumes, new shared volumes, and dump
+// volumes for existing services when the manifest enables consistent backups.
 func newVolumesInPlans(ctx context.Context, mgr *service.Manager, plans []applyPlan) ([]service.NewVolume, error) {
 	var volumes []service.NewVolume
 	for _, p := range plans {

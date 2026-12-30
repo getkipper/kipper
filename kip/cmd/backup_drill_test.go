@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -53,16 +54,70 @@ func TestLatestBackupForPicksTheNewestCompletedBackupCoveringTheNamespace(t *tes
 		backupObject("running", "InProgress", "", nil, nil),
 	}
 
-	got, err := latestBackupFor(backups, "shop-prod")
+	got, err := latestBackupFor(backups, false, "shop-prod")
 	require.NoError(t, err)
 	assert.Equal(t, "daily-2", got.GetName(), "PartiallyFailed and other namespaces' backups do not count")
 
-	got, err = latestBackupFor(backups, "blog-prod")
+	got, err = latestBackupFor(backups, false, "blog-prod")
 	require.NoError(t, err)
 	assert.Equal(t, "other-project", got.GetName())
 
-	_, err = latestBackupFor(backups, "velero")
+	got, err = latestBackupFor(backups, true, "shop-prod")
+	require.NoError(t, err)
+	assert.Equal(t, "daily-3", got.GetName(), "--allow-partial takes the newest finished backup")
+
+	_, err = latestBackupFor(backups, false, "velero")
 	assert.Error(t, err, "no backup covers an excluded namespace")
+}
+
+func TestAPartiallyFailedBackupNeedsConsent(t *testing.T) {
+	good := backupObject("daily-1", "Completed", "2026-10-16T03:05:00Z", nil, nil)
+	partial := backupObject("daily-2", "PartiallyFailed", "2026-10-17T03:05:00Z", nil, nil)
+	failed := backupObject("daily-3", "Failed", "2026-10-18T03:05:00Z", nil, nil)
+	choose := func(name string, allowPartial bool, backups ...unstructured.Unstructured) (string, string, error) {
+		var objs []runtime.Object
+		for i := range backups {
+			b := backups[i].DeepCopy()
+			b.SetGroupVersionKind(backupGVR.GroupVersion().WithKind("Backup"))
+			b.SetNamespace("velero")
+			objs = append(objs, b)
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{backupGVR: "BackupList"}, objs...)
+		var chosen string
+		var err error
+		out := captureStdout(t, func() {
+			var b *unstructured.Unstructured
+			if b, err = chooseDrillBackup(context.Background(), dyn, "shop-prod", name, allowPartial); err == nil {
+				chosen = b.GetName()
+			}
+		})
+		return chosen, out, err
+	}
+
+	chosen, out, err := choose("", false, good, partial, failed)
+	require.NoError(t, err)
+	assert.Equal(t, "daily-1", chosen)
+	assert.Contains(t, out, "Backup daily-2 (completed 2026-10-17T03:05:00Z) is newer but PartiallyFailed", "an older backup is never used silently")
+
+	chosen, out, err = choose("", true, good, partial, failed)
+	require.NoError(t, err)
+	assert.Equal(t, "daily-2", chosen)
+	assert.Contains(t, out, "daily-2 is PartiallyFailed")
+
+	_, _, err = choose("", false, partial, failed)
+	assert.ErrorContains(t, err, "The latest, daily-2, is PartiallyFailed. Pass --allow-partial")
+	_, _, err = choose("daily-2", false, good, partial)
+	assert.ErrorContains(t, err, "--allow-partial")
+	chosen, _, err = choose("daily-2", true, good, partial)
+	require.NoError(t, err)
+	assert.Equal(t, "daily-2", chosen)
+	_, _, err = choose("daily-3", true, failed)
+	assert.ErrorContains(t, err, "cannot be restored")
+
+	chosen, out, err = choose("", false, good)
+	require.NoError(t, err)
+	assert.Equal(t, "daily-1", chosen)
+	assert.Empty(t, out)
 }
 
 func TestDrillRestoreSpecRestoresOnlyServicesIntoTheDrillNamespace(t *testing.T) {
@@ -154,7 +209,7 @@ func TestADumpRestoreSubmitsARestoreLimitedToTheService(t *testing.T) {
 	backup.SetName("daily-2")
 	var restoreName string
 
-	_, err := restoreIntoDrill(context.Background(), clientset, dyn, backup, "shop-prod", "orders", &restoreName)
+	_, err := restoreIntoDrill(context.Background(), clientset, dyn, &corev1.Namespace{}, backup, "shop-prod", "orders", &restoreName)
 
 	require.Error(t, err)
 	require.NotNil(t, submitted)
@@ -185,11 +240,45 @@ func submitDrillRestore(t *testing.T, service string) (*unstructured.Unstructure
 	backup.SetName("daily-2")
 	var restoreName string
 
-	_, err := restoreIntoDrill(context.Background(), clientset, dyn, backup, "shop-prod", service, &restoreName)
+	_, err := restoreIntoDrill(context.Background(), clientset, dyn, &corev1.Namespace{}, backup, "shop-prod", service, &restoreName)
 
 	require.Error(t, err)
 	require.NotNil(t, submitted)
 	return submitted, modifier, clientset
+}
+
+func TestAnIncompleteRestoreSaysHowToInspectIt(t *testing.T) {
+	t.Setenv("KIP_CLUSTER", "lab")
+	for name, tc := range map[string]struct {
+		backupPhase string
+		kept        bool
+		want        string
+	}{
+		"retry":                       {"Completed", false, "Run kip backup drill shop --cluster=lab --backup daily --keep to inspect"},
+		"retry with a partial backup": {"PartiallyFailed", false, "Run kip backup drill shop --cluster=lab --backup daily --allow-partial --keep to inspect"},
+		"kept":                        {"PartiallyFailed", true, "stays in namespace " + drillNamespace + " for inspection. Remove it with kip backup drill shop --cluster=lab --clean"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			clientset := kubefake.NewClientset()
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{restoreGVR: "RestoreList"})
+			dyn.PrependReactor("create", "restores", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				restore := action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured)
+				_ = unstructured.SetNestedField(restore.Object, "PartiallyFailed", "status", "phase")
+				return false, nil, nil
+			})
+			backup := &unstructured.Unstructured{Object: map[string]interface{}{"status": map[string]interface{}{"phase": tc.backupPhase}}}
+			backup.SetName("daily")
+			var restoreName string
+
+			_, err := restoreIntoDrill(context.Background(), clientset, dyn, &corev1.Namespace{}, backup, "shop", "", &restoreName)
+			err = withInspectHint(err, backup, "shop", tc.kept)
+
+			require.ErrorContains(t, err, "ended with phase PartiallyFailed")
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+	other := errors.New("creating restore: refused")
+	assert.Equal(t, other, withInspectHint(other, &unstructured.Unstructured{}, "shop", false))
 }
 
 func TestADumpRestoreGivesTheRestoredCopySmallRequests(t *testing.T) {
@@ -319,7 +408,7 @@ func TestFinishDrillKeepsTheNamespaceWhileTheRestoreStateIsUnknown(t *testing.T)
 		return true, nil, errors.New("the server is currently unable to handle the request")
 	})
 
-	err := finishDrill(context.Background(), clientset, dyn, "drill-shop-1", "shop")
+	err := finishDrill(context.Background(), clientset, dyn, &corev1.Namespace{}, "drill-shop-1", "shop")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "--clean")
@@ -333,11 +422,84 @@ func TestFinishDrillDeletesTheNamespaceOnceTheRestoreIsGone(t *testing.T) {
 	clientset := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace}}, minimalRequestsModifier("drill-shop-1"))
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{restoreGVR: "RestoreList"})
 
-	require.NoError(t, finishDrill(context.Background(), clientset, dyn, "drill-shop-1", "shop"))
+	require.NoError(t, finishDrill(context.Background(), clientset, dyn, &corev1.Namespace{}, "drill-shop-1", "shop"))
 	_, getErr := clientset.CoreV1().Namespaces().Get(context.Background(), drillNamespace, metav1.GetOptions{})
 	assert.Error(t, getErr)
 	_, getErr = clientset.CoreV1().ConfigMaps("velero").Get(context.Background(), "drill-shop-1", metav1.GetOptions{})
 	assert.True(t, apierrors.IsNotFound(getErr), "the restore's modifier goes with the drill")
+}
+
+func TestFinishDrillSaysHowToRemoveWhatItCouldNotDelete(t *testing.T) {
+	t.Setenv("KIP_CLUSTER", "lab")
+	for _, kind := range []string{"configmaps", "namespaces"} {
+		t.Run(kind, func(t *testing.T) {
+			clientset := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace}}, minimalRequestsModifier("drill-shop-1"))
+			clientset.PrependReactor("delete", kind, func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("the server timed out")
+			})
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{restoreGVR: "RestoreList"})
+
+			err := finishDrill(context.Background(), clientset, dyn, &corev1.Namespace{}, "drill-shop-1", "shop")
+
+			assert.ErrorContains(t, err, "timed out. Remove the drill with kip backup drill shop --cluster=lab --clean")
+		})
+	}
+}
+
+func TestFinishDrillKeepsAConfigMapItDidNotCreate(t *testing.T) {
+	other := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "drill-shop-1", Namespace: "velero"}}
+	clientset := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace}}, other)
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{restoreGVR: "RestoreList"})
+
+	require.NoError(t, finishDrill(context.Background(), clientset, dyn, &corev1.Namespace{}, "drill-shop-1", "shop"))
+
+	_, err := clientset.CoreV1().ConfigMaps("velero").Get(context.Background(), "drill-shop-1", metav1.GetOptions{})
+	assert.NoError(t, err)
+}
+
+func TestFinishDrillLeavesAnotherDrillAlone(t *testing.T) {
+	clientset := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace, UID: "tuesday"}}, minimalRequestsModifier("drill-shop-2"))
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{restoreGVR: "RestoreList"})
+
+	require.NoError(t, finishDrill(context.Background(), clientset, dyn, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{UID: "monday"}}, "drill-shop-1", "shop"))
+
+	_, err := clientset.CoreV1().Namespaces().Get(context.Background(), drillNamespace, metav1.GetOptions{})
+	assert.NoError(t, err)
+	assert.ErrorContains(t, requireOwnDrill(context.Background(), clientset, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{UID: "monday"}}), "replaced by another drill")
+	_, err = clientset.CoreV1().ConfigMaps("velero").Get(context.Background(), "drill-shop-2", metav1.GetOptions{})
+	assert.NoError(t, err)
+}
+
+func TestFinishDrillDeletesOnlyTheNamespaceItCreated(t *testing.T) {
+	clientset := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace, UID: "monday"}}, minimalRequestsModifier("drill-shop-1"), minimalRequestsModifier("drill-shop-2"))
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{restoreGVR: "RestoreList"})
+	var asked metav1.DeleteOptions
+	clientset.PrependReactor("delete", "namespaces", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		asked = action.(k8stesting.DeleteActionImpl).DeleteOptions
+		return true, nil, apierrors.NewConflict(corev1.Resource("namespaces"), drillNamespace, errors.New("the UID in the precondition does not match"))
+	})
+
+	require.NoError(t, finishDrill(context.Background(), clientset, dyn, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{UID: "monday"}}, "drill-shop-1", "shop"))
+
+	require.NotNil(t, asked.Preconditions)
+	assert.Equal(t, "monday", string(*asked.Preconditions.UID))
+	_, err := clientset.CoreV1().ConfigMaps("velero").Get(context.Background(), "drill-shop-2", metav1.GetOptions{})
+	assert.NoError(t, err, "the next drill's restore still needs its modifier")
+}
+
+func TestARestoredPodIsNotReadOnceItWasReplaced(t *testing.T) {
+	monday := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "db-0", Namespace: drillNamespace, UID: "monday"}}
+	ran := 0
+	exec := func(context.Context, []string, io.Reader, io.Writer, io.Writer) error { ran++; return nil }
+
+	require.NoError(t, onlyInPod(kubefake.NewClientset(monday), monday, exec)(context.Background(), nil, nil, nil, nil))
+	assert.Equal(t, 1, ran)
+
+	tuesday := monday.DeepCopy()
+	tuesday.UID = "tuesday"
+	err := onlyInPod(kubefake.NewClientset(tuesday), monday, exec)(context.Background(), nil, nil, nil, nil)
+	require.ErrorContains(t, err, "was replaced")
+	assert.Equal(t, 1, ran, "the data would come from another backup")
 }
 
 func TestCleanRemovesRestoreModifiersOnceTheRestoresHaveFinished(t *testing.T) {
@@ -369,7 +531,7 @@ func TestUnfinishedRestoresNamesWhatADrillWouldWaitBehind(t *testing.T) {
 
 func TestCleanWaitsUntilTheNamespaceIsGone(t *testing.T) {
 	clientset := kubefake.NewClientset(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace}})
-	require.NoError(t, deleteDrillNamespace(context.Background(), clientset))
+	require.NoError(t, deleteDrillNamespace(context.Background(), clientset, metav1.DeleteOptions{}))
 
 	assert.NoError(t, waitForDrillNamespaceGone(context.Background(), clientset, time.Second))
 }
@@ -415,6 +577,7 @@ func unschedulablePod() *corev1.Pod {
 }
 
 func TestADrillGivesUpOnAPodTheNodeCannotFit(t *testing.T) {
+	t.Setenv("KIP_CLUSTER", "lab")
 	grace := drillUnschedulableGrace
 	drillUnschedulableGrace = 50 * time.Millisecond
 	t.Cleanup(func() { drillUnschedulableGrace = grace })
@@ -427,7 +590,7 @@ func TestADrillGivesUpOnAPodTheNodeCannotFit(t *testing.T) {
 	err := check(ctx)
 	assert.ErrorContains(t, err, "Insufficient cpu")
 	assert.ErrorContains(t, err, "kip stopped waiting for restore drill-x. The restore is still running")
-	assert.ErrorContains(t, err, "kip backup restore --cancel drill-x", "A stuck restore blocks all later restores, so the message gives the command to end it.")
+	assert.ErrorContains(t, err, "kip backup restore --cancel drill-x --cluster=lab. Then remove the drill namespace with kip backup drill <namespace> --cluster=lab --clean", "A stuck restore blocks all later restores, so the message gives the command to end it.")
 }
 
 func TestAPodThatGetsScheduledResetsTheDrillsPatience(t *testing.T) {
@@ -533,6 +696,7 @@ func drillClaimIn(name string) *corev1.PersistentVolumeClaim {
 }
 
 func TestADrillGivesUpOnAVolumeLonghornCannotPlace(t *testing.T) {
+	t.Setenv("KIP_CLUSTER", "lab")
 	grace := drillUnschedulableGrace
 	drillUnschedulableGrace = 50 * time.Millisecond
 	t.Cleanup(func() { drillUnschedulableGrace = grace })
@@ -553,7 +717,7 @@ func TestADrillGivesUpOnAVolumeLonghornCannotPlace(t *testing.T) {
 	assert.NotContains(t, err.Error(), "db-dump")
 	assert.ErrorContains(t, err, "insufficient storage")
 	assert.ErrorContains(t, err, "kip stopped waiting for restore drill-x. The restore is still running")
-	assert.ErrorContains(t, err, "kip backup restore --cancel drill-x")
+	assert.ErrorContains(t, err, "kip backup restore --cancel drill-x --cluster=lab. Then remove the drill namespace with kip backup drill <namespace> --cluster=lab --clean")
 }
 
 func TestADrillWaitsForAVolumeLonghornPlacesLate(t *testing.T) {

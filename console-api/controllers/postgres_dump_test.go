@@ -3,7 +3,9 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -12,12 +14,16 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/console-api/internal/resourcebounds"
+	"github.com/getkipper/kipper/controller/pkg/consistentdump"
 )
 
 func dumpReconciler(t *testing.T, svc *kipperv1.Service) (*ServiceReconciler, func() appsv1.StatefulSet) {
@@ -85,7 +91,14 @@ func TestTurningConsistentBackupsOffRemovesWhatTheyAdded(t *testing.T) {
 }
 
 func TestAServiceWithoutConsistentBackupsKeepsItsTemplate(t *testing.T) {
-	svc := bareService("postgres")
+	for _, serviceType := range []string{"postgres", "mysql"} {
+		t.Run(serviceType, func(t *testing.T) { keepsItsTemplateWithoutDumps(t, serviceType) })
+	}
+}
+
+func keepsItsTemplateWithoutDumps(t *testing.T, serviceType string) {
+	t.Helper()
+	svc := bareService(serviceType)
 	r, get := dumpReconciler(t, svc)
 	require.NoError(t, r.reconcileStatefulSet(context.Background(), svc))
 	before := get().Spec.Template
@@ -100,9 +113,28 @@ func TestAServiceWithoutConsistentBackupsKeepsItsTemplate(t *testing.T) {
 	assert.True(t, kerrors.IsNotFound(r.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "db-dump"}, &corev1.PersistentVolumeClaim{})))
 }
 
-func TestOnlyPostgresGetsDumps(t *testing.T) {
+func TestMySQLGetsItsOwnDumpScript(t *testing.T) {
 	svc := dumpService()
 	svc.Spec.Type = "mysql"
+	r, get := dumpReconciler(t, svc)
+
+	require.NoError(t, r.reconcileStatefulSet(context.Background(), svc))
+
+	tpl := get().Spec.Template
+	assert.Contains(t, tpl.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: dumpVolume, MountPath: dumpMountPath})
+	var cmd []string
+	require.NoError(t, json.Unmarshal([]byte(tpl.Annotations[preHookCommand]), &cmd))
+	assert.Equal(t, []string{"/bin/sh", "-c", consistentdump.MySQLDumpScript}, cmd)
+
+	svc.Spec.ConsistentBackups = false
+	require.NoError(t, r.reconcileStatefulSet(context.Background(), svc))
+	assert.NotContains(t, get().Spec.Template.Annotations, preHookCommand)
+	assert.True(t, kerrors.IsNotFound(r.Get(context.Background(), types.NamespacedName{Namespace: "ns", Name: "db-dump"}, &corev1.PersistentVolumeClaim{})))
+}
+
+func TestEnginesWithoutDumpsIgnoreTheSetting(t *testing.T) {
+	svc := dumpService()
+	svc.Spec.Type = "redis"
 	r, get := dumpReconciler(t, svc)
 
 	require.NoError(t, r.reconcileStatefulSet(context.Background(), svc))
@@ -375,6 +407,64 @@ func TestSyncDumpTimeoutSkipsAPodDeletedMeanwhile(t *testing.T) {
 			var live corev1.Pod
 			require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: "ns", Name: "db-1"}, &live))
 			assert.Equal(t, "50m", live.Annotations[preHookTimeout], "the remaining pods are still updated")
+		})
+	}
+}
+
+// TestARecommendationWaitsForARunningBackup checks when tuning can safely
+// restart a database between the dump and the volume copy.
+func TestARecommendationWaitsForARunningBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name, serviceType, phase string
+		dumps                    bool
+		listErr                  error
+		cause                    string
+		age                      time.Duration
+		wantRequest, wantCPU     string
+	}{
+		{name: "mysql in a running backup", serviceType: "mysql", dumps: true, phase: "InProgress", wantRequest: "512Mi", wantCPU: "500m"},
+		{name: "postgres in a running backup", serviceType: "postgres", dumps: true, phase: "InProgress", wantRequest: "512Mi", wantCPU: "500m"},
+		{name: "database killed for memory", serviceType: "postgres", dumps: true, phase: "InProgress", cause: kipperv1.MemoryCauseOOMKill, wantRequest: "768Mi", wantCPU: "500m"},
+		{name: "backup left in progress for days", serviceType: "mysql", dumps: true, phase: "InProgress", age: 48 * time.Hour, wantRequest: "768Mi", wantCPU: "750m"},
+		{name: "unreadable backups", serviceType: "mysql", dumps: true, phase: "Completed", listErr: errors.New("timeout"), wantRequest: "512Mi", wantCPU: "500m"},
+		{name: "killed for memory with unreadable backups", serviceType: "mysql", dumps: true, phase: "Completed", listErr: errors.New("timeout"), cause: kipperv1.MemoryCauseOOMKill, wantRequest: "768Mi", wantCPU: "500m"},
+		{name: "backups off limits", serviceType: "mysql", dumps: true, phase: "InProgress", listErr: kerrors.NewForbidden(schema.GroupResource{Resource: "backups"}, "", nil), wantRequest: "768Mi", wantCPU: "750m"},
+		{name: "finished backup", serviceType: "mysql", dumps: true, phase: "Completed", wantRequest: "768Mi", wantCPU: "750m"},
+		{name: "service without dumps", serviceType: "mysql", phase: "InProgress", wantRequest: "768Mi", wantCPU: "750m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := bareService(tc.serviceType)
+			svc.Spec.ConsistentBackups = tc.dumps
+			svc.Spec.Resources.MemoryRequest, svc.Spec.Resources.MemoryLimit = "512Mi", "2Gi"
+			backup := &unstructured.Unstructured{Object: map[string]interface{}{"status": map[string]interface{}{
+				"phase": tc.phase, "startTimestamp": time.Now().Add(-tc.age - time.Hour).UTC().Format(time.RFC3339),
+			}}}
+			backup.SetGroupVersionKind(backupListKind.GroupVersion().WithKind("Backup"))
+			backup.SetNamespace("velero")
+			backup.SetName("daily")
+			base := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(svc, backup).Build()
+			r := &ServiceReconciler{Scheme: testScheme(), Client: interceptor.NewClient(base, interceptor.Funcs{
+				List: func(ctx context.Context, cl crclient.WithWatch, list crclient.ObjectList, opts ...crclient.ListOption) error {
+					if list.GetObjectKind().GroupVersionKind() == backupListKind && tc.listErr != nil {
+						return tc.listErr
+					}
+					return cl.List(ctx, list, opts...)
+				},
+			})}
+			require.NoError(t, r.reconcileStatefulSet(context.Background(), svc))
+			require.NoError(t, base.Create(context.Background(), &kipperv1.ResourceTuning{
+				ObjectMeta: metav1.ObjectMeta{Name: resourcebounds.TuningName("Service", svc.Name), Namespace: svc.Namespace, OwnerReferences: controlledBy("Service", svc.Name, svc.UID)},
+				Spec:       kipperv1.ResourceTuningSpec{Kind: "Service", Name: svc.Name},
+				Status: kipperv1.ResourceTuningStatus{Recommendation: kipperv1.TunedResources{
+					CPURequest: "750m", CPULimit: "750m", MemoryRequest: "768Mi", MemoryLimit: "768Mi",
+				}, MemoryCause: tc.cause},
+			}))
+
+			require.NoError(t, r.reconcileStatefulSet(context.Background(), svc))
+
+			res := statefulSetContainer(t, r).Resources
+			assert.Equal(t, tc.wantRequest, res.Requests.Memory().String())
+			assert.Equal(t, tc.wantCPU, res.Requests.Cpu().String())
 		})
 	}
 }

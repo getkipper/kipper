@@ -786,3 +786,77 @@ func TestAnOlderRecordAtTheCeilingKeepsItsValue(t *testing.T) {
 		t.Fatalf("cpu recommendation = %s, want 2 kept", got)
 	}
 }
+
+// TestAHeldRecommendationIsReportedOnce simulates a reconciler deferring
+// a change during a database backup.
+func TestAHeldRecommendationIsReportedOnce(t *testing.T) {
+	svc := &kipperv1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "uid-web"}}
+	deploy := ownedDeployment("Service", memoryContainer("128Mi", "128Mi"))
+	clientset := fake.NewClientset(deploy)
+	rc := NewResourceController(clientset, tuningCRClient(svc))
+	stored := true
+	tick := func(usage map[string][]podMetricsEntry) []ResourceLogEntry {
+		entries := rc.processDeployment(context.Background(), deploy.DeepCopy(), usage, nil)
+		rc.commitStagedAcks(context.Background(), stored)
+		return entries
+	}
+	saturated := map[string][]podMetricsEntry{"default/web": {{
+		Namespace: "default", PodName: "web-abc", CPUMillis: 199, MemoryBytes: 1, Age: 10 * time.Minute,
+	}}}
+
+	stored = false
+	for range 3 {
+		if entries := tick(saturated); len(entries) != 1 {
+			t.Fatalf("reported %v, want the first increase until its alert is stored", entries)
+		}
+		clear(rc.proposedAt)
+	}
+	stored = true
+
+	// The saturation bump comes first, then the step for sustained usage.
+	if reported := len(tick(saturated)) + len(tick(saturated)); reported != 2 {
+		t.Fatalf("reported %d changes, want both increases", reported)
+	}
+	for range 3 {
+		clear(rc.proposedAt) // Skip the cooldown so saturation can trigger the same proposal.
+		if entries := append(tick(saturated), tick(saturated)...); len(entries) != 0 {
+			t.Fatalf("a held change was reported again: %v", entries)
+		}
+		if !rc.recentlyChanged("default", "web", minTimeBetweenSaturationBumps) {
+			t.Fatal("a held change must keep the pause between two saturation bumps")
+		}
+	}
+	if n := len(rc.changeTimestamps["default/web"]); n != 2 {
+		t.Fatalf("counted %d changes, a held one must not look like thrashing", n)
+	}
+
+	quota := &corev1.ResourceQuota{
+		ObjectMeta: metav1.ObjectMeta{Name: kipperv1.ProjectQuotaName, Namespace: "default"},
+		Spec: corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{
+			corev1.ResourceLimitsCPU: resource.MustParse("200m"), corev1.ResourceRequestsCPU: resource.MustParse("200m"),
+		}},
+		Status: corev1.ResourceQuotaStatus{
+			Used: corev1.ResourceList{corev1.ResourceLimitsCPU: resource.MustParse("200m"), corev1.ResourceRequestsCPU: resource.MustParse("200m")},
+		},
+	}
+	if _, err := clientset.CoreV1().ResourceQuotas("default").Create(context.Background(), quota, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if entries := tick(saturated); !hasAction(entries, "resource increase blocked by project quota") {
+		t.Fatalf("the quota that now blocks the held change must be reported: %v", entries)
+	}
+	if err := clientset.CoreV1().ResourceQuotas("default").Delete(context.Background(), quota.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if entries := tick(saturated); len(entries) != 1 {
+		t.Fatalf("a change that the quota blocked must be reported once it fits: %v", entries)
+	}
+	if n := len(rc.changeTimestamps["default/web"]); n != 2 {
+		t.Fatalf("counted %d changes after the quota block, want 2", n)
+	}
+
+	if entries := tick(oomUsage(time.Now().Add(-time.Minute))); len(entries) == 0 {
+		t.Fatal("an OOM kill during the hold must still be reported")
+	}
+}

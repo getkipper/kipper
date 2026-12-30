@@ -50,10 +50,10 @@ const ConditionNameFree = "NameFree"
 // its pods are ready, or false with the reason issuance or rollout is pending.
 const ConditionTLSReady = "TLSReady"
 
-// ConditionDumpVolumeReady is false, with reason Faulted, while the dump volume
-// of a Postgres service with consistent backups is faulted. The database pod
-// cannot start then, and the message names the command that recreates the dump
-// volume. The condition is absent otherwise.
+// ConditionDumpVolumeReady is present only while a service's consistent
+// backup volume is faulted. Its status is False and its reason is Faulted.
+// The fault prevents the database pod from starting, so the message gives
+// the command to recreate the dump volume.
 const ConditionDumpVolumeReady = "DumpVolumeReady"
 
 // HasAuth reports which service types Kipper configures with credentials.

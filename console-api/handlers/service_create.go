@@ -16,6 +16,7 @@ import (
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/controller/pkg/consistentdump"
 	"github.com/getkipper/kipper/controller/pkg/secretname"
 )
 
@@ -318,7 +319,7 @@ func newServiceTLS(serviceType string) string {
 	return ""
 }
 
-// newServiceConsistentBackups matches the Postgres dump default in kip service add.
+// newServiceConsistentBackups matches the dump default in kip service add.
 func newServiceConsistentBackups(serviceType string) bool {
-	return serviceType == "postgres"
+	return consistentdump.Supported(serviceType)
 }

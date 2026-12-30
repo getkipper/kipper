@@ -22,6 +22,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/getkipper/kipper/controller/pkg/backupscope"
+	"github.com/getkipper/kipper/controller/pkg/consistentdump"
 	"github.com/getkipper/kipper/controller/pkg/platform"
 	"github.com/getkipper/kipper/kip/internal/ai"
 	"github.com/getkipper/kipper/kip/internal/manifest"
@@ -30,10 +31,10 @@ import (
 
 var serviceRecreateDumpCmd = &cobra.Command{
 	Use:   "recreate-dump <name>",
-	Short: "Replace the faulted dump volume of a Postgres service",
-	Long: `Deletes the faulted dump volume of a Postgres service with consistent
-backups and restarts its database pod, so the controller creates a new, empty
-dump volume and the pod can start again.
+	Short: "Replace the faulted dump volume of a Postgres or MySQL service",
+	Long: `For a Postgres or MySQL service with consistent backups, kip deletes the
+faulted dump volume and restarts the database pod. The controller creates a
+new, empty dump volume so the pod can start again.
 
 The dump volume holds only dumps that backups write and then copy, and the
 next backup writes a new one. The data volume is left unchanged.
@@ -119,8 +120,8 @@ type dumpTarget struct {
 	dataFaulted bool
 }
 
-// check verifies that a Postgres service with consistent backups owns a
-// faulted dump claim and its StatefulSet. An existing pod must belong to that
+// check verifies that a service with consistent backups owns both the faulted
+// dump claim and the StatefulSet. Any existing pod must belong to that
 // StatefulSet and reference the dump claim. It returns the first validation or
 // read error without changing resources. Active storage moves and unfinished
 // backups or restores in the namespace prevent recreation. Data-volume read
@@ -135,8 +136,8 @@ func (d *dumpRecreate) check(ctx context.Context, namespace, name string) (*dump
 	}
 	svcType, _, _ := unstructured.NestedString(cr.Object, "spec", "type")
 	consistent, _, _ := unstructured.NestedBool(cr.Object, "spec", "consistentBackups")
-	if svcType != "postgres" || !consistent {
-		return nil, fmt.Errorf("only a Postgres service with consistent backups has a dump volume, and %s is not one", name)
+	if !consistentdump.Supported(svcType) || !consistent {
+		return nil, fmt.Errorf("only a Postgres or MySQL service with consistent backups has a dump volume. Service %s does not meet that requirement", name)
 	}
 	if mark := cr.GetAnnotations()[platform.StorageMoveAnnotation]; mark != "" {
 		return nil, fmt.Errorf("service %s is moving its volume to %s. The move controls its volume claims until it ends. "+

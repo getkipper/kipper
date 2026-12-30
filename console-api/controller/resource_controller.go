@@ -128,14 +128,16 @@ type ResourceController struct {
 	// a current copy of a stranded service's data is.
 	listReplicas     func(ctx context.Context) ([]stranded.Replica, error)
 	history          map[workloadKey][]usageObservation
-	historySize      map[workloadKey]string  // the resources history was sampled at
-	skippedLogged    map[string]bool         // namespace/name of ownerless workloads already logged
-	stagedAcks       []func(context.Context) // acknowledgments waiting for this tick's alerts to be stored
-	hpaReplicas      map[string]int32        // namespace/name/uid → last seen replica count
-	restarts         map[string]time.Time    // namespace/app → latest container restart within restartAlertHold
-	changeTimestamps map[string][]time.Time  // namespace/name → recent resource or HPA change times
-	imagePullAlerted map[string]time.Time    // namespace/pod/container → last ImagePullBackOff alert time
-	crashLoopAlerted map[string]time.Time    // namespace/pod/container → last CrashLoopBackOff alert time
+	historySize      map[workloadKey]string          // Resource settings used for the samples in history.
+	reportedChanges  map[workloadKey]map[string]bool // True once the alert for this proposal at this size is stored.
+	skippedLogged    map[string]bool                 // namespace/name of ownerless workloads already logged
+	stagedAcks       []func(context.Context)         // acknowledgments waiting for this tick's alerts to be stored
+	hpaReplicas      map[string]int32                // namespace/name/uid → last seen replica count
+	restarts         map[string]time.Time            // namespace/app → latest container restart within restartAlertHold
+	changeTimestamps map[string][]time.Time          // namespace/name → recent resource or HPA change times
+	proposedAt       map[string]time.Time            // Last change or repeated proposal for each namespace/name.
+	imagePullAlerted map[string]time.Time            // namespace/pod/container → last ImagePullBackOff alert time
+	crashLoopAlerted map[string]time.Time            // namespace/pod/container → last CrashLoopBackOff alert time
 	// crashLoopEpisode tracks one unresolved crash loop per container, which is
 	// what escalation is measured from. Separate from crashLoopAlerted, which
 	// stays the hard floor of one alert per container per hour whatever else
@@ -171,6 +173,7 @@ func NewResourceController(client kubernetes.Interface, crClient crclient.Client
 	rc := &ResourceController{
 		hpaReplicas:      make(map[string]int32),
 		changeTimestamps: make(map[string][]time.Time),
+		proposedAt:       make(map[string]time.Time),
 		imagePullAlerted: make(map[string]time.Time),
 		crashLoopAlerted: make(map[string]time.Time),
 		crashLoopEpisode: make(map[string]episode),
@@ -191,6 +194,7 @@ func NewResourceController(client kubernetes.Interface, crClient crclient.Client
 		crClient:         crClient,
 		history:          make(map[workloadKey][]usageObservation),
 		historySize:      make(map[workloadKey]string),
+		reportedChanges:  make(map[workloadKey]map[string]bool),
 		skippedLogged:    make(map[string]bool),
 	}
 	rc.readPreviousLog = rc.readPreviousContainerLog
@@ -952,7 +956,7 @@ func (rc *ResourceController) pruneAlertState() {
 	for _, m := range []map[string]time.Time{
 		rc.imagePullAlerted, rc.crashLoopAlerted,
 		rc.rolloutAlerted, rc.jobFailAlerted, rc.nodeReadyAlerted,
-		rc.quotaBlockAlert, rc.updateFailAlert,
+		rc.quotaBlockAlert, rc.updateFailAlert, rc.proposedAt,
 	} {
 		for k, t := range m {
 			if t.Before(cutoff) {
@@ -1058,7 +1062,9 @@ func (rc *ResourceController) recordChange(namespace, appName string) {
 	key := namespace + "/" + appName
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	rc.changeTimestamps[key] = append(rc.changeTimestamps[key], time.Now())
+	now := time.Now()
+	rc.changeTimestamps[key] = append(rc.changeTimestamps[key], now)
+	rc.proposedAt[key] = now
 }
 
 // detectAndRecommend checks all tracked workloads for thrashing patterns
@@ -1808,18 +1814,12 @@ func (rc *ResourceController) maybeBumpForSaturation(
 	}
 }
 
-// recentlyChanged returns true if this app had a resource change in the last
-// `within` window. Re-uses the existing changeTimestamps map.
+// recentlyChanged reports whether the controller recorded a change or
+// repeated a pending proposal for this app within the given interval.
 func (rc *ResourceController) recentlyChanged(namespace, appName string, within time.Duration) bool {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	key := namespace + "/" + appName
-	stamps := rc.changeTimestamps[key]
-	if len(stamps) == 0 {
-		return false
-	}
-	last := stamps[len(stamps)-1]
-	return time.Since(last) < within
+	return time.Since(rc.proposedAt[namespace+"/"+appName]) < within
 }
 
 func consistentHighMemory(history []usageObservation, reqBytes int64) bool {
