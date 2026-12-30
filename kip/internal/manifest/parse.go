@@ -10,6 +10,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/getkipper/kipper/controller/pkg/capacity"
+	"github.com/getkipper/kipper/controller/pkg/consistentdump"
 	"github.com/getkipper/kipper/controller/pkg/healthcheck"
 	"github.com/getkipper/kipper/controller/pkg/internalpath"
 	"github.com/getkipper/kipper/controller/pkg/platform"
@@ -194,8 +195,8 @@ func Validate(m *Manifest) error {
 		if svc.TLS != "" && svc.Type != "postgres" {
 			return fmt.Errorf("service %q: tls is supported for postgres services only", name)
 		}
-		if svc.ConsistentBackups && svc.Type != "postgres" {
-			return fmt.Errorf("service %q: consistentBackups is supported for postgres services only", name)
+		if svc.ConsistentBackups && !consistentdump.Supported(svc.Type) {
+			return fmt.Errorf("service %q: consistentBackups is supported for postgres and mysql services only", name)
 		}
 		if svc.TLS != "" && svc.TLS != "required" && svc.TLS != "on" && svc.TLS != "off" {
 			return fmt.Errorf("service %q: tls must be required, on or off, not %q", name, svc.TLS)

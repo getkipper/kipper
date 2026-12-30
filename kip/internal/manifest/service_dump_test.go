@@ -19,3 +19,15 @@ func TestConsistentBackupsOnAnotherTypeAreRefused(t *testing.T) {
 	m := &Manifest{Project: "shop", Services: map[string]SvcSpec{"cache": {Type: "redis", ConsistentBackups: true}}}
 	assert.Error(t, Validate(m))
 }
+
+func TestConsistentBackupsNeedAnEngineWithDumps(t *testing.T) {
+	for serviceType, ok := range map[string]bool{"postgres": true, "mysql": true, "mongodb": false, "redis": false} {
+		m := &Manifest{Project: "shop", Services: map[string]SvcSpec{"db": {Type: serviceType, ConsistentBackups: true}}}
+		err := Validate(m)
+		if ok {
+			assert.NoError(t, err, serviceType)
+			continue
+		}
+		assert.ErrorContains(t, err, "postgres and mysql", serviceType)
+	}
+}

@@ -702,7 +702,7 @@ func (r *ServiceReconciler) reconcileStatefulSet(ctx context.Context, svc *kippe
 		if err := r.ensureDumpClaim(ctx, svc, dumpClass, size); err != nil {
 			return fmt.Errorf("reconciling the dump volume: %w", err)
 		}
-		applyConsistentBackups(&desired.Spec.Template, svc.Name, size)
+		applyConsistentBackups(&desired.Spec.Template, svc.Name, svc.Spec.Type, size)
 	}
 
 	if err := controllerutil.SetControllerReference(svc, desired, r.Scheme); err != nil {
@@ -757,6 +757,7 @@ func (r *ServiceReconciler) reconcileStatefulSet(ctx context.Context, svc *kippe
 				Namespace: svc.Namespace, Kind: "Service", Name: svc.Name, UID: svc.UID, Spec: spec,
 				Desired: desiredRes, Live: liveRes, LiveAnnotations: existing.Annotations,
 				Replicas: replicasOf(desired.Spec.Replicas),
+				InBackup: func() bool { return r.dumpInBackup(ctx, &existing) },
 			}) {
 				log.FromContext(ctx).Info("a CPU or memory request is above its limit, so the container runs at the limit", "service", svc.Name)
 			}

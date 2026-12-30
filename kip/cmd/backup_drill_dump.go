@@ -7,6 +7,10 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	utilexec "k8s.io/client-go/util/exec"
+
+	"github.com/getkipper/kipper/controller/pkg/consistentdump"
 )
 
 // drillDumpDir is the expected location of the backup hook's consistent dumps
@@ -198,16 +202,16 @@ func isDecimal(s string) bool {
 // verification and reports that only the volume copy was checked. Restores
 // skipped for insufficient space are reported without failing the check.
 func checkConsistentDump(ctx context.Context, exec podExecFunc, podName string) error {
-	var stdout, stderr bytes.Buffer
-	if err := exec(ctx, []string{"sh", "-c", drillDumpScript}, nil, &stdout, &stderr); err != nil {
-		return fmt.Errorf("checking the consistent dump: %w: %s", err, strings.TrimSpace(stderr.String()))
+	out, err := runDumpCheck(ctx, exec, drillDumpScript)
+	if err != nil {
+		return err
 	}
-	results, present, err := parseDumpCheck(stdout.String())
+	results, present, err := parseDumpCheck(out)
 	if err != nil {
 		return err
 	}
 	if !present {
-		fmt.Printf("  ·  %s: the backup contains no consistent dump, so the drill checked only the volume copy\n", podName)
+		reportNoDump(podName)
 		return nil
 	}
 	failed := false
@@ -228,5 +232,51 @@ func checkConsistentDump(ctx context.Context, exec podExecFunc, podName string) 
 	if failed {
 		return errors.New("a consistent dump did not restore cleanly")
 	}
+	return nil
+}
+
+func runDumpCheck(ctx context.Context, exec podExecFunc, script string) (string, error) {
+	var stdout, stderr bytes.Buffer
+	if err := exec(ctx, []string{"sh", "-c", script}, nil, &stdout, &stderr); err != nil {
+		return "", fmt.Errorf("checking the consistent dump: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.String(), nil
+}
+
+func reportNoDump(podName string) {
+	fmt.Printf("  ·  %s: the backup contains no consistent dump, so the drill checked only the volume copy\n", podName)
+}
+
+// checkMySQLDump replaces the listed databases in the drill copy and fails
+// if the dump is damaged, the load fails, or a required object is missing.
+// It requires one complete result line because lost output could hide a failure.
+func checkMySQLDump(ctx context.Context, exec podExecFunc, podName string) error {
+	out, err := runDumpCheck(ctx, exec, consistentdump.MySQLDrillScript)
+	var exitErr utilexec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitStatus() == exitCodeKilled {
+		return fmt.Errorf("the MySQL drill process was killed, most likely because it ran out of memory while loading the dump: %w", err)
+	}
+	if err != nil {
+		return err
+	}
+	if out == "" || strings.Index(out, "\n") != len(out)-1 {
+		return fmt.Errorf("expected one complete result from the dump check but received %q", out)
+	}
+	results, present, err := parseDumpCheck(out)
+	if err != nil {
+		return err
+	}
+	if !present {
+		reportNoDump(podName)
+		return nil
+	}
+	if len(results) != 1 || results[0].Database != "all databases" || results[0].OK && !isDecimal(results[0].Detail) {
+		return fmt.Errorf("the dump check returned an unexpected result: %q", out)
+	}
+	if r := results[0]; !r.OK {
+		fmt.Printf("  ✘  %s: dump of %s: %s\n", podName, r.Database, r.Detail)
+		return errors.New("a consistent dump did not restore cleanly")
+	}
+	fmt.Printf("  ✔  %s: loaded all databases and verified every recorded table (%s). The drill copy now contains the data from the dump\n", podName, results[0].Detail)
 	return nil
 }

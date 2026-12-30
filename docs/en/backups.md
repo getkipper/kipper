@@ -99,9 +99,40 @@ Delete backups of the [AI bundle](/en/ai) with `kip ai backup delete`, which rem
 
 ### Consistent database dumps {#consistent-database-dumps}
 
-A volume backup copies a running database's files, so restoring it requires crash recovery. New Postgres services therefore also put a `pg_dump` of every database into each backup. Before Velero copies the service's volumes, a hook in the Postgres container dumps each database from one snapshot, counts every table's rows in that same snapshot, and dumps the roles. The dumps go to a separate dump volume of the same size as the data volume, which the backup copies along with the data, and a hook removes them once the copy is done. A manifest next to the dumps lists each database with its dump's size, SHA-256 checksum and `pg_dump` exit code, and ends with `complete true` when all dump and row-count sessions succeed.
+A volume backup copies a running database's files, so restoring it requires crash recovery. By default, new Postgres and MySQL services also include a consistent dump of every user database in each backup. Before Velero copies the volumes, a hook in the database container writes the dumps to a separate volume the same size as the data volume. A second hook removes the dumps after Velero copies both volumes.
 
-If a dump fails, Velero continues with the volume backup and records the hook failure. `kip backup list` shows `failed` in the DUMPS column for that backup. The hook refuses to start unless the dump volume has room for the data directory excluding the write-ahead log. Insufficient free space on the dump volume can show `failed` even for a healthy database. Increasing the service's storage expands both volumes when the storage class supports expansion. Where the dump volume shares a disk with the database, as local volumes do, it also keeps the larger of 2 GiB and a tenth of that disk free. A database whose name contains a line break or a tab makes the dump fail, because the manifest cannot record it.
+For Postgres, the hook dumps the roles and takes a separate snapshot of each database. It uses the same snapshot for the database dump and the row count of each table. A manifest alongside the dumps lists each database, its dump size, SHA-256 checksum, and `pg_dump` exit code. It ends with `complete true` when all dump and row-count sessions succeed.
+
+For MySQL, the hook runs one `mysqldump` for all user databases, so they share a single snapshot. It excludes the system schemas `mysql`, `sys`, `performance_schema`, and `information_schema`, including any tables you created in them. The dump includes views, routines, triggers and events. The hook saves a list of database defaults, tables, and other objects alongside the dump. The manifest lists the databases and the SHA-256 checksums of both files. MySQL cannot share a snapshot between two sessions without blocking writes, so its dumps have no row counts. Database accounts are not part of the dump.
+
+A MySQL dump fails in any of the following cases.
+
+- A user database contains a table that uses an engine other than InnoDB. The snapshot covers only InnoDB tables.
+- The hook detects a new, changed, or dropped database, table, view, routine, trigger, or event by comparing inventories before and after the dump. Inserts, updates, and deletes are safe, but `TRUNCATE` counts as a schema change. Run migrations outside the backup window. The comparison can miss changes reversed before the dump ends. An `ALTER TABLE` may also wait for the dump to finish. Later queries on that table can queue behind it. By default, MySQL drops an event after its last run, so apps that schedule work with one-time events can cause dumps to fail.
+- A view refers to a table or column that no longer exists.
+- A database name contains a single or double quotation mark, a backslash, a line break, or a tab.
+
+Loading a MySQL dump from its SQL file can change some values without warning.
+
+- `FLOAT` columns are written with six significant digits, so 16777216 becomes 16777200. Use `DOUBLE` for more precision or `DECIMAL` for exact decimal values.
+- Stored generated columns are computed again during the load, in UTC. A column such as `DATE(ts)` for a `TIMESTAMP` can therefore change.
+- If an `ENUM` includes the empty string, the dump cannot distinguish it from an invalid `ENUM` value. If a `SET` contains several members including the empty string, the dump omits the empty member.
+
+The volume copy keeps each value as MySQL stored it, so use it if your tables depend on any of these values. Velero copies the volume after the dump while the app keeps writing, so rows can differ between the two. If both must hold the same data, pause writes for the whole backup.
+
+If a dump fails, Velero continues with the volume backup and marks the whole backup `PartiallyFailed`, even if only one of many services is affected. `kip backup list` shows `failed` in the DUMPS column for that backup. To find the cause, check Velero's logs. For example, this command shows hook errors for `mydb` from the last 24 hours.
+
+```bash
+kubectl logs -n velero deployment/velero --since=24h | grep 'hookContainer=mydb ' | grep 'stderr: '
+```
+
+If the logs omit the cause, as can happen when the Postgres dump volume is too full, run `kip backup drill <namespace> --backup <name> --allow-partial`. The drill reports the reason recorded in the failed dump's manifest and continues checking other services. On the `nano` profile, `kip service restore-dump mydb --to <empty service> --backup <name> --allow-partial` also reports the recorded reason. If the dump process was killed or the hook timed out, the manifest may lack a reason.
+
+If a dump fails every night, fix it promptly. Drills, dump restores, and account imports require a `Completed` backup unless you pass `--allow-partial`. On a cluster with backups configured, moving a service to Longhorn also requires a `Completed` backup. If you can't fix the cause, turn off dumps for that service.
+
+For services with consistent dumps enabled, Kipper defers automatic CPU and memory changes during a backup to avoid restarting the database. This applies for up to six hours after the backup starts. If the database was killed because it ran out of memory, Kipper can still increase memory within your limits and the project's quota.
+
+Before starting the dump, the hook checks once that the dump volume has room for the data directory. It excludes the Postgres write-ahead log or the MySQL redo and binary logs from the estimate. Insufficient free space on the dump volume can show `failed` even for a healthy database. Increasing the service's storage expands both volumes when the storage class supports expansion. When the dump and data volumes share a filesystem, as local volumes do, the check also reserves 2 GiB or 10% of its capacity, whichever is larger. A database whose name contains a line break or a tab makes the dump fail, because the manifest cannot record it.
 
 Enable or disable consistent dumps for an existing service. Changing the setting restarts the database once:
 
@@ -111,7 +142,7 @@ kip service update mydb --consistent-backups=false
 kip service add postgres --name mydb --consistent-backups=false   # Create a service with consistent dumps disabled.
 ```
 
-For a Postgres service declared in `kipper.yaml`, set `consistentBackups: true` to enable consistent dumps. Omitting this field from the service's manifest entry disables consistent dumps when the manifest is applied. If the field is currently set, `kip apply` lists it as a field to be cleared and requires `--force` to proceed. Each database uses a consistent snapshot. Databases are dumped sequentially, so their snapshots represent different points in time. Each service stores its current set of dumps on its own dump volume and removes the previous set before starting a new one.
+For a Postgres or MySQL service declared in `kipper.yaml`, set `consistentBackups: true` to enable consistent dumps. Omitting this field from the service's manifest entry disables consistent dumps when the manifest is applied. If the field is currently set, `kip apply` lists it as a field to be cleared and requires `--force` to proceed. Each Postgres database uses a consistent snapshot. Postgres databases are dumped sequentially, so their snapshots represent different points in time. Each service stores its current set of dumps on its own dump volume and removes the previous set before starting a new one.
 
 The dump volume always keeps one copy, regardless of how many copies the service has, because the next backup writes its contents again. If the disk holding that copy fails, Longhorn reports the dump volume as faulted. Consistent dumps then fail, and the database pod cannot start again until the dump volume is replaced. A running pod continues running until it restarts. Kipper watches Longhorn's volumes and raises a [warning alert](/en/alerts#faulted-dump-volumes) when Longhorn reports the fault. If the watch is unavailable, Kipper checks every minute. You decide when to delete the dump volume. `kip service info` shows a warning with the command that replaces it:
 
@@ -155,7 +186,15 @@ Before the restore starts, kip estimates the storage the drill needs, on Longhor
 
 kip then checks that every PVC-backed volume of the restored services and holder pods has a completed volume restore, reports each shared volume as `files restored`, waits for each service to become ready, and counts rows in its user tables with `count(*)`. For Postgres, it checks all connectable, non-template databases and includes the database and schema in each table name. For MySQL, it checks tables outside the system schemas and includes the database in each table name. Direct counts remain useful after crash recovery resets Postgres statistics during startup of a restored volume. Other service types are reported as restored without a row check.
 
+A dump that started before the backup likely came from an earlier backup. It fails the drill unless the backup is `Completed` and the dump started at most ten minutes early. This allowance accounts for clock differences between nodes.
+
 When a restored Postgres service carries a consistent dump, kip also tests the logical restore. It checks that the manifest marks the dump as complete and that each dump matches its recorded SHA-256 checksum. It then restores each database's dump into a scratch database inside the drill namespace and compares the exact per-table row counts with the counts recorded from the dump's snapshot. A dump that is incomplete, altered or restores with different counts fails the drill. When the backup contains no consistent dump, kip says that it checked only the volume copy. For a test restore, kip estimates the free space needed on the restored data volume by starting with the larger of the database's size and the dump file's recorded size for the copy. It adds the same amount for the write-ahead log the restore produces, capped at twice Postgres's `max_wal_size` when that setting is readable. It then adds 64 MiB. When available space is below this estimate, kip still verifies the dump's checksum and checks that its table of contents is readable. It reports that the restore was skipped and how much space it needed, and the other checks determine the drill's result. Skipping restores that exceed the available space estimate helps prevent them from filling the volume and stopping Postgres in the drill. The estimate is not a guarantee, so a database with unusually large indexes can still run out of space during the test restore. If both sizes are unavailable or kip cannot read the available space, it attempts the restore.
+
+For MySQL, kip pauses the event scheduler before counting rows in the restored volume copy. It waits up to a minute for running events to finish. The service check fails if an event is still running then or if Performance Schema is off or missing thread records, since kip cannot reliably detect running events in that case. If the scheduler was disabled at startup, kip skips this step.
+
+kip checks services one at a time after the entire restore finishes. In a large namespace, events may run in the restored copy for minutes or longer before kip reaches it. They can change the row counts without affecting the dump that kip loads next.
+
+If the backup includes a MySQL dump, the drill checks the manifest and both file checksums. It replaces only the listed databases in the drill copy, leaving databases found only in the volume copy intact. It verifies the recorded database defaults and checks for every recorded table, view, routine, trigger, and event. Only one-time events and recurring events with an end date can be missing, and only if they lack `ON COMPLETION PRESERVE`. With `--keep`, the drill copy retains the loaded data. Restarting that copy restores the scheduler's configured setting, which defaults to on.
 
 The drill's volumes keep their storage class, so a volume with two copies asks for two in the drill too. When Longhorn cannot place every copy, kip warns that the volume has fewer copies than configured. That is harmless for the drill's scratch copy.
 
@@ -165,13 +204,14 @@ If Longhorn reports a scheduling failure with zero placed copies of a restored v
 
 In either case, resolve the scheduling error or end the restore with `kip backup restore --cancel <restore>` (see [Cancel a stuck restore](#cancel-a-stuck-restore)). Then remove the namespace with `kip backup drill <namespace> --clean`. `kip service restore-dump` behaves the same way.
 
-kip refuses a drill on a cluster with the `nano` profile. Running a second copy of every service in the namespace exceeds a small server's memory capacity. To check one Postgres service's backup on a `nano` cluster, restore its database dump with `kip service restore-dump`. The limit will be lifted once drills run reliably on small servers.
+kip refuses a drill on a cluster with the `nano` profile. Running a second copy of every service in the namespace exceeds a small server's memory capacity. To check one Postgres or MySQL service's backup on a `nano` cluster, restore its database dump with `kip service restore-dump`. The limit will be lifted once drills run reliably on small servers.
 
 Finally, kip prints the backup's name and completion time and requests deletion of the drill namespace unless `--keep` is set.
 
 | Flag | Default | Description |
 |---|---|---|
 | `--backup` | the latest completed backup that covers the namespace | Backup to restore |
+| `--allow-partial` | `false` | Also accept a `PartiallyFailed` backup |
 | `--keep` | `false` | Keep the drill namespace for inspection |
 | `--clean` | `false` | Only delete a drill namespace left by `--keep` or an interrupted drill, after waiting for any drill restore still running |
 
@@ -179,24 +219,46 @@ Record each drill's date and result with your compliance records because kip doe
 
 If you interrupt a drill without `--keep`, kip requests deletion of the drill namespace if its restore has already finished or is absent. If the restore is still running or its state cannot be checked, kip leaves the namespace and tells you to run `kip backup drill <namespace> --clean` later.
 
-### Restore a Postgres dump into a new service
+### Restore a database dump into a new service {#restore-a-postgres-dump-into-a-new-service}
 
-A volume restore brings a database back as it was on disk. To recover a database from its consistent dump, restore the dump into a new, empty Postgres service in the same namespace:
+A volume restore brings a database back as it was on disk. To recover a database from its consistent dump, restore the dump into a new, empty service of the same type in the same namespace:
 
 ```bash
 kip service add postgres --name mydb-restored
 kip service restore-dump mydb --to mydb-restored
 ```
 
-kip restores only the backup's copy of `mydb` into the isolated drill namespace: its pod, its credentials and TLS objects, and its data and dump volumes. The restore excludes the namespace's other services and their volumes, so the node needs room for one service's volumes. The data volume is included because Velero restores a volume's files through the pod that mounted it, and the Postgres pod mounts both the data and dump volumes.
+For MySQL, create the target with `kip service add mysql --name mydb-restored` and run the same restore command. See [Restore a MySQL dump](#restore-a-mysql-dump) for the differences.
+
+kip restores only `mydb` from the backup into the isolated drill namespace. This includes its pod, credentials, TLS objects, and data and dump volumes. The restore excludes the namespace's other services and their volumes, so the node needs space for `mydb-restored`'s volumes and a temporary copy of `mydb`'s data and dump volumes. The data volume is included because Velero restores a volume's files through the pod that mounted it, and the database pod mounts both the data and dump volumes.
 
 The restored copy's database container requests only 1m CPU and 1 MiB of memory and keeps the limits recorded in the backup. These smaller requests help the copy fit alongside the source and target, although scheduling still depends on the node's available capacity. The database still needs memory to run and can use up to those limits. A Velero resource modifier in the `velero` namespace sets these requests. Velero also adds a `restore-wait` init container to the pod, and Kipper configures it to request 10m CPU and 16 MiB of memory. A cluster installed with an earlier release gets this setting with a full `kip upgrade`. Kipper preserves an operator's restore helper settings if their ConfigMap has a different name from Kipper's `fs-restore-action-config`. Cleanup removes the modifier before requesting deletion of the drill namespace.
 
-kip checks the dump manifest and every dump's SHA-256 checksum before writing to the target. Each database is then streamed through the Kubernetes API into `mydb-restored` in one transaction, so a dump that fails to load or arrives truncated leaves that database empty. If the connection to the target drops during a load, kip cannot tell whether that transaction committed and says so. Afterwards the per-table row counts must match the counts recorded with the dump. Resource tuning is paused for the target during the restore.
+kip waits up to four hours for Velero to finish the restore, including the volumes. The dump then passes through the machine running kip. For a large database, run the command on a machine with a fast connection to the cluster.
 
-At the end, kip requests deletion of the drill namespace if the Velero restore has finished or is absent. If the restore is still running or its state cannot be checked, kip leaves the namespace and prints cleanup instructions. If a restore fails partway through, delete and recreate the target before trying again because databases restored before the failure remain in it.
+kip checks the dump manifest and every dump's SHA-256 checksum before writing to the target. As in a drill, kip rejects dumps that started before the backup, allowing up to ten minutes of clock skew only for `Completed` backups. Each Postgres database is then streamed through the Kubernetes API into `mydb-restored` in one transaction, so a dump that fails to load or arrives truncated leaves that database empty. If the connection to the target drops during a load, kip cannot tell whether that transaction committed and says so. After each successful load, kip checks the checksum of the streamed file again in case the restored copy changed after the first check. The per-table row counts must match the counts recorded with the dump. Resource tuning is paused for the target during the restore.
 
-The target must have no user tables in any connectable, non-template database. kip checks this before the restore starts and again immediately before the first load. If an app bound to the target creates tables between these checks, kip refuses the restore to protect those tables. A new Postgres service that requires TLS starts only once its certificate is issued. Until then, kip explains that the restore must wait for the certificate. Roles and grants are not restored. Every restored object belongs to the target's own user, which is also the user its bindings connect as, so apps can access the restored data once you bind them with `kip service bind mydb-restored <app>`. Use `--backup` to choose a specific backup instead of the default, the latest completed backup covering the namespace. `--project` and `--environment` select the namespace. Drills and dump restores share the drill namespace, so only one can run at a time.
+At the end, kip requests deletion of the drill namespace if the Velero restore has finished or is absent. If the restore is still running or its state cannot be checked, kip leaves the namespace and prints cleanup instructions. If a restore fails partway through, the target may already contain data. Retry with a new, empty service under a different name.
+
+For Postgres, the target must have no user tables in any connectable, non-template database. kip checks this before the restore starts and again immediately before the first load. If an app bound to the target creates tables between these checks, kip refuses the restore to protect those tables. A new Postgres service that requires TLS starts only once its certificate is issued. Until then, kip explains that the restore must wait for the certificate. Roles and grants are not restored. The target's user owns every restored object. Bound apps connect as that user, so they can access the restored data.
+
+kip lists the restored databases at the end. Reconnect each app to its previous database with `kip service bind mydb-restored <app> --database <name>`. Without `--database`, the app connects to `app`, which may be empty.
+
+Use `--backup` to choose a specific backup instead of the default, the latest completed backup covering the namespace. When selecting a backup automatically, kip warns if it skips a newer `PartiallyFailed` backup. This can happen if another service's dump failed. Pass `--allow-partial` to use the newer backup. kip still requires complete volumes and an intact dump for `mydb`. `--project` and `--environment` select the namespace. Drills and dump restores share the drill namespace, so only one can run at a time.
+
+#### Restore a MySQL dump {#restore-a-mysql-dump}
+
+- Create the target with the same MySQL version as the source, for example `--version 8.0`. A newer major version may reject older table definitions. kip detects this only when the load fails.
+- Run the restore outside the backup schedule. A backup that starts during the load can be marked `Completed` even if both the dump and the volume copy contain only part of the target's data. After the restore, take a new backup before relying on backups of the target.
+- All user databases in the target must be empty, with no tables, views, routines, triggers or events. kip checks this twice, as for Postgres. Both checks and the post-load comparison skip MySQL's system schemas. If another client creates a table with the same name after the second check, the load stops at that table and preserves its rows. Wait until the restore finishes before binding apps.
+- MySQL cannot roll back a load. If the load fails, retry with a new, empty service under a different name. Before deleting the failed target, check that no other client has written to it. `kip service delete` keeps the failed target's volume. A service with the old name cannot start until you remove that volume. Adding `--delete-data` permanently deletes it.
+- After the load, kip checks that every recorded user database has its original default character set and collation. It also checks for every recorded table, view, routine, trigger, and event. By default, MySQL drops one-time events and recurring events with an end date when their schedules end. Unless the event specifies `ON COMPLETION PRESERVE`, kip reports its absence and continues. Any extra table, view, routine, trigger, or event in a user database fails the restore. Keep other clients off the target until the restore finishes because kip cannot detect changes to rows.
+- kip pauses MySQL's event scheduler until the checks pass. It then resumes the scheduler if it was on before the restore. If it was off, perhaps because of an earlier failed attempt, kip warns you and leaves it off. The restore stops before loading any data if an event is still running after a minute or if Performance Schema is off or missing thread records, preventing kip from reliably detecting running events. If the scheduler was disabled at startup, kip skips the wait and the Performance Schema check. Review scheduled events before restoring alongside a service that is still running.
+- If the event scheduler is back on after the object checks, kip marks the restore as failed because events may have changed rows. A MySQL restart can turn the scheduler back on.
+- Database accounts and grants are not restored. When you run `kip service bind` with `--database`, kip grants the app's MySQL user access to the named database. If a view, routine, trigger or event runs as an account that the target lacks, kip names the account. The object fails until you create the account and grant it access.
+- The dump is not written to the target's binary log.
+- If a table uses a custom tablespace, create that tablespace on the target before restoring.
+- To load a very large value, allow about 15 times its size in memory in addition to MySQL's usual 500 MB. The default of `1Gi` is enough for values up to about 20 MB. For larger ones, increase `--memory` when creating the target.
 
 ### Restore projects
 
@@ -420,7 +482,7 @@ A restore skips objects that already exist, and every installation creates its o
 kip user import --from-backup <backup> --restart-dex
 ```
 
-kip restores the backup's Dex configuration, connector client secrets and roles into the [drill namespace](#test-a-restore-with-a-drill), adds what the cluster lacks, and removes the namespace again. Anything the new cluster already has keeps its current value, so the admin created at installation keeps its new password. When the new cluster has a different domain, kip updates imported connectors whose callback URL matches the source Dex issuer's callback and prints the new URL to set in those providers' app settings. Custom callback URLs stay unchanged. The backup must cover the `dex` and `kipper-system` namespaces, which every backup made without `--project` does. The import can start once the drill namespace is available. If a restore may still be running, kip keeps the namespace and prints cleanup instructions.
+kip restores the backup's Dex configuration, connector client secrets and roles into the [drill namespace](#test-a-restore-with-a-drill), adds what the cluster lacks, and removes the namespace again. Anything the new cluster already has keeps its current value, so the admin created at installation keeps its new password. When the new cluster has a different domain, kip updates imported connectors whose callback URL matches the source Dex issuer's callback and prints the new URL to set in those providers' app settings. Custom callback URLs stay unchanged. The backup must cover the `dex` and `kipper-system` namespaces, which every backup made without `--project` does. To import from a `PartiallyFailed` backup, pass `--allow-partial` and check that all expected accounts were imported. The import can start once the drill namespace is available. If a restore may still be running, kip keeps the namespace and prints cleanup instructions.
 
 ## What gets backed up
 
@@ -537,5 +599,5 @@ kip backup create --ttl 720h  # 30 days
 
 - **In-cluster mode**: backups are stored inside the cluster, so a host loss or `kip cluster uninstall` takes the backups with it. Configure [external backup storage](#external-s3-compatible-storage) for clusters that hold data you care about.
 - Kipper's backups copy files from volumes mounted by regular containers in running pods. Without such a mount, a backup saves the volume's Kubernetes objects but none of its files. This includes volumes used only by an app stopped with `kip app stop`. [Shared volumes and project shared storage](/en/shared-storage#backups) are the exception, because each has a holder pod that keeps it mounted while backups are configured. When backups exist and it can read the cluster's pods and volumes, `kip backup list` names volumes in user-workload namespaces whose files a backup would omit with the current mounts. It skips volumes explicitly labelled for exclusion from backups. Start the app before the backup runs, or remove a volume you no longer need.
-- Database volumes are copied while the database runs. Postgres services with [consistent backups](#consistent-database-dumps) also include a `pg_dump` per database. MySQL and MongoDB include only the volume copy, so use their native tools alongside Velero when you need a logical dump.
+- Database volumes are copied while the database runs. Postgres and MySQL services with [consistent backups](#consistent-database-dumps) also include a native dump. MongoDB includes only the volume copy, so use its native tools alongside Velero when you need a logical dump.
 - Backup storage mode is chosen at install time, and there is no command that migrates a running cluster from one mode to another. **Do not uninstall in order to switch.** In in-cluster mode the backups live on the cluster, so `kip cluster uninstall` removes them along with everything else, and a backup taken just beforehand is gone before you can restore it. Re-running `kip install` with `--backup-storage-bucket` does repoint Velero at external storage, but it leaves your existing backups behind and re-runs the rest of the install, so it is a deliberate change rather than a migration. The route that keeps your data is to install a second cluster with external storage and move workloads onto it. See [One-shot decision](/en/installation#one-shot-decision). To send future backups to another external bucket, use [`kip backup storage set`](#move-backup-storage).

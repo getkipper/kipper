@@ -416,7 +416,7 @@ kip service storage encrypt db --project shop
 kip backup create --project shop
 ```
 
-The second backup covers the data on its new volume. For Postgres it also writes a new dump, because the dump volume is recreated empty.
+The second backup covers the data on its new volume. For services with consistent backups, it also writes a new dump because the newly created dump volume is empty.
 
 The unencrypted volume stays as a fallback, and anyone who can read the server's disk can read it. Once the service has been Ready on the encrypted volume for an hour and either a backup made after the move holds its data or a day has passed since the move, delete the old volume:
 
@@ -424,7 +424,7 @@ The unencrypted volume stays as a fallback, and anyone who can read the server's
 kip cluster storage prune db --project shop
 ```
 
-A Postgres service with consistent backups always waits the day. Deleting the volume removes its files from the disk without overwriting them, so the old data can remain in unused disk blocks, in earlier snapshots of the disk and in earlier copies of it. Existing unencrypted shared volumes and platform volumes stay unencrypted because the command covers services only.
+For services with consistent backups, pruning waits a full day unless you pass `--now`. Deleting the volume removes its files from the disk without overwriting them, so the old data can remain in unused disk blocks, in earlier snapshots of the disk and in earlier copies of it. Existing unencrypted shared volumes and platform volumes stay unencrypted because the command covers services only.
 
 ### Revealing stored credentials
 

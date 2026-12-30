@@ -82,6 +82,15 @@ func resolveClusterName(cfg *config.Config) string {
 	return cfg.CurrentCluster
 }
 
+// clusterFlag preserves a --cluster or KIP_CLUSTER override in suggested
+// commands. It returns an empty string when the saved selection applies.
+func clusterFlag() string {
+	if name := resolveClusterName(&config.Config{}); name != "" {
+		return " --cluster=" + name
+	}
+	return ""
+}
+
 // sayHowToPickACluster prints selection instructions only when the config loads
 // successfully and contains clusters but has no current cluster.
 func sayHowToPickACluster(out io.Writer) {

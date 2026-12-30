@@ -8,8 +8,7 @@ import (
 	"github.com/getkipper/kipper/kip/internal/velerolabel"
 )
 
-// dumpVolumeName is the pod volume a Postgres service with consistent backups
-// writes its dump to.
+// dumpVolumeName identifies the pod volume that stores consistent dumps.
 const dumpVolumeName = "kipper-dump"
 
 // backupDumps reports dump status from the backup phase, hook results and

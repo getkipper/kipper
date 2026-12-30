@@ -27,6 +27,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	"github.com/getkipper/kipper/controller/pkg/backupscope"
+	"github.com/getkipper/kipper/controller/pkg/consistentdump"
 	kipperlabels "github.com/getkipper/kipper/controller/pkg/labels"
 	"github.com/getkipper/kipper/kip/internal/installer"
 	"github.com/getkipper/kipper/kip/internal/k8s"
@@ -53,13 +54,19 @@ applications against live services or claiming live hostnames. A NetworkPolicy
 allows traffic between the restored pods and outgoing cluster DNS queries.
 It requires a NetworkPolicy controller and allows the node traffic exempted by
 Kubernetes. For Postgres and MySQL, the drill counts rows in user tables across
-databases with count(*). The drill namespace is deleted afterwards unless
---keep is set or the restore is still running or its state cannot be checked.
-Before restoring, kip estimates the Longhorn or local storage the drill needs,
-counting each volume once per estimated copy on this cluster. Afterwards, it
-warns about restored volumes with fewer copies than configured.
+databases with count(*). If the backup includes a consistent dump, the
+drill then tests the restore. For Postgres, it skips loading a database if the
+estimated space needed exceeds the space available alongside the restored data.
+For MySQL, it replaces the listed databases in the drill copy, so --keep
+preserves the data from the dump.
+
+kip deletes the drill namespace afterward unless you specify --keep, the
+restore is still running, or kip cannot check its status. Before restoring,
+kip estimates the Longhorn or local storage needed for the drill, counting
+each volume once per estimated copy on this cluster. Afterward, it warns
+about restored volumes with fewer copies than configured.
 The nano profile blocks drills because small servers lack the memory for a
-second copy of the services. To check one Postgres service's backup, use
+second copy of the services. To check one Postgres or MySQL service's backup, use
 kip service restore-dump.`,
 	Args:         cobra.ExactArgs(1),
 	SilenceUsage: true,
@@ -70,6 +77,7 @@ kip service restore-dump.`,
 
 func init() {
 	backupDrillCmd.Flags().String("backup", "", "backup to restore (default: the latest completed backup that covers the namespace)")
+	backupDrillCmd.Flags().Bool("allow-partial", false, "also accept a PartiallyFailed backup. Some data or resources may be missing")
 	backupDrillCmd.Flags().Bool("keep", false, "keep the drill namespace for inspection. Delete it later with --clean")
 	backupDrillCmd.Flags().Bool("clean", false, "delete the drill namespace left by --keep or an interrupted drill after waiting for running drill restores")
 	backupCmd.AddCommand(backupDrillCmd)
@@ -85,7 +93,7 @@ func drillProfileAllowed(ctx context.Context, dyn dynamic.Interface) error {
 	}
 	if profile == installer.ProfileNano {
 		return fmt.Errorf("a backup drill restores a second copy of the namespace's services and needs a profile larger than 'nano'. " +
-			"To check one Postgres service's backup, restore its database dump with 'kip service restore-dump'")
+			"To check one Postgres or MySQL service's backup, restore its database dump with 'kip service restore-dump'")
 	}
 	return nil
 }
@@ -98,6 +106,7 @@ type tableCount struct {
 func runBackupDrill(cmd *cobra.Command, args []string) error {
 	source := args[0]
 	backupName, _ := cmd.Flags().GetString("backup")
+	allowPartial, _ := cmd.Flags().GetBool("allow-partial")
 	keep, _ := cmd.Flags().GetBool("keep")
 	clean, _ := cmd.Flags().GetBool("clean")
 
@@ -123,7 +132,7 @@ func runBackupDrill(cmd *cobra.Command, args []string) error {
 	if err := refuseLeftoverDrill(ctx, clientset, source); err != nil {
 		return err
 	}
-	backup, err := chooseDrillBackup(ctx, dyn, source, backupName)
+	backup, err := chooseDrillBackup(ctx, dyn, source, backupName, allowPartial)
 	if err != nil {
 		return err
 	}
@@ -131,20 +140,21 @@ func runBackupDrill(cmd *cobra.Command, args []string) error {
 	mgr := &service.Manager{Client: clientset, Dynamic: dyn}
 	reportDrillDisk(ctx, mgr, source)
 
-	if err := createDrillNamespace(ctx, clientset); err != nil {
+	namespace, err := createDrillNamespace(ctx, clientset)
+	if err != nil {
 		return err
 	}
 	var restoreName string
 	if !keep {
 		defer func() {
-			if err := finishDrill(context.Background(), clientset, dyn, restoreName, source); err != nil {
+			if err := finishDrill(context.Background(), clientset, dyn, namespace, restoreName, source); err != nil {
 				fmt.Printf("  ⚠  %v\n", err)
 			}
 		}()
 	}
-	pods, err := restoreIntoDrill(ctx, clientset, dyn, backup, source, "", &restoreName)
+	pods, err := restoreIntoDrill(ctx, clientset, dyn, namespace, backup, source, "", &restoreName)
 	if err != nil {
-		return err
+		return withInspectHint(err, backup, source, keep)
 	}
 	reportDegradedDrillVolumes(ctx, mgr)
 
@@ -159,7 +169,7 @@ func runBackupDrill(cmd *cobra.Command, args []string) error {
 	failed := false
 	for i := range pods {
 		pod := &pods[i]
-		if err := reportServiceRows(ctx, execClient, kubeconfig, pod); err != nil {
+		if err := reportServiceRows(ctx, execClient, kubeconfig, pod, earliestDump(backup)); err != nil {
 			fmt.Printf("  ✘  %s: %v\n", pod.Name, err)
 			failed = true
 		}
@@ -167,7 +177,7 @@ func runBackupDrill(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("\n  Drill of %s from backup %s, completed %s.\n", source, backup.GetName(), completionTime(backup))
 	if keep {
-		fmt.Printf("  The restored services stay in namespace %s. Remove it with kip backup drill %s --clean.\n\n", drillNamespace, source)
+		fmt.Printf("  The restored services stay in namespace %s. Remove it with kip backup drill %s%s --clean.\n\n", drillNamespace, source, clusterFlag())
 	}
 	if failed {
 		return errors.New("the drill could not check every restored service")
@@ -179,7 +189,7 @@ func runBackupDrill(cmd *cobra.Command, args []string) error {
 // only one drill, dump restore or account import can use it at a time.
 func refuseLeftoverDrill(ctx context.Context, clientset kubernetes.Interface, source string) error {
 	if _, err := clientset.CoreV1().Namespaces().Get(ctx, drillNamespace, metav1.GetOptions{}); err == nil {
-		return fmt.Errorf("namespace %s already exists from a drill, dump restore or account import. Once any running restore finishes, remove it with kip backup drill %s --clean", drillNamespace, source)
+		return fmt.Errorf("namespace %s already exists from a drill, dump restore or account import. Once any running restore finishes, remove it with kip backup drill %s%s --clean", drillNamespace, source, clusterFlag())
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("checking for namespace %s: %w", drillNamespace, err)
 	}
@@ -189,11 +199,12 @@ func refuseLeftoverDrill(ctx context.Context, clientset kubernetes.Interface, so
 // createDrillNamespace creates the drill namespace. Callers must register cleanup
 // only after success to avoid deleting another invocation's namespace if they
 // lose the creation race.
-func createDrillNamespace(ctx context.Context, clientset kubernetes.Interface) error {
-	if _, err := clientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace}}, metav1.CreateOptions{}); err != nil {
-		return fmt.Errorf("creating namespace %s: %w", drillNamespace, err)
+func createDrillNamespace(ctx context.Context, clientset kubernetes.Interface) (*corev1.Namespace, error) {
+	created, err := clientset.CoreV1().Namespaces().Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: drillNamespace}}, metav1.CreateOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("creating namespace %s: %w", drillNamespace, err)
 	}
-	return nil
+	return created, nil
 }
 
 // restoreIntoDrill isolates the drill namespace and restores services from the
@@ -203,7 +214,7 @@ func createDrillNamespace(ctx context.Context, clientset kubernetes.Interface) e
 // so cleanup can check the Restore even if the submission's outcome is unknown.
 // It returns the pods once the restore and their PVC-backed volume restores
 // have completed. An empty pod list is an error.
-func restoreIntoDrill(ctx context.Context, clientset kubernetes.Interface, dyn dynamic.Interface, backup *unstructured.Unstructured, source, service string, restoreName *string) ([]corev1.Pod, error) {
+func restoreIntoDrill(ctx context.Context, clientset kubernetes.Interface, dyn dynamic.Interface, created *corev1.Namespace, backup *unstructured.Unstructured, source, service string, restoreName *string) ([]corev1.Pod, error) {
 	if _, err := clientset.NetworkingV1().NetworkPolicies(drillNamespace).Create(ctx, drillNetworkPolicy(), metav1.CreateOptions{}); err != nil {
 		return nil, fmt.Errorf("isolating namespace %s: %w", drillNamespace, err)
 	}
@@ -237,7 +248,7 @@ func restoreIntoDrill(ctx context.Context, clientset kubernetes.Interface, dyn d
 	fmt.Printf("  ·  Restore %s started\n", name)
 	unschedulable := unschedulableWatch(clientset, name)
 	unplaced := unplacedWatch(clientset, claimCopiesReader(clientset, dyn), name)
-	phase, err := waitForRestorePhase(ctx, dyn, name, time.Hour, func() error {
+	phase, err := waitForRestorePhase(ctx, dyn, name, 4*time.Hour, func() error {
 		if err := unschedulable(ctx); err != nil {
 			return err
 		}
@@ -251,12 +262,15 @@ func restoreIntoDrill(ctx context.Context, clientset kubernetes.Interface, dyn d
 		if r, err := dyn.Resource(restoreGVR).Namespace("velero").Get(ctx, name, metav1.GetOptions{}); err == nil {
 			outcome = restoreOutcome(r)
 		}
-		return nil, fmt.Errorf("restore %s ended with phase %s%s. Run kip backup drill %s --backup %s --keep to inspect what was restored", name, phase, outcome, source, backup.GetName())
+		return nil, &incompleteRestoreError{name: name, phase: phase, outcome: outcome}
 	}
 
 	pods, err := clientset.CoreV1().Pods(drillNamespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing restored pods: %w", err)
+	}
+	if err := requireOwnDrill(ctx, clientset, created); err != nil {
+		return nil, err
 	}
 	if len(pods.Items) == 0 && service != "" {
 		return nil, fmt.Errorf("backup %s contains no pod for service %s in namespace %s", backup.GetName(), service, source)
@@ -270,39 +284,86 @@ func restoreIntoDrill(ctx context.Context, clientset kubernetes.Interface, dyn d
 	return pods.Items, nil
 }
 
-// chooseDrillBackup returns a Completed backup covering source. An empty name
-// selects the latest by completion timestamp. An ineligible or missing backup
-// returns an error.
-func chooseDrillBackup(ctx context.Context, dyn dynamic.Interface, source, name string) (*unstructured.Unstructured, error) {
+// incompleteRestoreError records a restore's final phase and outcome when
+// Velero reports a phase other than Completed.
+type incompleteRestoreError struct {
+	name, phase, outcome string
+}
+
+func (e *incompleteRestoreError) Error() string {
+	return fmt.Sprintf("restore %s ended with phase %s%s", e.name, e.phase, e.outcome)
+}
+
+// withInspectHint explains how to inspect an incomplete restore in the retained
+// namespace or by rerunning the drill with --keep. Other errors pass through.
+func withInspectHint(err error, backup *unstructured.Unstructured, source string, kept bool) error {
+	var incomplete *incompleteRestoreError
+	if !errors.As(err, &incomplete) {
+		return err
+	}
+	if kept {
+		return fmt.Errorf("%w. The restored content stays in namespace %s for inspection. Remove it with kip backup drill %s%s --clean", err, drillNamespace, source, clusterFlag())
+	}
+	consent := ""
+	if phase, _, _ := unstructured.NestedString(backup.Object, "status", "phase"); phase == "PartiallyFailed" {
+		consent = " --allow-partial"
+	}
+	return fmt.Errorf("%w. Run kip backup drill %s%s --backup %s%s --keep to inspect what was restored", err, source, clusterFlag(), backup.GetName(), consent)
+}
+
+// chooseDrillBackup selects a backup covering source. It accepts Completed
+// backups and, with allowPartial, PartiallyFailed backups. With no name, it selects
+// the latest eligible backup by completion time and warns if it skips a newer
+// partial backup. It warns before returning a partial backup and returns an
+// error if the requested backup is missing or ineligible.
+func chooseDrillBackup(ctx context.Context, dyn dynamic.Interface, source, name string, allowPartial bool) (*unstructured.Unstructured, error) {
 	backups := dyn.Resource(backupGVR).Namespace("velero")
 	if name != "" {
 		b, err := backups.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return nil, fmt.Errorf("reading backup %s: %w", name, err)
 		}
-		if phase, _, _ := unstructured.NestedString(b.Object, "status", "phase"); phase != "Completed" {
-			return nil, fmt.Errorf("backup %s is %s. A drill requires a Completed backup", name, phase)
+		if err := checkRestorable(b, nil, allowPartial); err != nil {
+			return nil, err
 		}
 		if !backupCovers(b, source) {
 			return nil, fmt.Errorf("backup %s does not cover namespace %s", name, source)
 		}
+		warnAboutPartialBackup(b)
 		return b, nil
 	}
 	list, err := backups.List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing backups: %w", err)
 	}
-	return latestBackupFor(list.Items, source)
+	newest, newestErr := latestBackupFor(list.Items, true, source)
+	best, err := latestBackupFor(list.Items, allowPartial, source)
+	switch {
+	case err != nil && newestErr == nil:
+		return nil, fmt.Errorf("%w. The latest, %s, is PartiallyFailed. Pass --allow-partial to use it", err, newest.GetName())
+	case err != nil:
+		return nil, err
+	case newest.GetName() != best.GetName():
+		fmt.Printf("  ⚠  Backup %s (completed %s) is newer but PartiallyFailed, so kip uses %s. Pass --allow-partial to use the newer one\n", newest.GetName(), completionTime(newest), best.GetName())
+	}
+	warnAboutPartialBackup(best)
+	return best, nil
+}
+
+func warnAboutPartialBackup(b *unstructured.Unstructured) {
+	if phase, _, _ := unstructured.NestedString(b.Object, "status", "phase"); phase == "PartiallyFailed" {
+		fmt.Printf("  ⚠  Backup %s is PartiallyFailed. kip checks the volumes and dumps that it restores, but other resources may be missing\n", b.GetName())
+	}
 }
 
 // latestBackupFor returns the Completed backup with the latest completion
 // timestamp whose namespace selection covers all requested namespaces, or an
-// error if none does.
-func latestBackupFor(backups []unstructured.Unstructured, namespaces ...string) (*unstructured.Unstructured, error) {
+// error if none does. With allowPartial, PartiallyFailed backups count too.
+func latestBackupFor(backups []unstructured.Unstructured, allowPartial bool, namespaces ...string) (*unstructured.Unstructured, error) {
 	var best *unstructured.Unstructured
 	for i := range backups {
 		b := &backups[i]
-		if phase, _, _ := unstructured.NestedString(b.Object, "status", "phase"); phase != "Completed" {
+		if phase, _, _ := unstructured.NestedString(b.Object, "status", "phase"); phase != "Completed" && (!allowPartial || phase != "PartiallyFailed") {
 			continue
 		}
 		if !backupCoversAll(b, namespaces...) {
@@ -336,6 +397,26 @@ func backupCoversAll(b *unstructured.Unstructured, namespaces ...string) bool {
 func completionTime(b *unstructured.Unstructured) string {
 	t, _, _ := unstructured.NestedString(b.Object, "status", "completionTimestamp")
 	return t
+}
+
+// dumpClockSkew allows for different clocks on the nodes that run Velero and
+// the database.
+const dumpClockSkew = 10 * time.Minute
+
+// earliestDump returns the earliest acceptable dump start time, or zero if
+// the backup start time is missing or invalid. Completed backups allow for
+// clock skew. A failed hook in a PartiallyFailed backup can leave an older
+// dump on the volume, so even a small discrepancy matters.
+func earliestDump(b *unstructured.Unstructured) time.Time {
+	raw, _, _ := unstructured.NestedString(b.Object, "status", "startTimestamp")
+	started, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}
+	}
+	if phase, _, _ := unstructured.NestedString(b.Object, "status", "phase"); phase == "Completed" {
+		return started.Add(-dumpClockSkew)
+	}
+	return started
 }
 
 func labelExists(key string) map[string]interface{} {
@@ -429,25 +510,54 @@ func drillNetworkPolicy() *networkingv1.NetworkPolicy {
 	}
 }
 
-// finishDrill deletes drill modifiers and requests namespace deletion if the
-// restore has finished or is absent.
-// A running restore could recreate the namespace, so a running or unknown restore
-// state returns an error with cleanup instructions instead.
-func finishDrill(ctx context.Context, clientset kubernetes.Interface, dyn dynamic.Interface, restoreName, source string) error {
+// finishDrill removes the restore's modifier and requests namespace deletion
+// once the restore has finished or is absent. A running restore could recreate
+// the namespace, so a running or unknown status yields cleanup instructions.
+// If the namespace is already gone or has a different UID, cleanup is skipped.
+func finishDrill(ctx context.Context, clientset kubernetes.Interface, dyn dynamic.Interface, created *corev1.Namespace, restoreName, source string) error {
+	err := requireOwnDrill(ctx, clientset, created)
+	if errors.Is(err, errDrillReplaced) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w. Remove the drill with kip backup drill %s%s --clean", err, source, clusterFlag())
+	}
 	if restoreName != "" {
 		r, err := dyn.Resource(restoreGVR).Namespace("velero").Get(ctx, restoreName, metav1.GetOptions{})
 		switch {
 		case apierrors.IsNotFound(err):
 		case err != nil:
-			return fmt.Errorf("could not determine whether restore %s has finished (%w). Once it has, remove the drill with kip backup drill %s --clean", restoreName, err, source)
+			return fmt.Errorf("could not determine whether restore %s has finished (%w). Once it has, remove the drill with kip backup drill %s%s --clean", restoreName, err, source, clusterFlag())
 		case !restoreFinished(r):
-			return fmt.Errorf("restore %s is still running. Once it finishes, remove the drill with kip backup drill %s --clean", restoreName, source)
+			return fmt.Errorf("restore %s is still running. Once it finishes, remove the drill with kip backup drill %s%s --clean", restoreName, source, clusterFlag())
+		}
+		modifier, err := clientset.CoreV1().ConfigMaps("velero").Get(ctx, restoreName, metav1.GetOptions{})
+		if err == nil && modifier.Labels[drillModifierLabel] != "" {
+			err = deleteDrillModifier(ctx, clientset, modifier)
+		}
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("removing the resource modifier of restore %s: %w. Remove the drill with kip backup drill %s%s --clean", restoreName, err, source, clusterFlag())
 		}
 	}
-	if err := deleteDrillModifiers(ctx, clientset); err != nil {
-		return err
+	if err := deleteDrillNamespace(ctx, clientset, metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(created.UID))}); err != nil {
+		return fmt.Errorf("%w. Remove the drill with kip backup drill %s%s --clean", err, source, clusterFlag())
 	}
-	return deleteDrillNamespace(ctx, clientset)
+	return nil
+}
+
+var errDrillReplaced = fmt.Errorf("namespace %s was removed or replaced by another drill, dump restore or account import. Wait for any other operation to finish, then try again", drillNamespace)
+
+// requireOwnDrill returns errDrillReplaced if the namespace is gone or its
+// UID has changed. It wraps other lookup errors.
+func requireOwnDrill(ctx context.Context, clientset kubernetes.Interface, created *corev1.Namespace) error {
+	current, err := clientset.CoreV1().Namespaces().Get(ctx, drillNamespace, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || err == nil && current.UID != created.UID {
+		return errDrillReplaced
+	}
+	if err != nil {
+		return fmt.Errorf("checking namespace %s: %w", drillNamespace, err)
+	}
+	return nil
 }
 
 // cleanDrill waits up to an hour for each unfinished restore named with the
@@ -472,7 +582,7 @@ func cleanDrill(ctx context.Context, clientset kubernetes.Interface, dyn dynamic
 	if err := deleteDrillModifiers(ctx, clientset); err != nil {
 		return err
 	}
-	if err := deleteDrillNamespace(ctx, clientset); err != nil {
+	if err := deleteDrillNamespace(ctx, clientset, metav1.DeleteOptions{}); err != nil {
 		return err
 	}
 	if err := waitForDrillNamespaceGone(ctx, clientset, 5*time.Minute); err != nil {
@@ -540,10 +650,18 @@ func deleteDrillModifiers(ctx context.Context, clientset kubernetes.Interface) e
 	if err != nil {
 		return fmt.Errorf("listing drill resource modifiers: %w", err)
 	}
-	for _, cm := range list.Items {
-		if err := clientset.CoreV1().ConfigMaps("velero").Delete(ctx, cm.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("deleting ConfigMap velero/%s: %w", cm.Name, err)
+	for i := range list.Items {
+		if err := deleteDrillModifier(ctx, clientset, &list.Items[i]); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+func deleteDrillModifier(ctx context.Context, clientset kubernetes.Interface, cm *corev1.ConfigMap) error {
+	opts := metav1.DeleteOptions{Preconditions: metav1.NewUIDPreconditions(string(cm.UID))}
+	if err := clientset.CoreV1().ConfigMaps("velero").Delete(ctx, cm.Name, opts); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting ConfigMap velero/%s: %w", cm.Name, err)
 	}
 	return nil
 }
@@ -559,9 +677,12 @@ func reportInterrupt(err error) error {
 	return err
 }
 
-func deleteDrillNamespace(ctx context.Context, clientset kubernetes.Interface) error {
-	err := clientset.CoreV1().Namespaces().Delete(ctx, drillNamespace, metav1.DeleteOptions{})
-	if err != nil && !apierrors.IsNotFound(err) {
+// deleteDrillNamespace treats a missing namespace or a conflict with the UID
+// precondition as success because the original namespace is already gone.
+func deleteDrillNamespace(ctx context.Context, clientset kubernetes.Interface, opts metav1.DeleteOptions) error {
+	err := clientset.CoreV1().Namespaces().Delete(ctx, drillNamespace, opts)
+	replaced := opts.Preconditions != nil && apierrors.IsConflict(err)
+	if err != nil && !apierrors.IsNotFound(err) && !replaced {
 		return fmt.Errorf("deleting namespace %s: %w", drillNamespace, err)
 	}
 	return nil
@@ -648,8 +769,8 @@ func unschedulableWatch(clientset kubernetes.Interface, restore string) func(con
 				}
 				seen[pod.UID] = first
 				if now.Sub(first) >= drillUnschedulableGrace {
-					return fmt.Errorf("the restored copy of %s in namespace %s has been unschedulable for %s (%s), so kip stopped waiting for restore %s. The restore is still running and holds up later restores. Resolve the scheduler error or end the restore with kip backup restore --cancel %s. Then remove the drill namespace with kip backup drill <namespace> --clean",
-						pod.Name, drillNamespace, drillUnschedulableGrace, c.Message, restore, restore)
+					return fmt.Errorf("the restored copy of %s in namespace %s has been unschedulable for %s (%s), so kip stopped waiting for restore %s. The restore is still running and blocks later restores. Resolve the scheduler error or end the restore with kip backup restore --cancel %s%s. Then remove the drill namespace with kip backup drill <namespace>%s --clean",
+						pod.Name, drillNamespace, drillUnschedulableGrace, c.Message, restore, restore, clusterFlag(), clusterFlag())
 				}
 			}
 		}
@@ -662,13 +783,13 @@ func claimCopiesReader(clientset kubernetes.Interface, dyn dynamic.Interface) fu
 	return (&service.Manager{Client: clientset, Dynamic: dyn}).ClaimCopies
 }
 
-// unplacedWatch returns a check that reports an error after a claim in the drill
-// namespace has zero placed copies and a scheduling failure reason on every
-// successful check for at least drillUnschedulableGrace. This gives Longhorn
-// time to place the volume so its pod can proceed. One placed copy is enough because drills accept degraded volumes.
-// Timers track claim UIDs. A copy-state read failure, a placed copy or an empty
-// reason resets the claim's timer. A failed claim list preserves all timers
-// until the next poll.
+// unplacedWatch gives Longhorn time to place a volume so its pod can start.
+// One placed copy is enough because drills accept degraded volumes.
+//
+// The check fails if a drill claim reports a scheduling failure with no placed
+// copies for at least drillUnschedulableGrace. A placed copy, an empty reason,
+// or a copy read error resets the timer for that claim UID. If listing claims
+// fails, all timers carry over to the next poll.
 func unplacedWatch(clientset kubernetes.Interface, copies func(context.Context, *corev1.PersistentVolumeClaim) (service.ClaimCopies, error), restore string) func(context.Context) error {
 	since := map[types.UID]time.Time{}
 	return func(ctx context.Context) error {
@@ -690,8 +811,8 @@ func unplacedWatch(clientset kubernetes.Interface, copies func(context.Context, 
 			}
 			seen[claim.UID] = first
 			if now.Sub(first) >= drillUnschedulableGrace {
-				return fmt.Errorf("the restored volume %s in namespace %s has had no copy placed by Longhorn for %s (%s), so kip stopped waiting for restore %s. The restore is still running and holds up later restores. Make room on the disks, or end the restore with kip backup restore --cancel %s. Then remove the drill namespace with kip backup drill <namespace> --clean",
-					claim.Name, drillNamespace, drillUnschedulableGrace, c.Unscheduled, restore, restore)
+				return fmt.Errorf("for claim %s in namespace %s, Longhorn has been unable to place any copy of the restored volume for %s (%s), so kip stopped waiting for restore %s. The restore is still running and blocks later restores. Free up disk space or cancel the restore with kip backup restore --cancel %s%s. Then remove the drill namespace with kip backup drill <namespace>%s --clean",
+					claim.Name, drillNamespace, drillUnschedulableGrace, c.Unscheduled, restore, restore, clusterFlag(), clusterFlag())
 			}
 		}
 		since = seen
@@ -745,7 +866,7 @@ func drillHolderClaim(pod *corev1.Pod) (string, bool) {
 	return "", false
 }
 
-func reportServiceRows(ctx context.Context, clientset kubernetes.Interface, restConfig *rest.Config, pod *corev1.Pod) error {
+func reportServiceRows(ctx context.Context, clientset kubernetes.Interface, restConfig *rest.Config, pod *corev1.Pod, earliest time.Time) error {
 	// requireVolumesRestored has already checked the holder's volume restore,
 	// and a shared volume has no rows to count.
 	if claim, ok := drillHolderClaim(pod); ok {
@@ -761,7 +882,20 @@ func reportServiceRows(ctx context.Context, clientset kubernetes.Interface, rest
 		fmt.Printf("  ✔  %s (%s): volume restored. Row checks are unavailable for this service type\n", pod.Name, serviceType)
 		return nil
 	}
-	exec := podExec(clientset, restConfig, drillNamespace, pod.Name, workloadContainerName(pod, pod.Labels["app"]))
+	exec := drillPodExec(clientset, restConfig, pod, workloadContainerName(pod, pod.Labels["app"]))
+	return checkServiceData(ctx, exec, serviceType, pod.Name, command, script, earliest)
+}
+
+// checkServiceData reports row counts from the volume copy before testing
+// any dump. It pauses MySQL events before counting rows and leaves them
+// paused to protect the counts and the test load. A dump must be complete
+// and start at or after earliest. A missing dump allows a volume-only check.
+func checkServiceData(ctx context.Context, exec podExecFunc, serviceType, podName string, command []string, script string, earliest time.Time) error {
+	if serviceType == "mysql" {
+		if _, err := runMySQLScript(ctx, exec, consistentdump.MySQLPauseEventsScript); err != nil {
+			return fmt.Errorf("pausing scheduled events: %w", err)
+		}
+	}
 	var stdout, stderr bytes.Buffer
 	if err := exec(ctx, command, strings.NewReader(script), &stdout, &stderr); err != nil {
 		return fmt.Errorf("counting rows: %w: %s", err, strings.TrimSpace(stderr.String()))
@@ -770,12 +904,29 @@ func reportServiceRows(ctx context.Context, clientset kubernetes.Interface, rest
 	if err != nil {
 		return err
 	}
-	fmt.Printf("  ✔  %s (%s): %d tables\n", pod.Name, serviceType, len(counts))
+	fmt.Printf("  ✔  %s (%s): %d tables\n", podName, serviceType, len(counts))
 	for _, c := range counts {
 		fmt.Printf("       %-50s %d\n", c.Table, c.Rows)
 	}
-	if serviceType == "postgres" {
-		return checkConsistentDump(ctx, exec, pod.Name)
+	if consistentdump.Supported(serviceType) {
+		manifest, err := readDumpManifest(ctx, exec)
+		if err != nil && !errors.Is(err, errNoDump) {
+			return err
+		}
+		if err == nil {
+			if err := requireCompleteDump(manifest); err != nil {
+				return err
+			}
+			if err := requireDumpFrom(manifest, earliest); err != nil {
+				return err
+			}
+		}
+	}
+	switch serviceType {
+	case "postgres":
+		return checkConsistentDump(ctx, exec, podName)
+	case "mysql":
+		return checkMySQLDump(ctx, exec, podName)
 	}
 	return nil
 }

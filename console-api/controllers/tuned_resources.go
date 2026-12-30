@@ -35,6 +35,8 @@ type tunedWorkload struct {
 	// Rollout classifies the live rollout when a recommendation is available.
 	// It may read pods; nil treats the workload as settled.
 	Rollout func() rolloutPhase
+	// A nil InBackup skips the backup check.
+	InBackup func() bool
 	// Tracked filters recommendations that would interfere with autoscaling.
 	Tracked resourcebounds.Tracked
 }
@@ -67,17 +69,27 @@ func rolloutPhaseFor(reason rollout.Reason) rolloutPhase {
 }
 
 // applyTunedResources resolves CPU and memory from the spec, live values and
-// recommendation. Paused tuning, expert mode or a quota rejection falls back
-// to live values within the user's bounds. It reports a user request above its
-// limit; that resource is fixed at the limit.
+// recommendation. Paused tuning, expert mode, and quota rejection preserve
+// live values within the user's bounds. During a backup, only memory changes
+// prompted by an OOM kill are eligible.
+// It caps requests at their limits and reports whether a user request
+// exceeded its limit.
 func applyTunedResources(ctx context.Context, reader client.Reader, w tunedWorkload) (requestAboveLimit bool) {
-	rec := recommendationFor(ctx, reader, w)
+	rec, afterOOMKill := recommendationFor(ctx, reader, w)
 	phase := phaseSettled
 	if rec != nil && w.Rollout != nil {
 		phase = w.Rollout()
 	}
 	if phase == phaseInFlight {
 		rec = nil
+	}
+	if rec != nil && w.InBackup != nil && w.InBackup() {
+		if afterOOMKill {
+			// Another out-of-memory kill could interrupt the backup.
+			rec = &kipperv1.TunedResources{MemoryRequest: rec.MemoryRequest, MemoryLimit: rec.MemoryLimit}
+		} else {
+			rec = nil
+		}
 	}
 	trial := w.Desired.DeepCopy()
 	resourcebounds.Apply(trial, w.Spec, rec, w.Live)
@@ -110,25 +122,27 @@ func requestsGrow(live, desired corev1.ResourceRequirements) bool {
 	return false
 }
 
-func recommendationFor(ctx context.Context, reader client.Reader, w tunedWorkload) *kipperv1.TunedResources {
+// recommendationFor returns the eligible recommendation or nil if none applies.
+// The second result indicates whether an OOM kill prompted the memory recommendation.
+func recommendationFor(ctx context.Context, reader client.Reader, w tunedWorkload) (rec *kipperv1.TunedResources, afterOOMKill bool) {
 	if resourcebounds.TuningPaused(w.LiveAnnotations) || expertMode(ctx, reader) {
-		return nil
+		return nil, false
 	}
 	var rt kipperv1.ResourceTuning
 	err := reader.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: resourcebounds.TuningName(w.Kind, w.Name)}, &rt)
 	switch {
 	case err == nil && !resourcebounds.TuningBelongsTo(&rt, w.UID):
-		return nil
+		return nil, false
 	case err == nil:
 		rec := resourcebounds.WithChangedRequests(w.Tracked.Recommendation(rt.Status), w.Spec, rt.Status.RecommendedUnder)
-		return &rec
+		return &rec, rt.Status.MemoryCause == kipperv1.MemoryCauseOOMKill
 	case errors.IsNotFound(err), meta.IsNoMatchError(err), errors.IsForbidden(err):
 		// No record yet, the CRD is not installed, or console-api may not
 		// read it: all mean there is no recommendation to apply.
-		return nil
+		return nil, false
 	default:
 		logf.FromContext(ctx).Error(err, "reading the resource recommendation, keeping the live size")
-		return nil
+		return nil, false
 	}
 }
 

@@ -267,7 +267,7 @@ func TestARestoreThatMovedOnBeforeTheRestartIsNotRestarted(t *testing.T) {
 
 	err := cancelRestore(context.Background(), clientset, dyn, "r1", true)
 
-	assert.ErrorContains(t, err, "Finalizing now")
+	assert.ErrorContains(t, err, "is now in phase Finalizing")
 	assert.Empty(t, clientset.Actions(), "--force overrides collateral, never the target's own state")
 }
 

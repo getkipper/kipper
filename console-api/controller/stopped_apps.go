@@ -71,6 +71,7 @@ func (rc *ResourceController) forgetLocked(key string) {
 	wk := workloadKey{Namespace: namespace, Name: name}
 	delete(rc.history, wk)
 	delete(rc.historySize, wk)
+	delete(rc.reportedChanges, wk)
 	for episode := range rc.crashLoopEpisode {
 		if strings.HasPrefix(episode, key+"/") {
 			delete(rc.crashLoopEpisode, episode)

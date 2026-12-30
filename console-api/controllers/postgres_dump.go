@@ -4,29 +4,37 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/controller/pkg/backupscope"
+	"github.com/getkipper/kipper/controller/pkg/consistentdump"
 )
 
 const (
 	dumpVolume    = "kipper-dump"
-	dumpMountPath = "/var/lib/kipper-dump"
+	dumpMountPath = consistentdump.MountPath
 	// dumpForLabel marks a service's dump claim, so it can be told apart from
 	// the data claim that shares the app label.
 	dumpForLabel = "kipper.run/dump-for"
 
 	preHookContainer  = "pre.hook.backup.velero.io/container"
-	preHookCommand    = "pre.hook.backup.velero.io/command"
+	preHookCommand    = consistentdump.HookAnnotation
 	preHookOnError    = "pre.hook.backup.velero.io/on-error"
 	preHookTimeout    = "pre.hook.backup.velero.io/timeout"
 	postHookContainer = "post.hook.backup.velero.io/container"
@@ -40,7 +48,7 @@ var dumpHookAnnotations = []string{preHookContainer, preHookCommand, preHookOnEr
 func dumpClaimName(service string) string { return service + "-dump" }
 
 func wantsConsistentBackups(svc *kipperv1.Service) bool {
-	return svc.Spec.Type == "postgres" && svc.Spec.ConsistentBackups
+	return consistentdump.Supported(svc.Spec.Type) && svc.Spec.ConsistentBackups
 }
 
 // dumpHookTimeout allows 30 minutes plus one minute per GiB of requested data
@@ -106,7 +114,7 @@ func (r *ServiceReconciler) ensureDumpClaim(ctx context.Context, svc *kipperv1.S
 // backups are off. Call it after updating the StatefulSet template to remove
 // the mount. PVC protection defers deletion while a pod still uses the claim.
 func (r *ServiceReconciler) removeDumpClaim(ctx context.Context, svc *kipperv1.Service) error {
-	if svc.Spec.Type != "postgres" || svc.Spec.ConsistentBackups {
+	if !consistentdump.Supported(svc.Spec.Type) || svc.Spec.ConsistentBackups {
 		return nil
 	}
 	var existing corev1.PersistentVolumeClaim
@@ -126,10 +134,10 @@ func (r *ServiceReconciler) removeDumpClaim(ctx context.Context, svc *kipperv1.S
 	return nil
 }
 
-// applyConsistentBackups mounts the dump volume into the Postgres container
-// and adds the Velero hooks that write a dump before the volumes are copied
-// and remove it afterwards.
-func applyConsistentBackups(tpl *corev1.PodTemplateSpec, svcName string, storage resource.Quantity) {
+// applyConsistentBackups mounts the dump volume in the database container
+// and adds Velero hooks to write the dump before copying the volumes and
+// remove it afterward.
+func applyConsistentBackups(tpl *corev1.PodTemplateSpec, svcName, svcType string, storage resource.Quantity) {
 	c := &tpl.Spec.Containers[0]
 	c.VolumeMounts = append(c.VolumeMounts, corev1.VolumeMount{Name: dumpVolume, MountPath: dumpMountPath})
 	tpl.Spec.Volumes = append(tpl.Spec.Volumes, dumpPodVolume(svcName))
@@ -137,7 +145,7 @@ func applyConsistentBackups(tpl *corev1.PodTemplateSpec, svcName string, storage
 		tpl.Annotations = map[string]string{}
 	}
 	tpl.Annotations[preHookContainer] = svcName
-	tpl.Annotations[preHookCommand] = shellCommandAnnotation(postgresDumpScript)
+	tpl.Annotations[preHookCommand] = shellCommandAnnotation(dumpScript(svcType))
 	tpl.Annotations[preHookOnError] = "Continue"
 	tpl.Annotations[preHookTimeout] = dumpHookTimeout(storage)
 	tpl.Annotations[postHookContainer] = svcName
@@ -146,6 +154,13 @@ func applyConsistentBackups(tpl *corev1.PodTemplateSpec, svcName string, storage
 	// cleanup must not count against a backup whose dump and copy succeeded.
 	tpl.Annotations[postHookOnError] = "Continue"
 	tpl.Annotations[postHookTimeout] = "10m"
+}
+
+func dumpScript(svcType string) string {
+	if svcType == "mysql" {
+		return consistentdump.MySQLDumpScript
+	}
+	return postgresDumpScript
 }
 
 func dumpPodVolume(svcName string) corev1.Volume {
@@ -196,6 +211,46 @@ func syncDumpTemplate(live, desired *corev1.PodTemplateSpec, svcName string) {
 	for _, k := range dumpHookAnnotations {
 		delete(live.Annotations, k)
 	}
+}
+
+// staleBackupAge prevents a stuck InProgress backup from blocking tuning
+// indefinitely. It allows two hours beyond Velero's default four-hour
+// file system backup timeout.
+const staleBackupAge = 6 * time.Hour
+
+var backupListKind = schema.GroupVersionKind{Group: "velero.io", Version: "v1", Kind: "BackupList"}
+
+// dumpInBackup reports whether an active backup may cover a database with
+// a dump hook. A missing Velero API or denied access leaves tuning enabled.
+// Other lookup errors defer tuning to avoid restarting the database mid-backup.
+func (r *ServiceReconciler) dumpInBackup(ctx context.Context, sts *appsv1.StatefulSet) bool {
+	if sts.Spec.Template.Annotations[preHookCommand] == "" {
+		return false
+	}
+	backups := &unstructured.UnstructuredList{}
+	backups.SetGroupVersionKind(backupListKind)
+	err := r.hostReader().List(ctx, backups, client.InNamespace("velero"))
+	if meta.IsNoMatchError(err) || errors.IsForbidden(err) {
+		return false
+	}
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Could not list backups. Postponing the resource recommendation.", "service", sts.Name)
+		return true
+	}
+	return slices.ContainsFunc(backups.Items, func(b unstructured.Unstructured) bool {
+		phase, _, _ := unstructured.NestedString(b.Object, "status", "phase")
+		raw, _, _ := unstructured.NestedString(b.Object, "status", "startTimestamp")
+		started, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			started = b.GetCreationTimestamp().Time
+		}
+		if phase != "InProgress" || time.Since(started) > staleBackupAge {
+			return false
+		}
+		included, _, _ := unstructured.NestedStringSlice(b.Object, "spec", "includedNamespaces")
+		excluded, _, _ := unstructured.NestedStringSlice(b.Object, "spec", "excludedNamespaces")
+		return backupscope.MayCover(included, excluded, sts.Namespace)
+	})
 }
 
 // syncDumpTimeout updates the timeout for the current storage size on selected,

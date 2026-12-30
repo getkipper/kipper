@@ -49,6 +49,7 @@ Example:
 
 func init() {
 	userImportCmd.Flags().String("from-backup", "", "import from this backup instead of a snapshot file")
+	userImportCmd.Flags().Bool("allow-partial", false, "with --from-backup, also accept a PartiallyFailed backup. Some accounts or connectors may be missing")
 	userImportCmd.Flags().Bool("restart-dex", false, "roll the Dex Deployment after importing so the new config takes effect immediately")
 	userCmd.AddCommand(userImportCmd)
 }
@@ -56,8 +57,12 @@ func init() {
 func runUserImport(cmd *cobra.Command, args []string) error {
 	restart, _ := cmd.Flags().GetBool("restart-dex")
 	fromBackup, _ := cmd.Flags().GetString("from-backup")
+	allowPartial, _ := cmd.Flags().GetBool("allow-partial")
 	if (fromBackup == "") == (len(args) == 0) {
 		return errors.New("pass either a snapshot file or --from-backup <backup>")
+	}
+	if allowPartial && fromBackup == "" {
+		return errors.New("--allow-partial needs --from-backup")
 	}
 
 	var configYAML []byte
@@ -84,7 +89,7 @@ func runUserImport(cmd *cobra.Command, args []string) error {
 		if !backupsConfiguredOn(ctx, k8sClient.Dynamic()) {
 			return errBackupsNotConfigured
 		}
-		result, err := importAccountsFromBackup(ctx, k8sClient.Clientset(), k8sClient.Dynamic(), fromBackup)
+		result, err := importAccountsFromBackup(ctx, k8sClient.Clientset(), k8sClient.Dynamic(), fromBackup, allowPartial)
 		if len(result.roles) > 0 {
 			fmt.Printf("\n  Roles added (%d):\n", len(result.roles))
 			for _, email := range result.roles {

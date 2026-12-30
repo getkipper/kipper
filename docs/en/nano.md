@@ -17,7 +17,7 @@ When you need more, you resize the server and switch the same cluster to Longhor
 - **No monitoring by default.** Prometheus, Loki and Grafana stay off. Turn them on later with `kip platform enable prometheus` and `kip platform enable loki` if the server has room.
 - **Backups to external storage only.** A cluster on local storage omits Velero and MinIO unless you supply `--backup-storage-bucket`, because a backup on the same disk would be lost if the disk failed. Add [external backup storage](/en/backups#external-s3-compatible-storage) when you want backups.
 
-For now, nano blocks `kip backup drill` because running a second copy of a namespace's services exceeds a small server's memory capacity. To check one Postgres service's backup, restore its database dump with `kip service restore-dump`.
+For now, nano blocks `kip backup drill` because running a second copy of a namespace's services exceeds a small server's memory capacity. To check one Postgres or MySQL service's backup, restore its database dump with `kip service restore-dump`.
 
 ```bash
 kip install --host 203.0.113.10 --admin-email admin@example.com
@@ -91,7 +91,7 @@ The command lists the copies, asks once, and deletes a copy only when all of the
 
 - Its service still has its data on the Longhorn volume the move verified, and the move finished.
 - The service's pod uses that volume and has been Ready for at least an hour. The hour starts again when the pod becomes Ready after a crash.
-- A backup made after the move holds the service's data from Longhorn, or a day has passed since the move. A backup counts only if it has a future expiry and is not being deleted. A Postgres service with consistent backups always waits the day, because Velero records hook results for the whole backup rather than for each pod, so a backup does not show that this service's own dump succeeded.
+- A backup made after the move holds the service's data from Longhorn, or a day has passed since the move. A backup counts only if it has a future expiry and is not being deleted. For services with consistent backups, pruning waits a full day unless you pass `--now`. Velero records hook results for the entire backup, so the results cannot confirm that a particular service's dump succeeded.
 - Any change to that volume's copy count has finished. This requirement also applies with `--now` or `--delete-unproven`.
 
 A copy whose service and data claim are both gone is deleted without these checks, and the prompt lists it separately. A copy is kept when its service lost or replaced that volume, because it may hold the only original data. Each copy is checked again right before it is deleted.

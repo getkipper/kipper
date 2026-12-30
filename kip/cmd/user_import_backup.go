@@ -16,6 +16,7 @@ import (
 	"github.com/getkipper/kipper/controller/pkg/dexsecrets"
 	"github.com/getkipper/kipper/controller/pkg/migrate"
 	"github.com/getkipper/kipper/controller/pkg/usergrants"
+	"github.com/getkipper/kipper/kip/internal/velerolabel"
 )
 
 // accountImport is what importAccountsFromBackup added to the live cluster.
@@ -31,16 +32,17 @@ type accountImport struct {
 // namespace is scheduled for deletion afterward unless a restore may still be
 // writing to it. Added roles remain if the subsequent Dex import fails.
 // It refuses to start while the drill namespace exists.
-func importAccountsFromBackup(ctx context.Context, clientset kubernetes.Interface, dyn dynamic.Interface, backupName string) (accountImport, error) {
+func importAccountsFromBackup(ctx context.Context, clientset kubernetes.Interface, dyn dynamic.Interface, backupName string, allowPartial bool) (accountImport, error) {
 	var result accountImport
-	backup, err := chooseAccountBackup(ctx, dyn, backupName)
+	backup, err := chooseAccountBackup(ctx, dyn, backupName, allowPartial)
 	if err != nil {
 		return result, err
 	}
 	if err := refuseLeftoverDrill(ctx, clientset, migrate.DexNamespace); err != nil {
 		return result, err
 	}
-	if err := createDrillNamespace(ctx, clientset); err != nil {
+	drill, err := createDrillNamespace(ctx, clientset)
+	if err != nil {
 		return result, err
 	}
 	if restores, err := dyn.Resource(restoreGVR).Namespace("velero").List(ctx, metav1.ListOptions{}); err == nil {
@@ -50,13 +52,14 @@ func importAccountsFromBackup(ctx context.Context, clientset kubernetes.Interfac
 	}
 	var restoreName string
 	defer func() {
-		if err := finishDrill(context.Background(), clientset, dyn, restoreName, migrate.DexNamespace); err != nil {
+		if err := finishDrill(context.Background(), clientset, dyn, drill, restoreName, migrate.DexNamespace); err != nil {
 			fmt.Printf("  ⚠  %v\n", err)
 		}
 	}()
 	if err := restoreForImport(ctx, dyn, backup.GetName(), migrate.DexNamespace, &restoreName, "configmaps", "secrets"); err != nil {
 		return result, err
 	}
+	dexRestore := restoreName
 	if err := restoreForImport(ctx, dyn, backup.GetName(), usergrants.Namespace, &restoreName, "configmaps"); err != nil {
 		return result, err
 	}
@@ -88,6 +91,13 @@ func importAccountsFromBackup(ctx context.Context, clientset kubernetes.Interfac
 	if err != nil {
 		return result, fmt.Errorf("reading the restored %s: %w", usergrants.ConfigMapName, err)
 	}
+	// Another run could reuse these names for accounts from a different backup.
+	if err := requireOwnDrill(ctx, clientset, drill); err != nil {
+		return result, err
+	}
+	if !restoredBy(dexConfig, dexRestore) || connectorSecrets != nil && !restoredBy(secret, dexRestore) || !restoredBy(users, restoreName) {
+		return result, errDrillReplaced
+	}
 	if result.roles, err = migrate.ImportUserRoles(ctx, clientset, users.Data); err != nil {
 		return result, err
 	}
@@ -96,24 +106,33 @@ func importAccountsFromBackup(ctx context.Context, clientset kubernetes.Interfac
 	return result, err
 }
 
-// chooseAccountBackup returns the Completed backup named name if it covers the
-// dex and kipper-system namespaces. If namespace coverage is insufficient, the
-// error names the latest completed backup covering both, when one can be found.
-func chooseAccountBackup(ctx context.Context, dyn dynamic.Interface, name string) (*unstructured.Unstructured, error) {
+// restoredBy reports whether Velero's restore label matches restoreName.
+func restoredBy(obj metav1.Object, restoreName string) bool {
+	return obj.GetLabels()["velero.io/restore-name"] == velerolabel.ValidName(restoreName)
+}
+
+// chooseAccountBackup requires the named backup to cover dex and kipper-system.
+// It accepts Completed backups and, with allowPartial, PartiallyFailed backups.
+// If either namespace is missing, the error suggests the latest completed
+// backup covering both when one is available.
+func chooseAccountBackup(ctx context.Context, dyn dynamic.Interface, name string, allowPartial bool) (*unstructured.Unstructured, error) {
 	backups := dyn.Resource(backupGVR).Namespace("velero")
 	b, err := backups.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("reading backup %s: %w", name, err)
 	}
-	if phase, _, _ := unstructured.NestedString(b.Object, "status", "phase"); phase != "Completed" {
-		return nil, fmt.Errorf("backup %s is %s. An import requires a Completed backup", name, phase)
+	if err := checkRestorable(b, nil, allowPartial); err != nil {
+		return nil, err
 	}
 	if backupCoversAll(b, migrate.DexNamespace, usergrants.Namespace) {
+		if phase, _, _ := unstructured.NestedString(b.Object, "status", "phase"); phase == "PartiallyFailed" {
+			fmt.Printf("  ⚠  Backup %s is PartiallyFailed, so accounts or connectors may be missing\n", name)
+		}
 		return b, nil
 	}
 	msg := fmt.Sprintf("backup %s does not cover namespaces %s and %s", name, migrate.DexNamespace, usergrants.Namespace)
 	if list, err := backups.List(ctx, metav1.ListOptions{}); err == nil {
-		if latest, err := latestBackupFor(list.Items, migrate.DexNamespace, usergrants.Namespace); err == nil {
+		if latest, err := latestBackupFor(list.Items, false, migrate.DexNamespace, usergrants.Namespace); err == nil {
 			return nil, fmt.Errorf("%s. The latest completed backup that does is %s", msg, latest.GetName())
 		}
 	}

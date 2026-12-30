@@ -574,9 +574,14 @@ type Snapshot struct {
 // Blocked reports whether the reconciler has refused this service anything.
 func (s Snapshot) Blocked() bool { return s.BlockedReason != "" }
 
-// Read returns the service type, blockage and TLS state from one Service CR
-// read. Credential blockage takes precedence over name blockage. It returns
-// an error if the dynamic client is missing or the CR cannot be read.
+// ErrNotFound indicates that the requested service is missing.
+var ErrNotFound = fmt.Errorf("not found")
+
+// Read returns the service type, blocking conditions, TLS state, copy count,
+// and dump volume fault from a single Service CR lookup. Credential issues
+// take precedence over name conflicts. Read returns an error if the dynamic
+// client is missing or the lookup fails. If the service is missing,
+// the error wraps [ErrNotFound].
 func (m *Manager) Read(ctx context.Context, namespace, name string) (Snapshot, error) {
 	if m.Dynamic == nil {
 		return Snapshot{}, fmt.Errorf("service manager is not configured with a dynamic client")
@@ -584,7 +589,7 @@ func (m *Manager) Read(ctx context.Context, namespace, name string) (Snapshot, e
 	cr, err := m.Dynamic.Resource(manifest.ServiceGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		if errors.IsNotFound(err) {
-			return Snapshot{}, fmt.Errorf("service %q not found", name)
+			return Snapshot{}, fmt.Errorf("service %q %w", name, ErrNotFound)
 		}
 		return Snapshot{}, fmt.Errorf("getting service CR: %w", err)
 	}

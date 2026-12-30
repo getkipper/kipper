@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -25,10 +28,13 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	utilexec "k8s.io/client-go/util/exec"
 
+	"github.com/getkipper/kipper/kip/internal/config"
 	"github.com/getkipper/kipper/kip/internal/manifest"
 )
 
 const goodSum = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func sumOf(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
 
 func manifestWith(lines ...string) string {
 	return "format\tkipper-dump/1\nstarted\tx\n" + strings.Join(lines, "\n") + "\nfinished\tx\ncomplete\ttrue\n"
@@ -110,7 +116,7 @@ func (f *fakePostgres) dst(_ context.Context, command []string, stdin io.Reader,
 func TestADumpIsStreamedIntoTheTargetAndItsRowsCompared(t *testing.T) {
 	f := &fakePostgres{dump: "PGDMP-bytes", counts: "public.b|2\npublic.a|1\n", restoredCounts: "public.a|1\npublic.b|2\n"}
 
-	tables, err := restoreDumpEntry(context.Background(), f.src, f.dst, dumpEntry{"app", "1.dump", goodSum})
+	tables, err := restoreDumpEntry(context.Background(), f.src, f.dst, dumpEntry{"app", "1.dump", sumOf("PGDMP-bytes")})
 
 	require.NoError(t, err)
 	assert.Equal(t, 2, tables)
@@ -120,7 +126,7 @@ func TestADumpIsStreamedIntoTheTargetAndItsRowsCompared(t *testing.T) {
 
 func TestDifferentRowCountsFailTheRestore(t *testing.T) {
 	f := &fakePostgres{dump: "x", counts: "public.a|1\n", restoredCounts: "public.a|0\n"}
-	_, err := restoreDumpEntry(context.Background(), f.src, f.dst, dumpEntry{"app", "1.dump", goodSum})
+	_, err := restoreDumpEntry(context.Background(), f.src, f.dst, dumpEntry{"app", "1.dump", sumOf("x")})
 	assert.ErrorContains(t, err, "row counts differ")
 }
 
@@ -173,7 +179,7 @@ func TestARestoreWhoseSubmissionFailedIsStillChecked(t *testing.T) {
 	backup.SetName("b1")
 	var restoreName string
 
-	_, err := restoreIntoDrill(context.Background(), clientset, dyn, backup, "blog-prod", "", &restoreName)
+	_, err := restoreIntoDrill(context.Background(), clientset, dyn, &corev1.Namespace{}, backup, "blog-prod", "", &restoreName)
 
 	require.Error(t, err)
 	assert.NotEmpty(t, restoreName, "cleanup must ask Velero about a restore that may have been accepted")
@@ -183,6 +189,53 @@ func TestAFailedReadIsReportedEvenWhenTheLoadSucceeds(t *testing.T) {
 	f := &fakePostgres{catErr: errors.New("stream reset"), counts: "", restoredCounts: ""}
 	_, err := restoreDumpEntry(context.Background(), f.src, f.dst, dumpEntry{"app", "1.dump", goodSum})
 	assert.ErrorContains(t, err, "reading the dump")
+}
+
+func TestADumpThatChangesWhileItIsReadFailsTheRestore(t *testing.T) {
+	f := &fakePostgres{dump: "another backup's dump", counts: "public.a|1\n", restoredCounts: "public.a|1\n"}
+	_, err := restoreDumpEntry(context.Background(), f.src, f.dst, dumpEntry{"app", "1.dump", sumOf("x")})
+	assert.ErrorContains(t, err, "changed while kip was reading it")
+}
+
+func TestADumpLeftByAnEarlierBackupIsRefused(t *testing.T) {
+	started := time.Date(2026, 10, 19, 3, 0, 0, 0, time.UTC)
+	manifest := func(at string) string { return "format\tkipper-dump/1\nstarted\t" + at + "\ncomplete\ttrue\n" }
+	require.NoError(t, requireDumpFrom(manifest("2026-10-19T03:02:00Z"), started))
+	require.NoError(t, requireDumpFrom(manifest("2026-10-19T03:00:00Z"), started))
+	require.ErrorContains(t, requireDumpFrom(manifest("2026-10-19T02:59:59Z"), started), "copied an older one")
+	require.ErrorContains(t, requireDumpFrom(manifest("2026-10-18T03:02:00Z"), started), "copied an older one")
+	require.ErrorContains(t, requireDumpFrom(manifest("soon"), started), "unreadable start time")
+	require.ErrorContains(t, requireDumpFrom("format\tkipper-dump/1\n", started), "no start time")
+	require.ErrorContains(t, requireDumpFrom(manifest("2026-10-19T03:02:00Z"), time.Time{}), "records no start time")
+
+	backup := func(phase, start string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{"status": map[string]interface{}{"phase": phase, "startTimestamp": start}}}
+	}
+	assert.Equal(t, started.Add(-dumpClockSkew), earliestDump(backup("Completed", "2026-10-19T03:00:00Z")), "the clocks of two nodes may differ")
+	assert.Equal(t, started, earliestDump(backup("PartiallyFailed", "2026-10-19T03:00:00Z")), "a dump from minutes earlier may belong to another backup")
+	assert.True(t, earliestDump(backup("Completed", "")).IsZero())
+}
+
+func TestALoadThatEndsEarlyStillVerifiesTheWholeDump(t *testing.T) {
+	dump := strings.Repeat("dump", 100_000)
+	load := func(sum string, sourceErr error) error {
+		src := func(_ context.Context, _ []string, _ io.Reader, stdout, _ io.Writer) error {
+			if _, err := io.WriteString(stdout, dump); err != nil {
+				return err
+			}
+			return sourceErr
+		}
+		dst := func(_ context.Context, _ []string, stdin io.Reader, _, _ io.Writer) error {
+			_, err := io.ReadFull(stdin, make([]byte, 10))
+			return err
+		}
+		_, loadErr, err := streamDump(context.Background(), src, dst, dumpEntry{"app", "1.dump", sum}, nil)
+		require.NoError(t, loadErr)
+		return err
+	}
+	require.NoError(t, load(sumOf(dump), nil))
+	require.ErrorContains(t, load(goodSum, nil), "changed while kip was reading it")
+	require.ErrorContains(t, load(sumOf(dump), errors.New("connection reset")), "reading the dump: connection reset")
 }
 
 func TestAChecksumMismatchStopsBeforeTheTargetIsTouched(t *testing.T) {
@@ -250,7 +303,7 @@ func TestATargetWaitingForItsCertificateSaysSo(t *testing.T) {
 		"message": "Postgres requires TLS, so startup and changes are paused until cert-manager issues its certificate",
 	}))
 
-	_, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2")
+	_, _, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2", "")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "db2 is not serving TLS yet")
@@ -268,7 +321,7 @@ func TestATargetRestartingToLoadItsCertificateSaysSo(t *testing.T) {
 		"message": "The certificate has been issued. Once its pod restarts, Postgres will serve it using the service's configured TLS mode",
 	}), pod)
 
-	_, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2")
+	_, _, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2", "")
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "db2 is not serving TLS yet: The certificate has been issued")
@@ -277,9 +330,74 @@ func TestATargetRestartingToLoadItsCertificateSaysSo(t *testing.T) {
 func TestATargetWithoutAPodAndNoTLSWaitReportsTheMissingPod(t *testing.T) {
 	clientset, dyn := restoreDumpClients(restoreDumpTarget())
 
-	_, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2")
+	_, _, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2", "")
 
 	assert.ErrorContains(t, err, "reading the pod of target service db2")
+}
+
+func TestOnlyAMissingTargetIsToBeCreated(t *testing.T) {
+	clientset, dyn := restoreDumpClients(restoreDumpTarget())
+
+	_, _, err := readyTargetPod(context.Background(), clientset, dyn, "shop-test", "db2", " --project=shop --environment=test")
+	assert.ErrorContains(t, err, "not found in shop-test. Create it first with kip service add <type> --name db2 --project=shop --environment=test")
+
+	for _, unreadable := range []error{
+		apierrors.NewForbidden(manifest.ServiceGVR.GroupResource(), "db2", errors.New("no access")),
+		apierrors.NewTimeoutError("the server timed out", 1),
+	} {
+		dyn.PrependReactor("get", "services", func(k8stesting.Action) (bool, k8sruntime.Object, error) { return true, nil, unreadable })
+		_, _, err = readyTargetPod(context.Background(), clientset, dyn, "shop-test", "db2", "")
+		require.ErrorContains(t, err, "reading target service db2 in shop-test")
+		assert.NotContains(t, err.Error(), "Create it")
+	}
+}
+
+func TestASuggestedCommandStaysOnTheChosenCluster(t *testing.T) {
+	saved := &config.Config{CurrentCluster: "production"}
+	flag := rootCmd.PersistentFlags().Lookup("cluster")
+	value, changed := flag.Value.String(), flag.Changed
+	t.Cleanup(func() { _, flag.Changed = flag.Value.Set(value), changed })
+	for _, tc := range []struct{ env, flag, want string }{
+		{"", "", "production"},
+		{"lab", "", "lab"},
+		{"staging", "lab", "lab"},
+	} {
+		t.Setenv("KIP_CLUSTER", tc.env)
+		flag.Changed = tc.flag != ""
+		require.NoError(t, flag.Value.Set(tc.flag))
+		assert.Equal(t, tc.want, resolveClusterName(saved))
+		suggested := strings.TrimPrefix(clusterFlag(), " --cluster=")
+
+		t.Setenv("KIP_CLUSTER", "")
+		flag.Changed = suggested != ""
+		require.NoError(t, flag.Value.Set(suggested))
+		assert.Equal(t, tc.want, resolveClusterName(saved), "the suggested command runs without the first one's environment")
+	}
+}
+
+func TestASuggestedCommandActsOnTheSameProject(t *testing.T) {
+	t.Setenv("KIP_CLUSTER", "")
+	saved := &config.Cluster{CurrentProject: "shop", CurrentEnvironment: "prod"}
+	command := func(args ...string) *cobra.Command {
+		cmd := &cobra.Command{}
+		cmd.Flags().String("project", "default", "")
+		cmd.Flags().String("environment", "", "")
+		require.NoError(t, cmd.ParseFlags(args))
+		return cmd
+	}
+	for _, args := range [][]string{
+		nil,
+		{"--environment", "test"},
+		{"--project", "shop"},
+		{"--project", "blog", "--environment", "test"},
+	} {
+		cmd := command(args...)
+		suggested := command(strings.Fields(selectionFlags(cmd))...)
+
+		project, environment := resolveProjectAndEnvironment(cmd, saved)
+		gotProject, gotEnvironment := resolveProjectAndEnvironment(suggested, saved)
+		assert.Equal(t, []string{project, environment}, []string{gotProject, gotEnvironment}, "%v", args)
+	}
 }
 
 func TestAReadyTargetPodIsReturned(t *testing.T) {
@@ -290,20 +408,28 @@ func TestAReadyTargetPodIsReturned(t *testing.T) {
 	}
 	clientset, dyn := restoreDumpClients(restoreDumpTarget(), pod)
 
-	got, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2")
+	got, _, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2", "")
 
 	require.NoError(t, err)
 	assert.Equal(t, "db2-0", got.Name)
 }
 
-func TestATargetOfAnotherTypeIsRefused(t *testing.T) {
+func TestATargetWithoutDumpsIsRefused(t *testing.T) {
 	cr := restoreDumpTarget()
-	cr.Object["spec"] = map[string]interface{}{"type": "mysql"}
+	cr.Object["spec"] = map[string]interface{}{"type": "redis"}
 	clientset, dyn := restoreDumpClients(cr)
 
-	_, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2")
+	_, _, err := readyTargetPod(context.Background(), clientset, dyn, "shop-prod", "db2", "")
 
-	assert.ErrorContains(t, err, "target service db2 is mysql")
+	assert.ErrorContains(t, err, "target service db2 is redis")
+}
+
+func TestADumpRestoresOnlyIntoTheSameEngine(t *testing.T) {
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"kipper.run/service-type": "postgres"}}}
+
+	assert.NoError(t, requireSameEngine(pod, "db", "db2", "postgres"))
+	assert.EqualError(t, requireSameEngine(pod, "db", "db2", "mysql"),
+		"db was a postgres service in this backup and target db2 is mysql. A dump restores only into a service of the same type")
 }
 
 func TestATargetThatGainedTablesIsRefusedBeforeTheLoad(t *testing.T) {
@@ -332,7 +458,7 @@ func TestAnEmptyTargetIsLoaded(t *testing.T) {
 		return f.dst(ctx, command, stdin, stdout, stderr)
 	}
 
-	err := loadDumps(context.Background(), f.src, dst, "db2", []dumpEntry{{"app", "1.dump", goodSum}})
+	err := loadDumps(context.Background(), f.src, dst, "db2", []dumpEntry{{"app", "1.dump", sumOf("x")}})
 
 	require.NoError(t, err)
 	assert.Equal(t, "x", f.loaded)

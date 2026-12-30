@@ -70,7 +70,7 @@ func cancelRestore(ctx context.Context, clientset kubernetes.Interface, dyn dyna
 	}
 	restarted := false
 	if !done && restorePhaseFinal(phase) {
-		return fmt.Errorf("restore %s ended with phase %s. Some of its volume restores are still running. Run kip backup restore --cancel %s again to keep waiting for them", name, phase, name)
+		return fmt.Errorf("restore %s ended with phase %s. Some of its volume restores are still running. Run kip backup restore --cancel %s%s again to keep waiting for them", name, phase, name, clusterFlag())
 	}
 	if !done {
 		// Startup fails only InProgress restores, so later phases must finish
@@ -89,7 +89,7 @@ func cancelRestore(ctx context.Context, clientset kubernetes.Interface, dyn dyna
 		if phase, done, err = waitWhileCanceling(ctx, dyn, name, uid, restoreCancelWait); err != nil {
 			return err
 		} else if !done {
-			return fmt.Errorf("restore %s is still %s after Velero restarted, or its volume restores are still running. Run kip backup restore --cancel %s again to continue waiting for the restore and its volume restores to finish", name, phase, name)
+			return fmt.Errorf("after Velero restarted, restore %s is still in phase %s or some volume restores are still running. Run kip backup restore --cancel %s%s again to keep waiting for both to finish", name, phase, name, clusterFlag())
 		}
 	}
 	return reportCanceledRestore(name, phase, restarted)
@@ -226,7 +226,7 @@ func refuseCollateralRestart(ctx context.Context, dyn dynamic.Interface, name st
 		if targetPhase == "" {
 			return fmt.Errorf("restore %s is gone, so Velero is not restarted", name)
 		}
-		return fmt.Errorf("restore %s is %s now, so Velero is not restarted. Run kip backup restore --cancel %s again if its volume restores keep running", name, targetPhase, name)
+		return fmt.Errorf("restore %s is now in phase %s, so kip skipped the Velero restart. Run kip backup restore --cancel %s%s again if its volume restores keep running", name, targetPhase, name, clusterFlag())
 	}
 	backups, err := dyn.Resource(backupGVR).Namespace("velero").List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -345,6 +345,6 @@ func reportCanceledRestore(name, phase string, restarted bool) error {
 	}
 	fmt.Printf("\n  ✔  Restore %s ended with phase %s after %s. None of its volume restores is running.\n", name, phase, how)
 	fmt.Printf("     Objects and volume data restored so far remain in place and may be incomplete.\n")
-	fmt.Printf("     If it was a drill, remove the drill namespace with kip backup drill <namespace> --clean.\n\n")
+	fmt.Printf("     If it was a drill, remove the drill namespace with kip backup drill <namespace>%s --clean.\n\n", clusterFlag())
 	return nil
 }

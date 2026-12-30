@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
+	"github.com/getkipper/kipper/controller/pkg/consistentdump"
 	"github.com/getkipper/kipper/controller/pkg/longhorncap"
 	"github.com/getkipper/kipper/controller/pkg/platform"
 	"github.com/getkipper/kipper/kip/internal/k8s"
@@ -54,9 +55,9 @@ func (v NewVolume) class(mode string) string {
 // server fills in for every type when a command leaves the field out.
 const DefaultStorage = "1Gi"
 
-// ServiceVolumes lists the volumes a new service creates: its data volume and,
-// for Postgres with consistent backups, a dump volume of the same size. An
-// empty storage selects the Service CRD's default size. Invalid Kubernetes
+// ServiceVolumes lists a new service's data volume first. Postgres and MySQL
+// services with consistent backups also get a dump volume of the same size.
+// An empty storage value selects the Service CRD's default size. Invalid Kubernetes
 // storage quantities return an error. Sizes are converted to whole bytes,
 // rounding fractional bytes away from zero.
 func ServiceVolumes(namespace, name, serviceType, storage string, consistentBackups bool) ([]NewVolume, error) {
@@ -68,7 +69,7 @@ func ServiceVolumes(namespace, name, serviceType, storage string, consistentBack
 		return nil, fmt.Errorf("storage size %q: %w", storage, err)
 	}
 	volumes := []NewVolume{{Name: "data", Bytes: size.Value(), Namespace: namespace, Claim: "data-" + name + "-0"}}
-	if consistentBackups && serviceType == "postgres" {
+	if consistentBackups && consistentdump.Supported(serviceType) {
 		volumes = append(volumes, NewVolume{Name: "dump", Bytes: size.Value(), Namespace: namespace, Claim: name + "-dump"})
 	}
 	return volumes, nil
@@ -81,8 +82,8 @@ func SharedVolume(namespace, name string, bytes int64) NewVolume {
 }
 
 // DumpVolume describes the dump volume needed when enabling consistent backups.
-// It returns nil when the service is missing, is not Postgres, or already has
-// consistent backups enabled. Non-empty storage overrides the service's size
+// It returns nil if the service is missing, its type lacks dump support, or
+// consistent backups are already enabled. Nonempty storage overrides the size
 // to reflect a size change in the same command. Otherwise, it uses the service's
 // storage size, falling back to DefaultStorage when empty. Read failures and
 // invalid storage quantities return an error.
@@ -96,7 +97,7 @@ func (m *Manager) DumpVolume(ctx context.Context, namespace, name, storage strin
 	}
 	serviceType, _, _ := unstructured.NestedString(svc.Object, "spec", "type")
 	on, _, _ := unstructured.NestedBool(svc.Object, "spec", "consistentBackups")
-	if serviceType != "postgres" || on {
+	if !consistentdump.Supported(serviceType) || on {
 		return nil, nil
 	}
 	if storage == "" {

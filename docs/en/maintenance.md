@@ -572,7 +572,7 @@ What happens depends on which node is lost and whether its disk survives.
 
 **The server's disk.** Losing the server's disk loses the cluster's state, every single-copy volume and in-cluster backups. Install a new cluster and restore from a backup in [external storage](/en/backups#external-s3-compatible-storage). A service with [two copies](/en/worker-nodes#two-copies-of-a-services-data) also has a copy on a worker, and that copy can hold newer data than the last backup. Longhorn can export it from the worker's disk, as described below.
 
-**A Postgres dump volume.** The dump volume of a service with [consistent backups](/en/backups#consistent-database-dumps) always has one copy. If Longhorn reports it faulted, consistent dumps fail and the database pod cannot start again until the dump volume is replaced. `kip service info` shows a warning with the command that replaces it. `kip service recreate-dump <name>` deletes only the dump volume and restarts the pod. Kipper never deletes it on its own.
+**A database dump volume.** Services with [consistent backups](/en/backups#consistent-database-dumps) always keep one copy of the dump volume. If Longhorn reports it faulted, consistent dumps fail and the database pod cannot start again until the dump volume is replaced. `kip service info` shows a warning with the command that replaces it. `kip service recreate-dump <name>` deletes only the dump volume and restarts the pod. Kipper never deletes it on its own.
 
 ### Export a volume from a worker's copy {#export-from-replica}
 

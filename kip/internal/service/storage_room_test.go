@@ -491,8 +491,13 @@ func TestDumpVolumeIsWhatTurningOnConsistentBackupsCreates(t *testing.T) {
 		sizedServiceCR("defaulted", "postgres", "", false),
 		sizedServiceCR("dumping", "postgres", "2Gi", true),
 		sizedServiceCR("cache", "redis", "1Gi", false),
+		sizedServiceCR("orders", "mysql", "3Gi", false),
 	)
 	ctx := context.Background()
+
+	orders, err := mgr.DumpVolume(ctx, "default", "orders", "")
+	require.NoError(t, err)
+	assert.Equal(t, []NewVolume{{Name: "dump", Bytes: gi(3), Namespace: "default", Claim: "orders-dump"}}, orders)
 
 	volumes, err := mgr.DumpVolume(ctx, "default", "db", "")
 	require.NoError(t, err)

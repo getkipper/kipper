@@ -121,12 +121,16 @@ func (f recreateFixture) build() (*dumpRecreate, *k8sfake.Clientset) {
 }
 
 func TestRecreateDumpAcceptsAFaultedDumpItCanProve(t *testing.T) {
-	d, _ := healthyRecreateFixture().build()
-	target, err := d.check(context.Background(), recreateNS, "db")
-	require.NoError(t, err)
-	assert.Equal(t, types.UID("db-dump-uid"), target.claim.UID)
-	require.NotNil(t, target.pod)
-	assert.False(t, target.dataFaulted)
+	for _, svcType := range []string{"postgres", "mysql"} {
+		f := healthyRecreateFixture()
+		f.cr = dumpServiceCR(svcType, true)
+		d, _ := f.build()
+		target, err := d.check(context.Background(), recreateNS, "db")
+		require.NoError(t, err, svcType)
+		assert.Equal(t, types.UID("db-dump-uid"), target.claim.UID)
+		require.NotNil(t, target.pod)
+		assert.False(t, target.dataFaulted)
+	}
 }
 
 func TestRecreateDumpAcceptsAnAbsentPod(t *testing.T) {
@@ -144,12 +148,12 @@ func TestRecreateDumpRefuses(t *testing.T) {
 		want   string
 	}{
 		"another service type": {
-			change: func(f *recreateFixture) { f.cr = dumpServiceCR("mysql", true) },
-			want:   "Postgres service with consistent backups",
+			change: func(f *recreateFixture) { f.cr = dumpServiceCR("mongodb", true) },
+			want:   "Postgres or MySQL service with consistent backups",
 		},
 		"consistent backups off": {
 			change: func(f *recreateFixture) { f.cr = dumpServiceCR("postgres", false) },
-			want:   "Postgres service with consistent backups",
+			want:   "Postgres or MySQL service with consistent backups",
 		},
 		"a dump volume that is not faulted": {
 			change: func(f *recreateFixture) { f.robustness["db-dump"] = "degraded" },

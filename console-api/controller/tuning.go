@@ -248,7 +248,6 @@ func (rc *ResourceController) tuneWorkload(
 	kept := keepChangedEntries(proposed, live, cpuEff, cpuChanged, memEff, memChanged)
 	kept, quotaBlocked := rc.applyQuotaCeiling(ctx, namespace, appName, target, live.Resources, replicas, surgePods,
 		quotapkg.WithContainerResources(podSpec, target.Resources), kept)
-	entries = append(entries, kept...)
 
 	// Preserve the pending recommendation while quota blocks this proposal.
 	if !quotaBlocked {
@@ -292,10 +291,18 @@ func (rc *ResourceController) tuneWorkload(
 	if !quotaBlocked {
 		rc.commitOOMMark(oomMark)
 	}
-	if len(kept) > 0 && !quotaBlocked {
-		rc.recordChange(namespace, appName)
+	if quotaBlocked {
+		rc.forgetReportedChanges(namespace, appName)
+	} else if len(kept) > 0 {
+		changed := true
+		if oomMark == nil {
+			kept, changed = rc.withoutReportedChanges(namespace, appName, kept)
+		}
+		if changed {
+			rc.recordChange(namespace, appName)
+		}
 	}
-	return entries
+	return append(entries, kept...)
 }
 
 // effective resolves a proposal against the bounds and reports whether it
@@ -419,8 +426,57 @@ func handledOOMTime(rec *kipperv1.OOMRecord) time.Time {
 	return rec.At.Time
 }
 
-// startHistoryOverIfResized clears usage samples after any resource change,
-// so tuning uses observations taken at the current size.
+// withoutReportedChanges returns proposals whose alerts are still pending
+// at the current resource settings. The second result reports whether any
+// proposal has a new combination of action and target. A backup can delay
+// a change for hours, so repeated proposals count once even if storing the
+// alert takes several tries.
+func (rc *ResourceController) withoutReportedChanges(namespace, appName string, entries []ResourceLogEntry) (news []ResourceLogEntry, first bool) {
+	wk := workloadKey{Namespace: namespace, Name: appName}
+	change := func(e ResourceLogEntry) string { return e.Action + " " + e.To }
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.proposedAt[namespace+"/"+appName] = time.Now()
+	changes := rc.reportedChanges[wk]
+	if changes == nil {
+		changes = map[string]bool{}
+		rc.reportedChanges[wk] = changes
+	}
+	for _, e := range entries {
+		reported, seen := changes[change(e)]
+		if !seen {
+			first = true
+			changes[change(e)] = false
+		}
+		if !reported {
+			news = append(news, e)
+		}
+	}
+	if len(news) > 0 {
+		rc.stagedAcks = append(rc.stagedAcks, func(context.Context) {
+			rc.mu.Lock()
+			defer rc.mu.Unlock()
+			for _, e := range news {
+				changes[change(e)] = true
+			}
+		})
+	}
+	return news, first
+}
+
+// forgetReportedChanges allows another alert when quota becomes available.
+// Keeping the proposal keys prevents counting the same change twice.
+func (rc *ResourceController) forgetReportedChanges(namespace, appName string) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	changes := rc.reportedChanges[workloadKey{Namespace: namespace, Name: appName}]
+	for change := range changes {
+		changes[change] = false
+	}
+}
+
+// startHistoryOverIfResized clears usage samples and reported changes after any
+// resource change, so tuning uses observations taken at the current size.
 func (rc *ResourceController) startHistoryOverIfResized(namespace, appName string, res corev1.ResourceRequirements) {
 	wk := workloadKey{Namespace: namespace, Name: appName}
 	sig := res.String()
@@ -428,6 +484,7 @@ func (rc *ResourceController) startHistoryOverIfResized(namespace, appName strin
 	defer rc.mu.Unlock()
 	if prev, ok := rc.historySize[wk]; ok && prev != sig {
 		delete(rc.history, wk)
+		delete(rc.reportedChanges, wk)
 	}
 	rc.historySize[wk] = sig
 }
