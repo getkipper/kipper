@@ -482,10 +482,10 @@ func reportStorageRestartCoverage(nodes []k8s.NodeInfo) {
 		fmt.Printf("    ⚠  %s\n", node)
 	}
 	fmt.Printf("       These nodes lack a current record of Longhorn host settings, such as the NFS\n")
-	fmt.Printf("       client setting, image cleanup before Longhorn's replica scheduling limit\n")
-	fmt.Printf("       and support for encrypted volumes. Fix one with:\n")
+	fmt.Printf("       client setting, image cleanup before Longhorn's replica scheduling limit,\n")
+	fmt.Printf("       orderly shutdown, and support for encrypted volumes. To repair one node, run\n")
 	fmt.Printf("         kip node repair-host --host <address>\n")
-	fmt.Printf("       or every node with:\n")
+	fmt.Printf("       To repair every node, run\n")
 	fmt.Printf("         kip node repair-host\n\n")
 }
 

@@ -136,9 +136,9 @@ func (g StorageGrowth) Run() error {
 	return nil
 }
 
-// prepareHost loads the storage modules and writes the host configuration
-// Longhorn depends on. ApplyImageGC checks timestamps to decide whether k3s
-// needs a restart to load the image GC settings.
+// prepareHost loads storage modules and applies Longhorn's host settings.
+// ApplyKubeletSettings checks timestamps to decide whether k3s needs a
+// restart to load the image cleanup and shutdown settings.
 func (g StorageGrowth) prepareHost(host HostOS) error {
 	g.printf("  Preparing the host for Longhorn...\n")
 	if err := ensureKernelModules(g.Server, host, true, true); err != nil {
@@ -147,7 +147,7 @@ func (g StorageGrowth) prepareHost(host HostOS) error {
 	if err := DisableNFSDirectoryDelegations(g.Server); err != nil {
 		return err
 	}
-	if _, err := ApplyImageGC(g.Server, func(msg string) { g.printf("  ...  %s\n", msg) }); err != nil {
+	if _, err := ApplyKubeletSettings(g.Server, func(msg string) { g.printf("  ...  %s\n", msg) }); err != nil {
 		return err
 	}
 	if host.UsesNeedrestart() {

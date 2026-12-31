@@ -38,9 +38,10 @@ func raiseInotifyLimit(client CommandRunner) error {
 	return nil
 }
 
-// prepareNodeOS configures the host prerequisites shared by servers and workers.
-// Setting longhorn requires the iSCSI module on RHEL hosts and writes the
-// kubelet image GC drop-in before k3s starts.
+// prepareNodeOS prepares servers and workers for k3s startup and configures
+// orderly shutdown for all storage modes. For Longhorn, it also requires
+// the iSCSI module on RHEL hosts, disables NFS directory delegations, and
+// lowers the kubelet image GC thresholds.
 func prepareNodeOS(client CommandRunner, wireGuardOptional, longhorn bool) error {
 	if err := prepareHostForK3s(client, wireGuardOptional, longhorn); err != nil {
 		return err
@@ -57,6 +58,9 @@ func prepareNodeOS(client CommandRunner, wireGuardOptional, longhorn bool) error
 		if err := configureImageGC(client); err != nil {
 			return err
 		}
+	}
+	if err := configureNodeShutdown(client); err != nil {
+		return err
 	}
 	return raiseInotifyLimit(client)
 }

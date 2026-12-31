@@ -40,36 +40,42 @@ const agentKubeletConfig = "kubelet-arg+:\n  - \"protect-kernel-defaults=true\"\
 func imageGCCommand(dir string) string {
 	return fmt.Sprintf(`set -e
 mkdir -p %[1]s
-put() {
-  [ "$(cat "$1" 2>/dev/null)" != "$(printf '%%s' "$2")" ] || return 0
-  staged=$(mktemp %[1]s/.kipper-XXXXXX)
-  printf '%%s' "$2" > "$staged"
-  chmod 600 "$staged"
-  mv -f "$staged" "$1"
-}
-put %[1]s/%[2]s '%[3]s'
-if [ -e %[1]s/%[4]s ]; then put %[1]s/%[4]s '%[5]s'; fi`,
-		dir, imageGCDropIn, imageGCConfig, agentKubeletDropIn, agentKubeletConfig)
+%[6]s
+put %[1]s/%[2]s '%[3]s' 600
+if [ -e %[1]s/%[4]s ]; then put %[1]s/%[4]s '%[5]s' 600; fi`,
+		dir, imageGCDropIn, imageGCConfig, agentKubeletDropIn, agentKubeletConfig, putFileFunction)
 }
 
-// imageGCStaleUnitCommand checks the first active unit, k3s before k3s-agent.
-// It prints the unit if its start time is at or before either kubelet drop-in's
-// modification time, or is unreadable. Otherwise, it prints nothing.
-// The comparison uses nanoseconds, with microsecond start times on systemd 248
-// and later. Older systemd versions report whole seconds, so a start in the
-// same second as a write conservatively counts as stale.
-// dir must be safe to use unquoted in a shell.
-func imageGCStaleUnitCommand(dir string) string {
+// putFileFunction defines put <file> <content> <mode> for atomic updates.
+// The shell comparison ignores trailing newlines. Matching files keep their
+// mode and modification time so reruns avoid unnecessary k3s restarts.
+const putFileFunction = `put() {
+  [ "$(cat "$1" 2>/dev/null)" != "$(printf '%s' "$2")" ] || return 0
+  staged=$(mktemp "$(dirname "$1")/.kipper-XXXXXX")
+  printf '%s' "$2" > "$staged"
+  chmod "$3" "$staged"
+  mv -f "$staged" "$1"
+}`
+
+// kubeletStaleUnitCommand checks the first active unit, preferring k3s over
+// k3s-agent. The command prints its name if any existing file changed at or
+// after startup or the start time is unreadable. Otherwise it prints nothing.
+// Paths must be safe to use unquoted in a shell.
+//
+// The comparison uses nanoseconds. systemd 248 and later report microseconds.
+// Older versions report whole seconds, so a write and a start in the same
+// second count as stale even if the write came first.
+func kubeletStaleUnitCommand(files ...string) string {
 	return fmt.Sprintf(`for unit in k3s k3s-agent; do
   systemctl is-active --quiet "$unit" || continue
   ts=$(systemctl show --timestamp=us+utc -p ExecMainStartTimestamp --value "$unit" 2>/dev/null) ||
     ts=$(systemctl show -p ExecMainStartTimestamp --value "$unit")
   [ -n "$ts" ] && started=$(date -d "$ts" +%%s%%N 2>/dev/null) || started=0
-  for f in %[1]s/%[2]s %[1]s/%[3]s; do
+  for f in %s; do
     if [ -e "$f" ] && [ "$(date -r "$f" +%%s%%N)" -ge "$started" ]; then echo "$unit"; exit 0; fi
   done
   exit 0
-done`, dir, imageGCDropIn, agentKubeletDropIn)
+done`, strings.Join(files, " "))
 }
 
 // configureImageGC writes the image GC drop-in for the next k3s start.
@@ -80,26 +86,34 @@ func configureImageGC(client CommandRunner) error {
 	return nil
 }
 
-// ApplyImageGC writes the image GC drop-in and updates an existing worker
-// kubelet drop-in to preserve the thresholds. It restarts the active k3s or
-// k3s-agent unit if its start time is at or before either drop-in's modification
-// time, or is unreadable, because the kubelet loads these flags at startup.
-// notify must be non-nil and runs before a restart.
+// ApplyKubeletSettings configures image cleanup and orderly node shutdown.
+// It updates any existing worker kubelet drop-in to preserve the image GC
+// thresholds, signals a running logind, and enables and starts the logout unit.
 //
-// It returns "k3s" or "k3s-agent" after a successful restart and, on servers,
-// a successful API readiness check. It returns "" if no restart is needed or an
-// error occurs. Errors leave any settings already written in place. Running
-// pods keep running while the server's API pauses during its restart. A host
-// with both units inactive loads the settings at its next k3s start. After a
-// failed restart, a later call retries if the active unit's start time still
-// requires it.
-func ApplyImageGC(client CommandRunner, notify func(string)) (string, error) {
+// The kubelet loads settings at startup. If the active k3s or k3s-agent unit
+// started at or before the last change to a kubelet drop-in, or its start time
+// is unreadable, ApplyKubeletSettings calls the required notify callback and
+// restarts the unit. Running pods stay up, but a server restart pauses the API.
+// If both units are inactive, the settings take effect at the next start.
+//
+// It returns the restarted unit's name after success, including the API
+// readiness check on servers, or "" if no restart was needed or an error
+// occurred. Errors leave written settings in place. A later call retries a
+// failed restart if the active unit still meets the restart criteria.
+func ApplyKubeletSettings(client CommandRunner, notify func(string)) (string, error) {
 	if err := configureImageGC(client); err != nil {
 		return "", err
 	}
-	out, err := client.Run(imageGCStaleUnitCommand(k3sConfigDropInDir))
+	if err := configureNodeShutdown(client); err != nil {
+		return "", err
+	}
+	out, err := client.Run(kubeletStaleUnitCommand(
+		k3sConfigDropInDir+"/"+imageGCDropIn,
+		k3sConfigDropInDir+"/"+agentKubeletDropIn,
+		kubeletConfigDir+"/"+nodeShutdownKubeletDropIn,
+	))
 	if err != nil {
-		return "", fmt.Errorf("checking whether k3s loaded the kubelet image cleanup settings: %w", err)
+		return "", fmt.Errorf("checking whether k3s loaded the kubelet settings: %w", err)
 	}
 	unit := strings.TrimSpace(out)
 	var restart func(CommandRunner) error
@@ -111,16 +125,16 @@ func ApplyImageGC(client CommandRunner, notify func(string)) (string, error) {
 	case RoleWorker.k3sUnit():
 		restart = restartK3sAgent
 	default:
-		return "", fmt.Errorf("checking whether k3s loaded the kubelet image cleanup settings: unexpected output %q", unit)
+		return "", fmt.Errorf("checking whether k3s loaded the kubelet settings: unexpected output %q", unit)
 	}
-	notify(fmt.Sprintf("Restarting %s so the kubelet loads the image cleanup settings. Running pods keep running.", unit))
+	notify(fmt.Sprintf("Restarting %s so the kubelet loads its new settings. Existing pods continue to run.", unit))
 	// systemd before 248 reports start times in whole seconds, so a restart in
 	// the second of the write would still read as stale on the next check.
 	if _, err := client.Run("sleep 1"); err != nil {
 		return "", fmt.Errorf("waiting before restarting %s: %w", unit, err)
 	}
 	if err := restart(client); err != nil {
-		return "", fmt.Errorf("%w. The kubelet image cleanup settings are written. Check 'journalctl -u %s' on the node, then run the command again", err, unit)
+		return "", fmt.Errorf("%w. The new kubelet settings are in place. Check 'journalctl -u %s' on the node, then run the command again", err, unit)
 	}
 	return unit, nil
 }

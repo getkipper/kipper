@@ -849,15 +849,24 @@ func writeServerK3sConfig(client CommandRunner, host, backend, addresses string,
 	return nil
 }
 
-// k3sPreexistingFromSample interprets the pre-install freshness sample
-// (`test -d /var/lib/rancher/k3s && echo existing || echo fresh`). Only an
-// exact "fresh" marker line, with no competing "existing" line, proves a
-// first install; an errored or ambiguous sample counts as existing. The
-// check is fail-closed because the fresh verdict skips both the CoreDNS
-// restart and the ClusterIdentity read — a substring match could let shell
-// noise like "refreshing configuration" masquerade as a fresh host and send
-// the installer deriving a new identity for a live cluster. The SSH layer
-// combines stdout and stderr, so markers are matched as whole trimmed lines.
+const k3sDataDir = "/var/lib/rancher/k3s"
+
+// k3sFreshnessCommand builds a shell command that prints "fresh" if dir is
+// missing or contains no regular files other than the shutdown drop-in.
+// Kipper can write that file before k3s first starts. Any other regular file
+// or a failed search yields "existing". The path must be safe to use unquoted.
+func k3sFreshnessCommand(dir string) string {
+	return fmt.Sprintf(`if [ ! -d %[1]s ]; then echo fresh
+elif found=$(find -H %[1]s -type f ! -name %[2]s -print -quit) && [ -z "$found" ]; then echo fresh
+else echo existing; fi`, dir, nodeShutdownKubeletDropIn)
+}
+
+// k3sPreexistingFromSample treats the host as new only if the command
+// succeeds and prints a "fresh" line without an "existing" line. SSH combines
+// stdout and stderr, so matching whole trimmed lines keeps messages like
+// "refreshing configuration" from marking a live cluster as new. That would
+// skip the CoreDNS restart and ClusterIdentity lookup and could cause the
+// installer to derive a new identity for the cluster.
 func k3sPreexistingFromSample(output string, err error) bool {
 	if err != nil {
 		return true

@@ -1215,6 +1215,9 @@ func startControllerManager(ctx context.Context, cfg *rest.Config, direct crclie
 	if err := addRouteNameSweeper(mgr, podName, routeNameGate); err != nil {
 		log.Printf("failed to set up the route-name sweeper: %v (new routes stay pending)", err)
 	}
+	if err := mgr.Add(&controllers.NodeShutdownPodCleaner{Client: mgr.GetClient(), Reader: mgr.GetAPIReader()}); err != nil {
+		log.Printf("failed to register pod cleanup for node shutdowns: %v", err)
+	}
 
 	log.Printf("CRD controller manager starting")
 	handlers.SetControllerManagerStarted(true)

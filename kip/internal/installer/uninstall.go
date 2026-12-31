@@ -161,6 +161,10 @@ done`
 		return fmt.Errorf("reloading multipathd: %w", err)
 	}
 
+	if _, err := client.Run(removeNodeShutdownCommand(hostNodeShutdownPaths)); err != nil {
+		return fmt.Errorf("removing the node shutdown settings: %w", err)
+	}
+
 	// Clear residual data and device nodes for the next install, and remove
 	// the Dex pin so the old hostname can resolve normally. Removing network
 	// recovery state in /var/lib/kipper prevents recovery of the deleted cluster.
