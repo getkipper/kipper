@@ -9,6 +9,7 @@ package serving
 
 import (
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -203,14 +204,12 @@ func Render(s Spec, c Carry) (Objects, error) {
 	r := s.resolve()
 	objs := Objects{
 		Ingresses: []networkingv1.Ingress{
-			consoleIngress(r.consoleHosts),
-			consoleAPIIngress(r.consoleAPIHosts),
-			dexIngress(r.dexHosts),
+			s.withSecurityHeaders(consoleIngress(r.consoleHosts)),
+			s.withSecurityHeaders(consoleAPIIngress(r.consoleAPIHosts)),
+			s.withSecurityHeaders(dexIngress(r.dexHosts)),
 		},
 		ConsoleAPIEnv: s.consoleAPIEnv(r.active),
-		// Fresh installs (no carry) seed exactly this email into Dex and
-		// kipper-users; with a carry the merged config is authoritative.
-		AdminEmail: "admin@" + s.Domain,
+		AdminEmail:    "admin@" + s.Domain,
 	}
 	if c.ExistingDexConfig != "" {
 		dex, adminEmail, err := s.mergeDexConfig(c.ExistingDexConfig, r)
@@ -322,17 +321,59 @@ func identityIsNew(s Spec) bool {
 
 // --- ingress builders (match the installer's specs exactly) ---
 
-// securityHeadersMiddleware is the Traefik Middleware every platform Ingress
-// references, one per platform namespace. Traefik drops a router whose
-// middleware is missing, so whoever applies one of these Ingresses must also
-// apply SecurityHeadersMiddleware for its namespace — an Ingress carrying the
-// reference alone takes the host to a 404.
-const securityHeadersMiddleware = "security-headers"
+// Each platform Ingress references one of these two namespace-scoped
+// middleware variants.
+const (
+	securityHeadersMiddleware       = "security-headers"
+	maxAgeSecurityHeadersMiddleware = "security-headers-max-age"
+)
 
-// SecurityHeadersMiddleware returns the Traefik Middleware that sets HSTS and
-// the clickjacking / MIME-sniffing / referrer response headers on the platform
-// hosts served from namespace. It omits a Content-Security-Policy: the console
-// and Dex each serve their own, and overriding it here would break them.
+// PlatformMiddlewares returns both security middleware variants for namespace,
+// first with domain-wide HSTS and then with host-only HSTS. Apply both in each
+// platform Ingress namespace. Traefik drops routers with missing middleware,
+// so requests to those hosts can return 404.
+func PlatformMiddlewares(namespace string) []*unstructured.Unstructured {
+	maxAge := SecurityHeadersMiddleware(namespace)
+	maxAge.SetName(maxAgeSecurityHeadersMiddleware)
+	unstructured.RemoveNestedField(maxAge.Object, "spec", "headers", "stsIncludeSubdomains")
+	unstructured.RemoveNestedField(maxAge.Object, "spec", "headers", "stsPreload")
+	return []*unstructured.Unstructured{SecurityHeadersMiddleware(namespace), maxAge}
+}
+
+// SecurityHeadersRef returns the Traefik middleware reference for a platform
+// Ingress. It enables includeSubDomains and preload only if every host matches
+// at least one cluster domain according to hostnames.UnderDomain. An empty
+// host list selects domain-wide HSTS. With hosts but no domains, it selects
+// host-only HSTS.
+func SecurityHeadersRef(namespace string, hosts []string, domains ...string) string {
+	name := securityHeadersMiddleware
+	for _, host := range hosts {
+		if !slices.ContainsFunc(domains, func(d string) bool { return hostnames.UnderDomain(host, d) }) {
+			name = maxAgeSecurityHeadersMiddleware
+		}
+	}
+	return fmt.Sprintf("%s-%s@kubernetescrd", namespace, name)
+}
+
+// withSecurityHeaders considers both the old and new cluster domains during an
+// identity transition.
+func (s Spec) withSecurityHeaders(ing networkingv1.Ingress) networkingv1.Ingress {
+	domains := []string{s.Domain}
+	if s.Transition != nil {
+		domains = append(domains, s.Transition.FromDomain, s.Transition.ToDomain)
+	}
+	var hosts []string
+	for _, rule := range ing.Spec.Rules {
+		hosts = append(hosts, rule.Host)
+	}
+	ing.Annotations["traefik.ingress.kubernetes.io/router.middlewares"] = SecurityHeadersRef(ing.Namespace, hosts, domains...)
+	return ing
+}
+
+// SecurityHeadersMiddleware returns the Traefik middleware for domain-wide
+// HSTS, clickjacking protection, MIME sniffing protection, and referrer
+// policy. The console and Dex supply their own Content-Security-Policy headers
+// because overriding them here would break those services.
 func SecurityHeadersMiddleware(namespace string) *unstructured.Unstructured {
 	mw := &unstructured.Unstructured{Object: map[string]interface{}{
 		"metadata": map[string]interface{}{
@@ -364,9 +405,7 @@ func SecurityHeadersMiddleware(namespace string) *unstructured.Unstructured {
 }
 
 func ingressMeta(name, namespace string, issue bool) metav1.ObjectMeta {
-	annotations := map[string]string{
-		"traefik.ingress.kubernetes.io/router.middlewares": fmt.Sprintf("%s-%s@kubernetescrd", namespace, securityHeadersMiddleware),
-	}
+	annotations := map[string]string{}
 	if issue {
 		annotations[clusterIssuerAnnotation] = clusterIssuer
 	}

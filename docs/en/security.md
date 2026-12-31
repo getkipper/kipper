@@ -246,11 +246,11 @@ When this workstation's device key file is missing or damaged, the next `kip clu
 
 ### Security headers
 
-Every response from your applications includes security headers enforced at the ingress level:
+By default, Kipper adds these security headers to every application response at the ingress level.
 
 | Header | Value | Protection |
 |---|---|---|
-| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains; preload` | Forces HTTPS for 1 year |
+| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains; preload` for the cluster domain, its subdomains, and `*.kipper.run` hosts. Other hosts use `max-age=31536000` | Forces HTTPS for 1 year |
 | `X-Frame-Options` | `SAMEORIGIN` | Prevents clickjacking |
 | `X-Content-Type-Options` | `nosniff` | Prevents MIME type sniffing |
 | `X-XSS-Protection` | `1; mode=block` | Blocks reflected XSS attacks |
@@ -259,6 +259,10 @@ Every response from your applications includes security headers enforced at the 
 | `Server` / `X-Powered-By` | Removed | Hides server technology from attackers |
 
 Each app gets its own Traefik middleware with these headers. You do not need to configure them in your application.
+
+If your cluster domain is `apps.example.io` and your app runs at `shop.example.com`, the `Strict-Transport-Security` (HSTS) header covers only `shop.example.com`. Adding `includeSubDomains` would force HTTPS on its subdomains, even those hosted elsewhere. The `preload` directive signals consent for anyone to submit the domain for inclusion in browser preload lists. To use either directive on your own domain, turn off the default headers and send your own set from the app.
+
+If your app [redirects other domains](/en/domains#redirect-domains), Kipper selects the HSTS header separately for each redirect host and the destination host. The full header normally applies to `*.kipper.run` hosts and to console, API, and login hosts within the cluster domain. During a transition, a platform Ingress that also serves a host outside the cluster domains uses host-only HSTS for all its hosts.
 
 ### Customizing security settings per app
 
@@ -680,3 +684,5 @@ x-xss-protection: 1; mode=block
 content-security-policy: default-src 'self'; ...
 referrer-policy: strict-origin-when-cross-origin
 ```
+
+For a custom host outside the cluster domain, such as `shop.example.com` in the example above, the first line is `strict-transport-security: max-age=31536000`.

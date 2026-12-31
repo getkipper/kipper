@@ -412,8 +412,8 @@ func (r *ClusterIdentityReconciler) applyIngresses(ctx context.Context, ingresse
 	return nil
 }
 
-// applySecurityHeaders applies the security-headers Middleware once per
-// namespace the given Ingresses live in.
+// applySecurityHeaders installs both platform security middleware variants
+// once per namespace represented by the Ingresses.
 func (r *ClusterIdentityReconciler) applySecurityHeaders(ctx context.Context, ingresses []networkingv1.Ingress) error {
 	done := make(map[string]bool, len(ingresses))
 	for i := range ingresses {
@@ -422,8 +422,10 @@ func (r *ClusterIdentityReconciler) applySecurityHeaders(ctx context.Context, in
 			continue
 		}
 		done[ns] = true
-		if err := r.serverSideApply(ctx, serving.SecurityHeadersMiddleware(ns)); err != nil {
-			return fmt.Errorf("applying security-headers middleware in %s: %w", ns, err)
+		for _, mw := range serving.PlatformMiddlewares(ns) {
+			if err := r.serverSideApply(ctx, mw); err != nil {
+				return fmt.Errorf("applying %s middleware in %s: %w", mw.GetName(), ns, err)
+			}
 		}
 	}
 	return nil

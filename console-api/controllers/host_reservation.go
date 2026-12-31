@@ -448,12 +448,14 @@ func namespaceServedHosts(ctx context.Context, reader client.Reader, app *kipper
 	return served, nil
 }
 
-// isAppRouteIngress identifies app's route, redirect or guard Ingresses by name and
-// ownership. Ownership uses a controller reference, or Kipper labels when no
-// controller is set. The name check excludes unrelated Ingresses with matching labels.
+// isAppRouteIngress checks the names and ownership of the app's main,
+// redirect, and guard Ingresses. The controller reference takes precedence
+// over Kipper labels. Checking the name excludes unrelated Ingresses with
+// matching labels.
 func isAppRouteIngress(ing *networkingv1.Ingress, app *kipperv1.App) bool {
 	switch ing.Name {
-	case app.Name, RedirectHostsIngressName(app.Name), InternalPathsIngressName(app.Name), PublicPathsIngressName(app.Name):
+	case app.Name, RedirectHostsIngressName(app.Name), RedirectClusterHostsIngressName(app.Name),
+		InternalPathsIngressName(app.Name), PublicPathsIngressName(app.Name):
 		return ownedByWorkload(ing, appOwner(app))
 	}
 	return false

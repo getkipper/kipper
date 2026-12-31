@@ -251,7 +251,8 @@ func runAppRouteRemove(cmd *cobra.Command, args []string) error {
 // The gone callback must honor ctx to keep reads within the deadline.
 func waitForRouteWithdrawn(ctx context.Context, gone func(context.Context, string) bool, name string, every time.Duration) bool {
 	for {
-		if gone(ctx, name) && gone(ctx, name+".redirect-hosts") && gone(ctx, name+"-internal-paths") && gone(ctx, name+"-public-paths") {
+		if gone(ctx, name) && gone(ctx, name+".redirect-hosts") && gone(ctx, name+".redirect-cluster-hosts") &&
+			gone(ctx, name+"-internal-paths") && gone(ctx, name+"-public-paths") {
 			return true
 		}
 		select {

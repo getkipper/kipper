@@ -104,6 +104,18 @@ func IsKipperRun(host string) bool {
 	return strings.HasSuffix(host, kipperRunSuffix)
 }
 
+// UnderDomain reports whether host matches a nonempty domain, is a subdomain
+// of it, or is a kipper.run gateway host. It ignores case and one trailing dot
+// in both names. Gateway hosts match even when domain is empty.
+func UnderDomain(host, domain string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+	if IsKipperRun(host) {
+		return true
+	}
+	return domain != "" && (host == domain || strings.HasSuffix(host, "."+domain))
+}
+
 // SubdomainFor returns the hostname a service is served on for a cluster domain.
 // On a free *.kipper.run domain the whole hostname is one DNS label, because the
 // wildcard TLS certificate is single-level, so the prefix is glued to the

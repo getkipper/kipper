@@ -496,35 +496,31 @@ func renderConsoleManifest(dexHost, consoleHost, consoleAPIHost, bareDomain, kip
 		dexHost, consoleHost, bareDomain, UIDomainFor(bareDomain),
 		consoleHost, consoleAPIHost, dexHost,
 		kipperRunDomain, host)
-	// The console and console-api ingresses both live in kipper-system, so one
-	// security-headers Middleware there covers both.
-	manifest += securityHeadersMiddleware("kipper-system")
-	manifest += platformIngress("console", "kipper-system", consoleHost, "console-tls",
+	// The console and console API share one set of security middleware in
+	// kipper-system.
+	manifest += securityHeadersMiddlewares("kipper-system")
+	manifest += platformIngress("console", "kipper-system", consoleHost, bareDomain, "console-tls",
 		ingressBackendPath("/", "console", 80),
 		ingressBackendPath("/api", "console-api", 8080),
 		ingressBackendPath("/auth", "console-api", 8080))
-	manifest += platformIngress("console-api", "kipper-system", consoleAPIHost, "console-api-tls",
+	manifest += platformIngress("console-api", "kipper-system", consoleAPIHost, bareDomain, "console-api-tls",
 		ingressBackendPath("/", "console-api", 8080))
 	return manifest
 }
 
-// platformIngress renders a platform Ingress with domain-aware TLS. A
-// gateway-fronted *.kipper.run host gets no cert-manager annotation and no
-// secretName: issuance is impossible there (the HTTP-01 challenge 404s at the
-// gateway), and the host must fall through to the Traefik default store,
-// which serves the hop certificate the gateway pins (see
-// console-api/internal/hopcert). Custom domains keep cert-manager issuance.
-// The rendered spec must match the serving package's ingress builders, which
-// re-apply these objects at every identity transition.
-func platformIngress(name, namespace, host, tlsSecret string, paths ...string) string {
-	// Every platform host gets the security-headers middleware (HSTS etc.); a
-	// custom domain additionally gets cert-manager issuance (a kipper.run host
-	// serves the pinned hop cert). The middleware lives in the ingress's own
-	// namespace, so the reference is <namespace>-<name>@kubernetescrd, and the
-	// name comes from the object the same package renders.
+// platformIngress renders a platform Ingress with host-specific security
+// headers and TLS settings. Custom domains use cert-manager. For *.kipper.run
+// hosts, HTTP-01 challenges return 404 at the gateway. Omitting the issuer
+// annotation and secretName lets Traefik serve the pinned hop certificate from
+// its default store (see console-api/internal/hopcert). The spec must match
+// the serving package's builders because they reapply these objects at each
+// identity transition.
+func platformIngress(name, namespace, host, clusterDomain, tlsSecret string, paths ...string) string {
+	// Traefik resolves the middleware in the Ingress namespace using the
+	// <namespace>-<name>@kubernetescrd reference from the serving package.
 	annotations := []string{
-		fmt.Sprintf("traefik.ingress.kubernetes.io/router.middlewares: %s-%s@kubernetescrd",
-			namespace, serving.SecurityHeadersMiddleware(namespace).GetName()),
+		"traefik.ingress.kubernetes.io/router.middlewares: " +
+			serving.SecurityHeadersRef(namespace, []string{host}, clusterDomain),
 	}
 	secretFragment := ""
 	if !hostnames.IsKipperRun(host) {
@@ -539,19 +535,22 @@ func platformIngress(name, namespace, host, tlsSecret string, paths ...string) s
 		name, namespace, annotationBlock, host, secretFragment, host, strings.Join(paths, ""))
 }
 
-// securityHeadersMiddleware renders the Traefik Middleware that sets HSTS and
-// the clickjacking / MIME-sniffing / referrer headers on a platform host. The
-// spec comes from the serving package, which is also what the reconciler
-// applies: two hand-maintained copies would each overwrite the other on every
-// reconcile.
-func securityHeadersMiddleware(namespace string) string {
-	body, err := yaml.Marshal(serving.SecurityHeadersMiddleware(namespace).Object)
-	if err != nil {
-		// The object is a literal built in this process; marshaling it can only
-		// fail if that literal is malformed, which the installer tests catch.
-		panic(fmt.Sprintf("rendering security-headers middleware: %v", err))
+// securityHeadersMiddlewares renders both HSTS variants with the same
+// clickjacking, MIME sniffing, and referrer protections. Sharing the
+// definitions with the reconciler prevents it from overwriting the installer's
+// settings on every pass.
+func securityHeadersMiddlewares(namespace string) string {
+	manifest := ""
+	for _, mw := range serving.PlatformMiddlewares(namespace) {
+		body, err := yaml.Marshal(mw.Object)
+		if err != nil {
+			// A marshal failure indicates a bug in the built-in middleware
+			// definitions exercised by the installer tests.
+			panic(fmt.Sprintf("rendering %s middleware: %v", mw.GetName(), err))
+		}
+		manifest += "---\n" + string(body)
 	}
-	return "---\n" + string(body)
+	return manifest
 }
 
 // DeployConsole installs the Kipper web console and its API backend
