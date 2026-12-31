@@ -191,6 +191,10 @@ The `nano` profile already disables monitoring. See [Platform Resources](/en/pla
 | [KEDA](https://keda.sh) | Event-driven autoscaling |
 | Kipper Console | Web dashboard for cluster management |
 
+### Alerts after an install
+
+On a new cluster, [alerts](/en/alerts) appear only in the console. `kip install` reminds you of this at the end of installation until you add a Slack webhook or an SMTP server under **Settings** in the console.
+
 ### When an install fails
 
 When an install step fails, `kip install` names the step and prints a link to a GitHub issue form. The link contains only details kip controls: the step, the kip version, your machine's OS, the server's distribution and version, the profile, and the names of the flags you set (without their values). Opening the link sends those details to GitHub to fill in the form. Submitting the form creates a public issue.

@@ -16,7 +16,6 @@
 package security
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -24,7 +23,6 @@ import (
 	"fmt"
 	"html"
 	"log"
-	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -204,9 +202,9 @@ func (n *Notifier) deliverEnvSMTP(ctx context.Context, id string, e Event) {
 		cfg.From = "kipper-security@" + host
 	}
 	for _, to := range splitRecipients(os.Getenv(envSMTPTo)) {
-		n.perSend(ctx, "env-pinned security email to "+to, func(ctx context.Context) {
+		n.perSend(ctx, "env-pinned security email", func(ctx context.Context) {
 			if err := mail.Send(ctx, cfg, to, "[Kipper security] "+e.Summary, emailBody(id, e)); err != nil {
-				log.Printf("security: env-pinned email to %s failed for event %s: %v", to, id, err)
+				log.Printf("security: env-pinned email failed for event %s: %s", id, mail.LogText(err))
 			}
 		})
 	}
@@ -244,11 +242,11 @@ func (n *Notifier) deliverConsoleEmail(ctx context.Context, id string, e Event) 
 		recipients = n.Console.Admins()
 	}
 	for _, to := range recipients {
-		// A budget per address. The channel's own bounds the channel; one relay
-		// that stalls must not spend the time the next address needs.
-		n.perSend(ctx, "security email to "+to, func(ctx context.Context) {
+		// Each address needs its own deadline so a stalled relay cannot
+		// use up the next recipient's time.
+		n.perSend(ctx, "security email", func(ctx context.Context) {
 			if err := n.Console.Email(ctx, to, "[Kipper security] "+e.Summary, emailBody(id, e)); err != nil {
-				log.Printf("security: console email to %s failed for event %s: %v", to, id, err)
+				log.Printf("security: console email failed for event %s: %s", id, mail.LogText(err))
 			}
 		})
 	}
@@ -293,24 +291,7 @@ func postWebhook(ctx context.Context, url string, e Event) error {
 	if err != nil {
 		return err
 	}
-	// The channel's budget bounds this, with the client's own limit as the
-	// ceiling for a caller that gave no deadline.
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload)) //nolint:gosec // G704: the webhook URL is host-operator-set env config, not request input
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req) //nolint:gosec // G704: the webhook URL is host-operator-set env config, not request input
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode >= 300 {
-		return fmt.Errorf("webhook returned %d", resp.StatusCode)
-	}
-	return nil
+	return deliver.Post(ctx, url, payload)
 }
 
 func splitRecipients(raw string) []string {

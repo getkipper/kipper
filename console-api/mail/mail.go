@@ -6,9 +6,11 @@ package mail
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/smtp"
+	"net/textproto"
 	"strings"
 	"time"
 )
@@ -22,20 +24,19 @@ type Config struct {
 	From     string
 	TLS      bool
 
-	// insecureSkipVerify is for the in-process server the deadline tests run
-	// against, which serves a throwaway certificate. Unexported so no caller
-	// outside this package can reach it, which is the point: there is no
-	// configuration path to it and no way to turn it on by accident.
+	// Only package tests can bypass verification for a temporary
+	// certificate.
 	insecureSkipVerify bool
 }
 
-// Send delivers an email to a single recipient using the given SMTP settings.
+// Send submits a multipart plain text and HTML message to one recipient. Server
+// acceptance counts as success even if QUIT fails. Use [CanRetry] before
+// resending after an error and [LogText] before logging it.
 //
-// The context bounds the whole exchange. An alert batch gives its delivery
-// twenty seconds for every recipient it has, and without that reaching the
-// socket a silent relay holds each send for the transport's own minute: a batch
-// of twenty-five alerts to three admins would run for over an hour while the
-// caller believed it had given up long before.
+// The context deadline limits the SMTP exchange. Alert delivery budgets 20
+// seconds per recipient per attempt. Without a socket deadline tied to that
+// budget, a silent relay could use the full minute per send, taking over an
+// hour for 25 alerts to three admins.
 func Send(ctx context.Context, cfg Config, to, subject, htmlBody string) error {
 	if cfg.Host == "" {
 		return fmt.Errorf("SMTP not configured")
@@ -140,10 +141,49 @@ func deliver(ctx context.Context, addr string, cfg Config, to, msg string) error
 		return fmt.Errorf("writing email: %w", err)
 	}
 	if err := w.Close(); err != nil {
+		if serverReply(err) == nil {
+			err = fmt.Errorf("%w: %w", errUnconfirmed, err)
+		}
 		return fmt.Errorf("closing email: %w", err)
 	}
 
-	return c.Quit()
+	// The server accepted the message before QUIT, so retrying could send a
+	// duplicate.
+	_ = c.Quit()
+	return nil
+}
+
+// errUnconfirmed marks a missing confirmation after the message body was
+// written. The server may already have accepted it.
+var errUnconfirmed = errors.New("the mail server did not confirm the message")
+
+// CanRetry reports whether to retry a failed send. It rules out SMTP replies of
+// 500 or higher and sends that may already have succeeded.
+func CanRetry(err error) bool {
+	reply := serverReply(err)
+	return !errors.Is(err, errUnconfirmed) && (reply == nil || reply.Code < 500)
+}
+
+// LogText replaces SMTP reply text with the status code and masks malformed
+// replies because they can include the recipient or username. Other errors
+// retain their original text.
+func LogText(err error) string {
+	if reply := serverReply(err); reply != nil {
+		return strings.ReplaceAll(err.Error(), reply.Error(), fmt.Sprintf("the mail server answered %d", reply.Code))
+	}
+	var malformed textproto.ProtocolError
+	if errors.As(err, &malformed) {
+		return strings.ReplaceAll(err.Error(), malformed.Error(), "the mail server sent an invalid answer")
+	}
+	return err.Error()
+}
+
+func serverReply(err error) *textproto.Error {
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		return reply
+	}
+	return nil
 }
 
 // dial opens the connection, with TLS from the first byte where the settings ask

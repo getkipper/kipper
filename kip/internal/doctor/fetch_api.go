@@ -16,6 +16,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/getkipper/kipper/controller/pkg/backuphealth"
 )
 
 var (
@@ -85,7 +87,7 @@ func FetchViaAPI(ctx context.Context, cs kubernetes.Interface, dyn dynamic.Inter
 		snap.Heartbeat = lines
 	}
 
-	if state, err := ReadBackupsViaAPI(ctx, dyn); err != nil {
+	if state, err := backuphealth.Read(ctx, dyn); err != nil {
 		snap.Missing[PartBackups] = err
 	} else {
 		snap.Backups = state

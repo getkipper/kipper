@@ -1,9 +1,7 @@
-// Package alerts reads where a cluster's alerts go.
-//
-// console-api owns delivery; this reads the same two secrets so `kip status` can
-// say when an alert has nowhere to leave by. The alternative is asking the
-// console-api over HTTP, which needs a session kip does not always have and
-// fails in exactly the situation worth reporting.
+// Package alerts reads the cluster's alert route and last recorded delivery
+// failure. Reading the same Kubernetes Secrets and ConfigMaps as console-api
+// lets kip status report problems even when the API is unavailable or the
+// operator has no console session.
 package alerts
 
 import (
@@ -17,23 +15,19 @@ import (
 	"k8s.io/client-go/kubernetes"
 )
 
-// Route is where an alert leaves the cluster by.
+// Route identifies the primary alert channel. Unknown means a lookup failed,
+// while Nowhere means alerts stay in the console.
 type Route string
 
 const (
 	Slack   Route = "slack"
 	Email   Route = "email"
 	Nowhere Route = "nowhere"
-	// Unknown is what a refused lookup gives. Not every operator can read
-	// kipper-system, and telling one their alerts go nowhere when the question
-	// was never answered would be a false alarm about the one thing this
-	// reports.
 	Unknown Route = "unknown"
 )
 
-// These are console-api's, read here rather than imported: kip and console-api
-// are separate modules. A rename on either side has to be made on both, which
-// is why the names sit together.
+// Keep these names in sync with console-api because the two modules read the
+// same Kubernetes resources.
 //
 //nolint:gosec // G101: these name a Secret and the keys inside it. None is a credential.
 const (
@@ -46,11 +40,13 @@ const (
 	rolesConfigMapName = "kipper-users"
 	rolesConfigMapKey  = "users"
 	adminRole          = "admin"
+
+	alertsConfigMapName = "kipper-alerts"
+	deliveryFailureKey  = "delivery_failure"
 )
 
-// Reason says why alerts are not leaving, so the advice can match. Telling an
-// operator to configure SMTP is wrong when SMTP is already configured and the
-// cluster simply has nobody to send to.
+// Reason distinguishes a missing delivery channel from an SMTP server with no
+// admin recipients so the CLI can recommend the right fix.
 type Reason string
 
 const (
@@ -58,11 +54,9 @@ const (
 	NoRecipients Reason = "no_recipients"
 )
 
-// RouteFor reports how alerts leave this cluster.
-//
-// Slack first, then email, then nowhere, matching what console-api does when it
-// delivers one. A cluster that cannot be read reports Nowhere, because an
-// unanswerable question is not evidence a channel exists.
+// RouteFor prefers Slack, then email, and returns Nowhere if neither is
+// configured. A read error returns Unknown. Use [Lookup] for the underlying
+// error.
 func RouteFor(ctx context.Context, client kubernetes.Interface) Route {
 	route, err := Lookup(ctx, client)
 	if err != nil {
@@ -71,10 +65,8 @@ func RouteFor(ctx context.Context, client kubernetes.Interface) Route {
 	return route
 }
 
-// Lookup reports the route, and says when it could not find out.
-//
-// An absent secret is an answer: nothing is configured. A refused read is not,
-// and the two must not collapse into one.
+// Lookup returns the primary route or Unknown and a read error. Missing Secrets
+// count as unconfigured. Email requires both an SMTP host and an admin address.
 func Lookup(ctx context.Context, client kubernetes.Interface) (Route, error) {
 	slack, err := slackConfigured(ctx, client)
 	if err != nil {
@@ -92,18 +84,16 @@ func Lookup(ctx context.Context, client kubernetes.Interface) (Route, error) {
 	if err != nil {
 		return Unknown, err
 	}
-	// A configured server with no admin to send to delivers nothing, so it is
-	// the nowhere case. console-api decides this the same way from its role
-	// store; a CLI that disagreed with the console about whether alerts leave
-	// would be the false assurance both of them exist to remove.
+	// Match the console's recipient check so the CLI only reports email
+	// when someone can receive it.
 	if smtp && len(admins) > 0 {
 		return Email, nil
 	}
 	return Nowhere, nil
 }
 
-// NowhereReason says why nothing is leaving. It is only meaningful when
-// RouteFor returned Nowhere.
+// NowhereReason explains a Nowhere route. It returns NoRecipients for a
+// configured SMTP host and NoChannel for missing or unreadable settings.
 func NowhereReason(ctx context.Context, client kubernetes.Interface) Reason {
 	if smtp, err := smtpConfigured(ctx, client); err == nil && smtp {
 		return NoRecipients
@@ -111,9 +101,32 @@ func NowhereReason(ctx context.Context, client kubernetes.Interface) Reason {
 	return NoChannel
 }
 
-// adminAddresses reads the cluster admins from the role store console-api
-// writes. An unreadable store returns none, which reports nowhere: an
-// unanswerable question is not evidence that somebody is being told.
+// Failure records a failed alert delivery. Emailed means the mail server
+// accepted the Slack fallback for at least one admin.
+type Failure struct {
+	Time    string `json:"time"`
+	Channel Route  `json:"channel"`
+	Reason  string `json:"reason"`
+	Emailed bool   `json:"emailed"`
+}
+
+// LastFailure returns the single failure recorded by console-api if it matches
+// route. It returns nil for a different route, an absent or unreadable record,
+// or a failure cleared after success or a settings change.
+func LastFailure(ctx context.Context, client kubernetes.Interface, route Route) *Failure {
+	cm, err := client.CoreV1().ConfigMaps(secretNamespace).Get(ctx, alertsConfigMapName, metav1.GetOptions{})
+	if err != nil {
+		return nil
+	}
+	var failure Failure
+	if err := json.Unmarshal([]byte(cm.Data[deliveryFailureKey]), &failure); err != nil || failure.Channel != route {
+		return nil
+	}
+	return &failure
+}
+
+// adminAddresses reads the console role store. Missing or malformed data yields
+// no recipients. Other read errors propagate to [Lookup].
 func adminAddresses(ctx context.Context, client kubernetes.Interface) ([]string, error) {
 	cm, err := client.CoreV1().ConfigMaps(secretNamespace).Get(ctx, rolesConfigMapName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -125,8 +138,7 @@ func adminAddresses(ctx context.Context, client kubernetes.Interface) ([]string,
 
 	var roles map[string]string
 	if err := json.Unmarshal([]byte(cm.Data[rolesConfigMapKey]), &roles); err != nil {
-		// Same: written by console-api, so a broken store is corruption, and a
-		// store with no readable admins has nobody to email.
+		// Malformed role data leaves no reliable recipient list.
 		return nil, nil //nolint:nilerr // an unreadable store is "no admins", not "cannot tell"
 	}
 
@@ -162,11 +174,9 @@ func smtpConfigured(ctx context.Context, client kubernetes.Interface) (bool, err
 		Host string `json:"host"`
 	}
 	if err := json.Unmarshal(secret.Data[smtpConfigKey], &cfg); err != nil {
-		// Stored by console-api, so this is corruption rather than a
-		// permissions problem, and an unusable config is not a channel.
+		// Malformed SMTP settings cannot provide a usable host.
 		return false, nil //nolint:nilerr // an unreadable config is "not configured", not "cannot tell"
 	}
-	// A server with no host sends nothing, so a half-filled config is not a
-	// channel.
+	// Partially saved settings can lack a host.
 	return cfg.Host != "", nil
 }

@@ -93,6 +93,8 @@ func TestSecretNamesMatchConsoleAPI(t *testing.T) {
 		{"slack webhook key", slackWebhookKey, "webhook_url"},
 		{"smtp secret", smtpSecretName, "kipper-smtp"},
 		{"smtp config key", smtpConfigKey, "config"},
+		{"alerts configmap", alertsConfigMapName, "kipper-alerts"},
+		{"delivery failure key", deliveryFailureKey, "delivery_failure"},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("%s is %q here and %q in console-api; kip would read an absent key and report the wrong route",

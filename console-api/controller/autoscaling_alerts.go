@@ -45,17 +45,18 @@ func (rc *ResourceController) checkAutoscaling(ctx context.Context) []alertBatch
 	return rc.unstoredEpisodes(ctx, append(rc.atMaximumEpisodes(ctx, now, nowStr), rc.notReadyEpisodes(ctx, nowStr)...))
 }
 
-// unstoredEpisodes returns due batches that still need to be stored and
-// commits the state changes for episodes already covered by stored alerts.
+// unstoredEpisodes returns batches that still need storage and commits state
+// for episodes already recorded. A read error leaves all episodes due for the
+// next check.
 func (rc *ResourceController) unstoredEpisodes(ctx context.Context, due []alertEpisode) []alertBatch {
 	if len(due) == 0 {
 		return nil
 	}
 
-	// A failed read reports again rather than risk staying silent.
 	stored, err := handlers.StoredAlerts(ctx, rc.client)
 	if err != nil {
 		log.Printf("resource controller: reading stored alerts: %v", err)
+		return nil
 	}
 	var batches []alertBatch
 	for _, ep := range due {
@@ -231,6 +232,11 @@ func storedSince(stored []handlers.Alert, entry ResourceLogEntry, since time.Tim
 			continue
 		}
 		if entry.Action == notReadyAction && reasonOf(a.Reason) != reasonOf(entry.Reason) {
+			continue
+		}
+		// Compare reasons to distinguish jobs for the same app and
+		// manual backups named after a schedule.
+		if (entry.Action == jobFailedAction || strings.HasPrefix(entry.Reason, manualBackupPrefix)) && a.Reason != entry.Reason {
 			continue
 		}
 		if at, err := time.Parse(time.RFC3339, a.Time); err == nil && !at.Before(since.Truncate(time.Second)) {

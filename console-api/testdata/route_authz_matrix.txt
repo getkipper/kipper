@@ -242,6 +242,7 @@ POST /api/v1/settings/git-credentials	anon=401 outsider=403 viewer=403 deployer=
 POST /api/v1/settings/git-credentials/{name}/reveal	anon=401 outsider=403 viewer=403 deployer=403 owner=403 admin=allow cluster-viewer=403 cluster-viewer-owner=403
 POST /api/v1/settings/registries	anon=401 outsider=403 viewer=403 deployer=403 owner=403 admin=allow cluster-viewer=403 cluster-viewer-owner=403
 POST /api/v1/settings/registries/{name}/reveal	anon=401 outsider=403 viewer=403 deployer=403 owner=403 admin=allow cluster-viewer=403 cluster-viewer-owner=403
+POST /api/v1/settings/slack/test	anon=401 outsider=403 viewer=403 deployer=403 owner=403 admin=allow cluster-viewer=403 cluster-viewer-owner=403
 POST /api/v1/settings/smtp/test	anon=401 outsider=403 viewer=403 deployer=403 owner=403 admin=allow cluster-viewer=403 cluster-viewer-owner=403
 POST /api/v1/shares/rotate-key	anon=401 outsider=403 viewer=403 deployer=403 owner=403 admin=allow cluster-viewer=403 cluster-viewer-owner=403
 POST /api/v1/storage/{service}/buckets	anon=401 outsider=403 viewer=403 deployer=404 owner=404 admin=404 cluster-viewer=403 cluster-viewer-owner=404

@@ -69,6 +69,7 @@ type Result struct {
 	AuthMode         string
 	VerifiedEmail    string
 	CredentialsShown bool
+	AlertsGoNowhere  bool
 }
 
 // hostRunner supports installation commands, uploads, and SSH connectivity checks.
@@ -1102,6 +1103,8 @@ func Run(opts Options) (*Result, error) {
 		KubeconfigPath: kubeconfigPath,
 		GatewayToken:   gatewayToken,
 		AdminPassword:  adminPassword,
+
+		AlertsGoNowhere: AlertsHaveNoDestination(client),
 	}
 
 	// The exec kubeconfig is already on disk. Decide the auth mode and, for
