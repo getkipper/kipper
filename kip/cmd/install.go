@@ -267,6 +267,7 @@ func runInstall(cmd *cobra.Command, args []string) error {
 		Names:      names,
 	}
 	reportInstallFailure(os.Stdout, installIssueLink(installErr, issue), installErrorReport(installErr, issue))
+	printAlertDestinationNote(os.Stdout, installErr == nil && result != nil && result.AlertsGoNowhere)
 
 	if resultPath != "" && result != nil {
 		if resultErr != nil {

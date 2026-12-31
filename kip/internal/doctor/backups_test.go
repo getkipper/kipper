@@ -1,21 +1,12 @@
 package doctor
 
 import (
-	"context"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	dynamicfake "k8s.io/client-go/dynamic/fake"
-	k8stesting "k8s.io/client-go/testing"
-
-	"github.com/getkipper/kipper/kip/internal/backuplocation"
 )
 
 var backupNow = time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC)
@@ -158,58 +149,6 @@ func TestFetchOverSSHWithoutVelero(t *testing.T) {
 	assert.NotContains(t, snap.Missing, PartBackups)
 }
 
-func TestReadBackupsViaAPI(t *testing.T) {
-	backup := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "velero.io/v1", "kind": "Backup",
-		"metadata": map[string]any{"name": "manual-1", "namespace": "velero", "creationTimestamp": "2026-10-21T08:00:00Z"},
-		"status":   map[string]any{"phase": "Failed"},
-	}}
-	schedule := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "velero.io/v1", "kind": "Schedule",
-		"metadata": map[string]any{"name": "velero-daily-apps", "namespace": "velero"},
-		"spec":     map[string]any{"schedule": "0 3 * * *", "paused": true},
-	}}
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{veleroBackupGVR: "BackupList", veleroScheduleGVR: "ScheduleList"}, backup, schedule)
-
-	state, err := ReadBackupsViaAPI(context.Background(), dyn)
-
-	require.NoError(t, err)
-	assert.True(t, state.Configured)
-	require.Len(t, state.Runs, 1)
-	assert.Equal(t, "Failed", state.Runs[0].Phase)
-	assert.Equal(t, "", state.Runs[0].Schedule, "a manual backup belongs to no schedule")
-	require.Len(t, state.Schedules, 1)
-	assert.True(t, state.Schedules[0].Paused)
-}
-
-func TestBackupStartedPrefersTheStartTimeOverASyncedCopysCreationTime(t *testing.T) {
-	synced := unstructured.Unstructured{Object: map[string]any{
-		"metadata": map[string]any{"name": "pre-move", "creationTimestamp": "2026-11-02T10:59:00Z"},
-		"status":   map[string]any{"phase": "Completed", "startTimestamp": "2026-11-02T10:43:00Z"},
-	}}
-	pending := unstructured.Unstructured{Object: map[string]any{
-		"metadata": map[string]any{"name": "queued", "creationTimestamp": "2026-11-02T11:00:00Z"},
-	}}
-
-	assert.Equal(t, time.Date(2026, 11, 2, 10, 43, 0, 0, time.UTC), BackupStarted(synced).UTC())
-	assert.Equal(t, time.Date(2026, 11, 2, 10, 43, 0, 0, time.UTC), backupRunFrom(synced).Started)
-	assert.Equal(t, time.Date(2026, 11, 2, 11, 0, 0, 0, time.UTC), BackupStarted(pending).UTC(), "a backup that has not started yet")
-}
-
-func TestReadBackupsViaAPIWithoutVelero(t *testing.T) {
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{veleroBackupGVR: "BackupList", veleroScheduleGVR: "ScheduleList"})
-	dyn.PrependReactor("list", "backups", func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, apierrors.NewNotFound(veleroBackupGVR.GroupResource(), "")
-	})
-
-	state, err := ReadBackupsViaAPI(context.Background(), dyn)
-
-	require.NoError(t, err)
-	assert.False(t, state.Configured)
-}
-
 func TestCheckBackupsWarnsAboutAScheduleWithoutTheShareManagerExclusion(t *testing.T) {
 	ran := backupNow.Add(-9 * time.Hour)
 	unscoped := dailySchedule(ran)
@@ -287,37 +226,4 @@ func TestFetchOverSSHReportsAFailedStorageLocationRead(t *testing.T) {
 	snap := FetchOverSSH(r)
 
 	assert.Contains(t, snap.Missing, PartBackups)
-}
-
-func TestReadBackupsViaAPIReadsTheStorageMode(t *testing.T) {
-	location := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "velero.io/v1", "kind": "BackupStorageLocation",
-		"metadata": map[string]any{"name": "default", "namespace": "velero"},
-		"spec":     map[string]any{"accessMode": "ReadOnly"},
-	}}
-	schedule := &unstructured.Unstructured{Object: map[string]any{
-		"apiVersion": "velero.io/v1", "kind": "Schedule",
-		"metadata": map[string]any{"name": "user-all", "namespace": "velero"},
-		"spec":     map[string]any{"schedule": "0 4 * * *", "template": map[string]any{}},
-	}}
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{veleroBackupGVR: "BackupList", veleroScheduleGVR: "ScheduleList", backuplocation.GVR: "BackupStorageLocationList"}, location, schedule)
-
-	state, err := ReadBackupsViaAPI(context.Background(), dyn)
-
-	require.NoError(t, err)
-	assert.True(t, state.ReadOnly)
-	require.Len(t, state.Schedules, 1)
-	assert.True(t, state.Schedules[0].LacksShareManagerExclusion)
-}
-
-func TestReadBackupsViaAPIWithoutAStorageLocation(t *testing.T) {
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{veleroBackupGVR: "BackupList", veleroScheduleGVR: "ScheduleList", backuplocation.GVR: "BackupStorageLocationList"})
-
-	state, err := ReadBackupsViaAPI(context.Background(), dyn)
-
-	require.NoError(t, err)
-	assert.True(t, state.Configured)
-	assert.False(t, state.ReadOnly)
 }

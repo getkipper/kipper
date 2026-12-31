@@ -21,11 +21,11 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/getkipper/kipper/controller/pkg/backuphealth"
 	"github.com/getkipper/kipper/controller/pkg/backupscope"
 	"github.com/getkipper/kipper/controller/pkg/platform"
 	"github.com/getkipper/kipper/kip/internal/backuplocation"
 	"github.com/getkipper/kipper/kip/internal/config"
-	"github.com/getkipper/kipper/kip/internal/doctor"
 	"github.com/getkipper/kipper/kip/internal/installer"
 	"github.com/getkipper/kipper/kip/internal/service"
 	"github.com/getkipper/kipper/kip/internal/velerolabel"
@@ -275,7 +275,7 @@ func runBackupList(cmd *cobra.Command, args []string) error {
 
 		namespaces := backupNamespaces(b)
 
-		created := doctor.BackupStarted(b).Format("2006-01-02 15:04")
+		created := backuphealth.Started(b).Format("2006-01-02 15:04")
 
 		dumps := "unknown"
 		if pvbErr == nil {

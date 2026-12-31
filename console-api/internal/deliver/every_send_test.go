@@ -11,13 +11,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Check known outbound sends for a nearby delivery wrapper. This textual
-// guard catches direct calls but cannot prove nesting or recognize transports
-// passed as function values; add new transport names to the pattern.
+// TestEveryOutboundSendGoesThroughThePrimitive checks for nearby delivery
+// wrappers. The pattern catches direct calls but cannot prove nesting or
+// identify transports passed as values. Add new transport names to the pattern.
 func TestEveryOutboundSendGoesThroughThePrimitive(t *testing.T) {
-	// Where a send is defined or handed to something else to perform, rather
-	// than performed here. Keyed by function as well as file, so a different
-	// function in the same file is not excused along with it.
+	// Limit exceptions to specific functions that define or delegate a send
+	// so other calls in the same file remain covered.
 	definitions := map[string]map[string]bool{
 		filepath.Join("mail", "mail.go"):               {"Send": true},
 		filepath.Join("handlers", "slack.go"):          {"SendSlackAlert": true},
@@ -27,9 +26,9 @@ func TestEveryOutboundSendGoesThroughThePrimitive(t *testing.T) {
 
 	sends := regexp.MustCompile(`\b(mail\.Send|SendSlackAlert)\(`)
 
-	// The primitive, or one of the two thin helpers whose only job is to call
-	// it. Those two are checked below, so recognising them here is not a hole.
-	wrappers := regexp.MustCompile(`(deliver\.Bounded|\.bounded|\.perSend)\(`)
+	// The companion test verifies that each accepted wrapper leads to
+	// Bounded.
+	wrappers := regexp.MustCompile(`(deliver\.Bounded|deliver\.Retry|\.attempt|\.perSend)\(`)
 
 	root := filepath.Join("..", "..")
 	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
@@ -43,10 +42,9 @@ func TestEveryOutboundSendGoesThroughThePrimitive(t *testing.T) {
 		body, readErr := os.ReadFile(path) //nolint:gosec // walking this module's own source
 		require.NoError(t, readErr)
 
-		// Per call site, not per file. Checking only that the file mentions
-		// Bounded somewhere lets a second, unwrapped send hide beside a wrapped
-		// one — and excluding a whole file because it also defines a transport
-		// hid exactly that.
+		// A file can contain both wrapped and unwrapped sends. A
+		// file-wide exemption previously hid an unwrapped send beside a
+		// transport definition.
 		for _, line := range enclosingLines(string(body), sends) {
 			if wrappers.MatchString(line.enclosing) {
 				continue
@@ -73,9 +71,8 @@ type sendSite struct {
 	enclosing string
 }
 
-// enclosingLines finds each send and returns it with the function it is in and
-// the six lines above it, which is as far as a wrapping call can sit and still
-// be the one wrapping it.
+// enclosingLines associates each matching line with its function and up to six
+// preceding lines to look for a nearby wrapper.
 func enclosingLines(body string, sends *regexp.Regexp) []sendSite {
 	lines := strings.Split(body, "\n")
 	fnAt := regexp.MustCompile(`^func (?:\([^)]*\) )?(\w+)`)
@@ -103,20 +100,20 @@ func enclosingLines(body string, sends *regexp.Regexp) []sendSite {
 	return sites
 }
 
-// The two helpers the check above accepts in place of the primitive exist only
-// to call it. If one ever stops, the check would be accepting a send that gets
-// none of what it promises.
+// TestTheAcceptedWrappersCallThePrimitive checks each link to Bounded so a
+// wrapper cannot silently lose its deadline and panic recovery.
 func TestTheAcceptedWrappersCallThePrimitive(t *testing.T) {
-	for _, w := range []struct{ file, fn string }{
-		{filepath.Join("..", "..", "handlers", "alert_delivery.go"), "bounded"},
-		{filepath.Join("..", "..", "security", "security.go"), "perSend"},
+	for _, w := range []struct{ file, fn, calls string }{
+		{"retry.go", "Retry", "Bounded("},
+		{filepath.Join("..", "..", "handlers", "alert_delivery.go"), "attempt", "deliver.Retry("},
+		{filepath.Join("..", "..", "security", "security.go"), "perSend", "deliver.Bounded("},
 	} {
 		body, err := os.ReadFile(w.file) //nolint:gosec // this module's own source
 		require.NoError(t, err)
 
-		fn := regexp.MustCompile(`(?s)func \([^)]*\) ` + w.fn + `\(.*?\n\}`).FindString(string(body))
+		fn := regexp.MustCompile(`(?s)func (?:\([^)]*\) )?` + w.fn + `\(.*?\n\}`).FindString(string(body))
 		require.NotEmpty(t, fn, "%s no longer defines %s; the send check accepts a wrapper that is gone", w.file, w.fn)
-		assert.Contains(t, fn, "deliver.Bounded(",
+		assert.Contains(t, fn, w.calls,
 			"%s stopped calling the primitive, so every send it wraps quietly lost its deadline", w.fn)
 	}
 }

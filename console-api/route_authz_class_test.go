@@ -370,6 +370,7 @@ var routeAuthz = map[string]authzDeclaration{
 	"POST /api/v1/settings/git-credentials/{name}/reveal":            {class: classGlobalRole},
 	"POST /api/v1/settings/registries":                               {class: classGlobalRole},
 	"POST /api/v1/settings/registries/{name}/reveal":                 {class: classGlobalRole},
+	"POST /api/v1/settings/slack/test":                               {class: classGlobalRole},
 	"POST /api/v1/settings/smtp/test":                                {class: classGlobalRole},
 	"POST /api/v1/shares/rotate-key":                                 {class: classGlobalRole},
 	"POST /api/v1/storage/{service}/buckets":                         {class: classProjectCapability, capability: "storage.write", scope: scopeNamespace},

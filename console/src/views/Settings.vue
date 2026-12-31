@@ -19,8 +19,8 @@ const revealTarget = ref<RevealTarget | null>(null)
 import { useToast } from '@/composables/useToast'
 import { getAISettings, updateAISettings } from '@/api/ai-settings'
 import { getMode, updateMode, getResourceLog, type ResourceLogEntry } from '@/api/mode'
-import { getSlackSettings, updateSlackSettings } from '@/api/slack'
-import { getAlertDelivery } from '@/api/alertDelivery'
+import { getSlackSettings, testSlackSettings, updateSlackSettings } from '@/api/slack'
+import { getAlertDelivery, type DeliveryFailure } from '@/api/alertDelivery'
 import { getSmtpSettings, updateSmtpSettings, testSmtpSettings } from '@/api/smtp'
 import { getAppearance, updateAppearance } from '@/api/appearance'
 import {
@@ -75,25 +75,30 @@ async function loadResourceLog() {
 
 const recentLog = computed(() => resourceLog.value.slice(-10).reverse())
 
-// Whether alerts have any way out of the cluster. Shown next to the Slack
-// panel because that is where an operator fixes it.
+// Show delivery problems beside the Slack settings so admins can fix the
+// webhook here.
 const alertsGoNowhere = ref(false)
 const alertsNowhereReason = ref<'no_channel' | 'no_recipients' | undefined>(undefined)
+const alertDeliveryFailure = ref<DeliveryFailure | undefined>(undefined)
 
 async function loadAlertDelivery() {
   try {
     const delivery = await getAlertDelivery()
     alertsGoNowhere.value = delivery.going_nowhere
     alertsNowhereReason.value = delivery.reason
+    alertDeliveryFailure.value = delivery.last_failure
   } catch {
-    // A failed check must not claim the cluster is silent when it may not be.
+    // A failed lookup leaves the delivery status
+    // unknown.
     alertsGoNowhere.value = false
     alertsNowhereReason.value = undefined
+    alertDeliveryFailure.value = undefined
   }
 }
 
 // Slack settings
 const slackWebhookUrl = ref('')
+const savedSlackWebhookUrl = ref('')
 const slackSaving = ref(false)
 const showSlackUrl = ref(false)
 const slackTesting = ref(false)
@@ -105,6 +110,7 @@ async function loadSlackSettings() {
   } catch {
     slackWebhookUrl.value = ''
   }
+  savedSlackWebhookUrl.value = slackWebhookUrl.value
 }
 
 async function handleSlackSave() {
@@ -112,6 +118,7 @@ async function handleSlackSave() {
   try {
     const resp = await updateSlackSettings(slackWebhookUrl.value)
     slackWebhookUrl.value = resp.webhook_url
+    savedSlackWebhookUrl.value = resp.webhook_url
     showSlackUrl.value = false
     toast.success('Slack webhook saved')
     loadAlertDelivery()
@@ -125,10 +132,12 @@ async function handleSlackSave() {
 async function handleSlackTest() {
   slackTesting.value = true
   try {
-    await updateSlackSettings(slackWebhookUrl.value)
-    toast.success('Test alert sent to Slack')
-  } catch {
-    toast.error('Failed to send test alert')
+    await testSlackSettings()
+    toast.success('Test message sent to Slack')
+    loadAlertDelivery()
+  } catch (e) {
+    const detail = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+    toast.error(detail ? `Slack test failed: ${detail}` : 'Slack test failed')
   } finally {
     slackTesting.value = false
   }
@@ -686,7 +695,7 @@ onMounted(async () => {
           <Bell class="h-5 w-5 text-kipper-500" :stroke-width="1.75" />
           <div>
             <h2 class="text-sm font-semibold text-slate-900 dark:text-slate-50">Slack Notifications</h2>
-            <p class="text-xs text-slate-500 dark:text-slate-400">Where alerts go when something breaks: a crash-looping service, an OOM kill, a stuck pod, a resource change made for you</p>
+            <p class="text-xs text-slate-500 dark:text-slate-400">Get Slack alerts for services in a crash loop, OOM kills, stuck pods, and automatic resource changes.</p>
           </div>
         </div>
 
@@ -696,12 +705,26 @@ onMounted(async () => {
         >
           <p class="text-sm font-medium text-amber-900 dark:text-amber-200">Alerts are not leaving this cluster</p>
           <p v-if="alertsNowhereReason === 'no_recipients'" class="mt-1 text-xs text-amber-800 dark:text-amber-300">
-            An SMTP server is configured, but no cluster admin has an email address, so there is nobody to send
-            to. Give an admin an address under Team access, or add a Slack webhook below.
+            SMTP is configured, but no cluster admin has an email address to receive alerts.
+            Add an admin’s email address under Team access or add a Slack webhook below.
           </p>
           <p v-else class="mt-1 text-xs text-amber-800 dark:text-amber-300">
-            They are recorded in the bell above and nowhere else, so nobody is told when a service starts failing.
-            Add a Slack webhook below, or configure SMTP under Email, and Kipper will use whichever is set.
+            Alerts appear only under the bell above, so nobody gets a notification when a service starts failing.
+            Add a Slack webhook below or configure SMTP under Email. Kipper uses Slack first if both are set.
+          </p>
+        </div>
+
+        <div
+          v-if="alertDeliveryFailure"
+          data-testid="alert-delivery-failure"
+          class="border-b border-amber-200 bg-amber-50 px-6 py-4 dark:border-amber-900/50 dark:bg-amber-950/30"
+        >
+          <p class="text-sm font-medium text-amber-900 dark:text-amber-200">
+            The last alert could not be {{ alertDeliveryFailure.channel === 'slack' ? 'posted to Slack' : 'emailed' }}
+          </p>
+          <p class="mt-1 text-xs text-amber-800 dark:text-amber-300">
+            {{ new Date(alertDeliveryFailure.time).toLocaleString() }}: {{ alertDeliveryFailure.reason }}.
+            <template v-if="alertDeliveryFailure.emailed">It was emailed to the cluster admins instead.</template>
           </p>
         </div>
 
@@ -732,7 +755,8 @@ onMounted(async () => {
             <SaveButton :saving="slackSaving" @click="handleSlackSave" />
             <button
               @click="handleSlackTest"
-              :disabled="slackTesting || !slackWebhookUrl"
+              :disabled="slackTesting || !savedSlackWebhookUrl || slackWebhookUrl !== savedSlackWebhookUrl"
+              :title="slackWebhookUrl !== savedSlackWebhookUrl ? 'Save the webhook before sending a test' : undefined"
               class="rounded-lg border border-slate-300 px-4 py-2 text-sm font-medium text-slate-600 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-600 dark:text-slate-400 dark:hover:bg-slate-800"
             >
               {{ slackTesting ? 'Sending...' : 'Send test' }}

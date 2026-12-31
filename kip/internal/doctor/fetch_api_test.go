@@ -13,6 +13,8 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
+
+	"github.com/getkipper/kipper/controller/pkg/backuphealth"
 )
 
 func unstructuredObject(apiVersion, kind, ns, name string, spec map[string]any) *unstructured.Unstructured {
@@ -31,8 +33,8 @@ func apiClients(t *testing.T) (*k8sfake.Clientset, *dynamicfake.FakeDynamicClien
 		{Group: "traefik.io", Version: "v1alpha1", Resource: "tlsstores"}:         "TLSStoreList",
 		{Group: "kipper.run", Version: "v1alpha1", Resource: "clusteridentities"}: "ClusterIdentityList",
 		{Group: "kipper.run", Version: "v1alpha1", Resource: "platformconfigs"}:   "PlatformConfigList",
-		veleroBackupGVR:   "BackupList",
-		veleroScheduleGVR: "ScheduleList",
+		backuphealth.BackupGVR:   "BackupList",
+		backuphealth.ScheduleGVR: "ScheduleList",
 	},
 		unstructuredObject("traefik.io/v1alpha1", "TLSStore", "kipper-system", "default",
 			map[string]any{"defaultCertificate": map[string]any{"secretName": "kipper-hop-cert"}}), //nolint:gosec // a Kubernetes field name, not a credential

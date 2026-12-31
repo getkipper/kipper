@@ -13,7 +13,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/kubernetes"
 
+	"github.com/getkipper/kipper/controller/pkg/backuphealth"
 	"github.com/getkipper/kipper/controller/pkg/platform"
 	"github.com/getkipper/kipper/kip/internal/alerts"
 	"github.com/getkipper/kipper/kip/internal/config"
@@ -104,7 +106,7 @@ func runStatus(cmd *cobra.Command, args []string) error {
 		reportLocalVolumes(ctx, os.Stdout, client.Clientset(), client.Dynamic(), time.Now())
 	}
 	reportAlertDelivery(ctx, client)
-	state, err := doctor.ReadBackupsViaAPI(ctx, client.Dynamic())
+	state, err := backuphealth.Read(ctx, client.Dynamic())
 	writeBackupHealth(os.Stdout, state, err, time.Now())
 	reportCrashLoopingServices(ctx, client)
 	reportPlaintextPostgres(ctx, client)
@@ -145,29 +147,24 @@ func writeBackupHealth(out io.Writer, state doctor.BackupState, readErr error, n
 	say(out, "  Backups:\n    %s  %s\n\n", doctorMarks[r.Status], message)
 }
 
-// reportAlertDelivery says how an alert leaves this cluster, and says it loudly
-// when the answer is that it does not.
-//
-// An alert stored in the console bell and nowhere else is only seen by somebody
-// who was already looking. The incident behind this fired hourly for three and a
-// half days into a bell nobody had open.
+// reportAlertDelivery warns when alerts appear only in the console. In one
+// incident, hourly alerts went unnoticed for three and a half days because
+// nobody checked the bell.
 func reportAlertDelivery(ctx context.Context, client *k8s.Client) {
 	fmt.Printf("  Alerts:\n")
 
 	route, err := alerts.Lookup(ctx, client.Clientset())
 	if err != nil {
-		// Not every operator can read kipper-system. Saying alerts go nowhere
-		// on the strength of a refused read would be a false alarm about the
-		// one thing this section exists to report.
+		// A permissions error reading kipper-system leaves the route
+		// unknown. Reporting a missing channel would raise a false
+		// alarm.
 		fmt.Printf("    ⚠  not checked (%v)\n\n", err)
 		return
 	}
 
 	switch route {
-	case alerts.Slack:
-		fmt.Printf("    ✔  delivered to Slack\n\n")
-	case alerts.Email:
-		fmt.Printf("    ✔  emailed to the cluster admins\n\n")
+	case alerts.Slack, alerts.Email:
+		printDeliveryState(ctx, os.Stdout, client.Clientset(), route)
 	default:
 		fmt.Printf("    ⚠  not leaving this cluster\n")
 		if alerts.NowhereReason(ctx, client.Clientset()) == alerts.NoRecipients {
@@ -179,6 +176,26 @@ func reportAlertDelivery(ctx context.Context, client *k8s.Client) {
 		fmt.Printf("       Alerts are stored in the console bell and delivered nowhere. Add a\n")
 		fmt.Printf("       Slack webhook or SMTP server under Settings in the console.\n\n")
 	}
+}
+
+// printDeliveryState shows the configured channel and any recorded failure for
+// that channel.
+func printDeliveryState(ctx context.Context, out io.Writer, client kubernetes.Interface, route alerts.Route) {
+	working, name := "delivered to Slack", "Slack"
+	if route == alerts.Email {
+		working, name = "emailed to the cluster admins", "the cluster admins"
+	}
+	failure := alerts.LastFailure(ctx, client, route)
+	if failure == nil {
+		_, _ = fmt.Fprintf(out, "    ✔  %s\n\n", working)
+		return
+	}
+	_, _ = fmt.Fprintf(out, "    ⚠  the last delivery to %s failed at %s\n", name, failure.Time)
+	_, _ = fmt.Fprintf(out, "       %s\n", failure.Reason)
+	if failure.Emailed {
+		_, _ = fmt.Fprintf(out, "       The alert was emailed to the cluster admins instead.\n")
+	}
+	_, _ = fmt.Fprintln(out)
 }
 
 // reportCrashLoopingServices names every service on the cluster whose container

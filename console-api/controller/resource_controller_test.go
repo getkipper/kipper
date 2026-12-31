@@ -2488,6 +2488,7 @@ func TestTickReportsNodeMemoryPressureInExpertMode(t *testing.T) {
 	alerts := storedAlerts(t, client)
 	require.Len(t, alerts, 1)
 	assert.Contains(t, alerts[0].Action, "node memory pressure")
+	assert.Equal(t, handlers.NodeAlertNamespace, alerts[0].Namespace)
 	assert.Equal(t, "critical", alerts[0].Severity)
 	assert.Contains(t, alerts[0].Reason, "node memory at 95% on small-node")
 

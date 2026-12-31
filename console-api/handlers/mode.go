@@ -158,7 +158,7 @@ func (m *Mode) GetResourceLog(w http.ResponseWriter, r *http.Request) {
 	// Only surface entries in projects the caller belongs to.
 	kept := make([]ResourceLogEntry, 0, len(entries))
 	for _, e := range entries {
-		if canAccessNamespace(r, e.Namespace) {
+		if canAccessNamespace(r, scopeOf(e.Namespace, e.App, e.Action)) {
 			kept = append(kept, e)
 		}
 	}

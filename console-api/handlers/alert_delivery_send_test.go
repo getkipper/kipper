@@ -131,7 +131,7 @@ func TestAlertEmailEscapesWhatTheWorkloadWrote(t *testing.T) {
 		Action:    "ReadOnlyFilesystem",
 		Severity:  "critical",
 		Reason:    `disk error: <a href="https://evil.example.com">click here</a> & <img src=x>`,
-	})
+	}, noWebhookNote)
 
 	if strings.Contains(body, "<a href=") || strings.Contains(body, "<img") {
 		t.Errorf("the workload's markup reached the mail body unescaped:\n%s", body)
@@ -151,7 +151,7 @@ func TestAlertEmailEscapesEveryField(t *testing.T) {
 		App:       "<app>",
 		Action:    "<action>",
 		Reason:    "<reason>",
-	})
+	}, noWebhookNote)
 
 	for _, raw := range []string{"<time>", "<ns>", "<app>", "<action>", "<reason>"} {
 		if strings.Contains(body, raw) {

@@ -141,6 +141,7 @@ func main() {
 	// Start the autonomous resource management controller. It runs in one
 	// console-api pod at a time; the pod name is the hostname.
 	resCtrl := controller.NewResourceController(clientset, crClient)
+	resCtrl.WatchBackups(dynClient)
 	podName := consoleAPIPodName()
 	go resCtrl.RunAsLeader(context.Background(), podName)
 
@@ -970,6 +971,7 @@ func buildRouter(ctx context.Context, clientset kubernetes.Interface, dynClient 
 			r.Get("/settings/ai/bundle-status", aiBundleStatusHandler.Get)
 			r.Get("/settings/slack", slackHandler.Get)
 			r.Put("/settings/slack", slackHandler.Update)
+			r.Post("/settings/slack/test", slackHandler.Test)
 			r.Get("/settings/alert-delivery", alertDeliveryHandler.Get)
 			r.Get("/settings/smtp", smtpHandler.Get)
 			r.Put("/settings/smtp", smtpHandler.Update)

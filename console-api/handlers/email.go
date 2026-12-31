@@ -14,16 +14,22 @@ type EmailService struct {
 	Client kubernetes.Interface
 }
 
-// Send delivers an email using the cluster's SMTP configuration.
+// Send reads the cluster's SMTP settings for each message. It returns an error
+// if the settings are missing, malformed or unreadable, or if the SMTP exchange
+// fails.
 func (e *EmailService) Send(ctx context.Context, to, subject, htmlBody string) error {
-	cfg := loadSMTPConfig(ctx, e.Client)
+	cfg, err := readSMTPConfig(ctx, e.Client)
+	if err != nil {
+		return err
+	}
 	if cfg == nil || cfg.Host == "" {
 		return fmt.Errorf("SMTP not configured")
 	}
 	return mail.Send(ctx, mailConfig(cfg), to, subject, htmlBody)
 }
 
-// Configured returns true if SMTP settings have been saved.
+// Configured reports whether the stored SMTP settings contain a readable,
+// nonempty host.
 func (e *EmailService) Configured(ctx context.Context) bool {
 	cfg := loadSMTPConfig(ctx, e.Client)
 	return cfg != nil && cfg.Host != ""

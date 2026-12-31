@@ -160,7 +160,7 @@ func nodePressureEntry(now time.Time, node string, pct float64, severity string,
 	return ResourceLogEntry{
 		Time:      now.UTC().Format(time.RFC3339),
 		App:       "cluster",
-		Namespace: "system",
+		Namespace: handlers.NodeAlertNamespace,
 		Action:    "node memory pressure",
 		From:      fmt.Sprintf("%.0f%%", pct),
 		To:        fmt.Sprintf("%.0f%%", pct),

@@ -30,6 +30,8 @@ kip backup schedules
   velero-weekly-system      0 4 * * 0       Enabled      2026-03-15T04:00:00Z
 ```
 
+Kipper raises an [alert](/en/alerts#backups) when a backup fails or a schedule stops running.
+
 ## Manual backups
 
 ### Back up everything (user namespaces)

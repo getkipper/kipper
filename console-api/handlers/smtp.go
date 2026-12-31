@@ -29,16 +29,12 @@ const (
 
 // SMTP provides handlers for SMTP email configuration.
 type SMTP struct {
-	Client kubernetes.Interface
-	// Security records configuration changes: repointing SMTP is the first
-	// move of an attacker silencing migration alerts, so the change itself
-	// alerts — including to the previous destination.
+	Client   kubernetes.Interface
 	Security *security.Notifier
 }
 
-// notifyConfigChange emits the security event for a notification-channel
-// change and warns the previous destination directly, so the party losing
-// alerts hears that it lost them.
+// notifyConfigChange emits a security event and warns admins through the
+// previous SMTP server. Redirecting email can hide migration alerts.
 func (s *SMTP) notifyConfigChange(ctx context.Context, r *http.Request, old *smtpConfig, updated smtpConfig) {
 	if s.Security == nil {
 		return
@@ -61,8 +57,7 @@ func (s *SMTP) notifyConfigChange(ctx context.Context, r *http.Request, old *smt
 		},
 	})
 
-	// The previous server/recipients only hear about the change through the
-	// old configuration, so this delivery cannot use the new one.
+	// The saved settings may point to a different server.
 	if old == nil || old.Host == "" || s.Security.Console.Admins == nil {
 		return
 	}
@@ -72,14 +67,12 @@ func (s *SMTP) notifyConfigChange(ctx context.Context, r *http.Request, old *smt
 			"Alert emails now go through %s. If this change is unexpected, treat the cluster as compromised.</p>",
 		html.EscapeString(user), html.EscapeString(updated.Host))
 	go func() {
-		// One budget per address, through the same primitive as every other
-		// outbound send. Shared, the first relay to stall spends it and the
-		// remaining admins never hear about a change to the very destination
-		// their alerts were going to.
+		// Each admin needs a separate deadline so a stalled relay
+		// cannot block all remaining notices about the change.
 		for _, admin := range s.Security.Console.Admins() {
-			deliver.Bounded(ctx, 0, "SMTP-change notice to "+admin, func(ctx context.Context) {
+			deliver.Bounded(ctx, 0, "SMTP-change notice", func(ctx context.Context) {
 				if err := mail.Send(ctx, oldCfg, admin, "[Kipper security] SMTP settings changed", body); err != nil {
-					log.Printf("security: previous-destination email to %s failed: %v", admin, err)
+					log.Printf("security: email through the previous SMTP server failed: %s", mail.LogText(err))
 				}
 			})
 		}
@@ -127,12 +120,12 @@ func (s *SMTP) Update(w http.ResponseWriter, r *http.Request) {
 	// destination can still be reached on, so capture it before the write.
 	previous := loadSMTPConfig(ctx, s.Client)
 
-	// If the password is masked, preserve the existing one
+	// The console sends the mask back when the password is unchanged.
 	if strings.Contains(req.Password, "***") && previous != nil {
 		req.Password = previous.Password
 	}
 
-	data, _ := json.Marshal(req) //nolint:gosec // serialising SMTP config to a k8s Secret is the intended sink for the password
+	data, _ := json.Marshal(req) //nolint:gosec // The Kubernetes Secret stores the SMTP password.
 
 	secret, err := s.Client.CoreV1().Secrets(smtpSecretNamespace).Get(ctx, smtpSecretName, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
@@ -145,7 +138,7 @@ func (s *SMTP) Update(w http.ResponseWriter, r *http.Request) {
 			Data: map[string][]byte{"config": data},
 		}
 		if _, err := s.Client.CoreV1().Secrets(smtpSecretNamespace).Create(ctx, secret, metav1.CreateOptions{}); err != nil {
-			respondError(w, http.StatusInternalServerError, "failed to create smtp secret")
+			respondError(w, http.StatusInternalServerError, "failed to create the SMTP secret")
 			return
 		}
 		s.notifyConfigChange(ctx, r, previous, req)
@@ -154,7 +147,7 @@ func (s *SMTP) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to read smtp secret")
+		respondError(w, http.StatusInternalServerError, "failed to read the SMTP secret")
 		return
 	}
 
@@ -164,10 +157,13 @@ func (s *SMTP) Update(w http.ResponseWriter, r *http.Request) {
 	secret.Data["config"] = data
 
 	if _, err := s.Client.CoreV1().Secrets(smtpSecretNamespace).Update(ctx, secret, metav1.UpdateOptions{}); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to update smtp secret")
+		respondError(w, http.StatusInternalServerError, "failed to update the SMTP secret")
 		return
 	}
 
+	if previous == nil || *previous != req {
+		recordDelivery(ctx, s.Client, DeliveryEmail, nil)
+	}
 	s.notifyConfigChange(ctx, r, previous, req)
 	req.Password = maskPassword(req.Password)
 	respondJSON(w, http.StatusOK, req)
@@ -203,23 +199,35 @@ func (s *SMTP) Test(w http.ResponseWriter, r *http.Request) {
 	emailSvc := &EmailService{Client: s.Client}
 	err := emailSvc.Send(ctx, to, "Kipper SMTP test", "<h2>SMTP configuration is working</h2><p>This test email was sent from your Kipper cluster.</p>")
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, err.Error())
+		respondError(w, http.StatusInternalServerError, mail.LogText(err))
 		return
 	}
 
 	respondJSON(w, http.StatusOK, map[string]string{"status": "sent", "to": to})
 }
 
+// loadSMTPConfig returns the stored settings, or nil when there are none or they
+// cannot be read.
 func loadSMTPConfig(ctx context.Context, client kubernetes.Interface) *smtpConfig {
+	cfg, _ := readSMTPConfig(ctx, client)
+	return cfg
+}
+
+// readSMTPConfig treats missing or malformed settings as unconfigured. Other
+// read errors may be transient and are returned for retry.
+func readSMTPConfig(ctx context.Context, client kubernetes.Interface) (*smtpConfig, error) {
 	secret, err := client.CoreV1().Secrets(smtpSecretNamespace).Get(ctx, smtpSecretName, metav1.GetOptions{})
+	if errors.IsNotFound(err) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("reading the SMTP settings: %w", err)
 	}
 	var cfg smtpConfig
-	if err := json.Unmarshal(secret.Data["config"], &cfg); err != nil {
-		return nil
+	if json.Unmarshal(secret.Data["config"], &cfg) != nil {
+		return nil, nil //nolint:nilerr // malformed settings are "not configured"
 	}
-	return &cfg
+	return &cfg, nil
 }
 
 func maskPassword(pw string) string {

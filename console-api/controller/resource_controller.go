@@ -13,6 +13,7 @@ import (
 	"github.com/getkipper/kipper/controller/pkg/stranded"
 
 	"github.com/getkipper/kipper/console-api/handlers"
+	"github.com/getkipper/kipper/controller/pkg/backuphealth"
 	"github.com/getkipper/kipper/controller/pkg/rollout"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -94,12 +95,15 @@ const (
 	// Alert cooldowns keep a persistent failure from re-firing every tick.
 	nodeAlertCooldown    = 30 * time.Minute
 	rolloutAlertCooldown = 30 * time.Minute
-	jobAlertCooldown     = 6 * time.Hour
 
-	// alertStateTTL bounds how long a cooldown/dedup entry is kept. Anything
-	// older is for a resource that has almost certainly been deleted or long
-	// recovered, so pruning it caps map growth; a live problem re-adds its
-	// key on the next tick.
+	nodeDownAction     = "node NotReady"
+	rolloutStuckAction = "rollout stuck"
+	jobFailedAction    = "job failed"
+	resolvedSuffix     = " resolved"
+
+	// alertStateTTL limits the age of inactive cooldown entries and
+	// restored node and rollout alerts. Active problems can refresh their
+	// entries on the next tick.
 	alertStateTTL = 24 * time.Hour
 )
 
@@ -150,9 +154,10 @@ type ResourceController struct {
 	// stopped, and lastStop the stop stamp last seen on each Deployment.
 	stoppedApps      map[string]bool
 	lastStop         map[string]string
-	oomHandledAt     map[string]time.Time    // namespace/app/container → finish time of the last OOM acted on
-	rolloutAlerted   map[string]time.Time    // namespace/name → last stuck-rollout alert time
-	jobFailAlerted   map[string]time.Time    // job UID → last failed-job alert time
+	oomHandledAt     map[string]time.Time // namespace/app/container → finish time of the last OOM acted on
+	rolloutAlerted   map[string]time.Time // Progress resets the cooldown for each namespace/name pair.
+	rolloutOpen      map[string]time.Time // Keep the alert time until completion so progress alone cannot trigger an all-clear.
+	jobFailAlerted   map[string]time.Time
 	nodeReadyAlerted map[string]time.Time    // node name → last NotReady alert time
 	quotaBlockAlert  map[string]time.Time    // namespace/app → last quota-blocked-increase alert time
 	updateFailAlert  map[string]time.Time    // namespace/app → last failed-workload-update alert time
@@ -162,10 +167,23 @@ type ResourceController struct {
 	notReadyAlerted  map[string]string       // namespace/name/uid of an App → AutoscalingReady reason already alerted
 	dumpFaultAlerted map[string]time.Time    // Maps Service namespace/name/UID to the reported DumpVolumeReady=False transition time.
 	dumpFaultSeen    map[string]dumpFaultSighting
-	mu               sync.Mutex
-	leader           leader.Worker
-	oomCapBytes      int64
-	nodePressure     map[string]*nodePressure
+
+	// readBackups reads Velero's backups. Nil leaves backups unchecked.
+	readBackups         func(ctx context.Context) (backuphealth.State, error)
+	backupsCheckedAt    time.Time
+	backupAlerted       map[string]backupAlert
+	manualBackupAlerted map[string]time.Time
+
+	// Restore alerts once per leadership term. When the store is full, use
+	// its oldest timestamp as a cutoff and assume earlier job and backup
+	// failures were already reported.
+	alertedRestored bool
+	evictedBefore   time.Time
+
+	mu           sync.Mutex
+	leader       leader.Worker
+	oomCapBytes  int64
+	nodePressure map[string]*nodePressure
 }
 
 // NewResourceController creates a controller that manages resources automatically.
@@ -179,6 +197,7 @@ func NewResourceController(client kubernetes.Interface, crClient crclient.Client
 		crashLoopEpisode: make(map[string]episode),
 		oomHandledAt:     make(map[string]time.Time),
 		rolloutAlerted:   make(map[string]time.Time),
+		rolloutOpen:      make(map[string]time.Time),
 		jobFailAlerted:   make(map[string]time.Time),
 		nodeReadyAlerted: make(map[string]time.Time),
 		quotaBlockAlert:  make(map[string]time.Time),
@@ -190,12 +209,15 @@ func NewResourceController(client kubernetes.Interface, crClient crclient.Client
 		notReadyAlerted:  make(map[string]string),
 		dumpFaultAlerted: make(map[string]time.Time),
 		dumpFaultSeen:    make(map[string]dumpFaultSighting),
+		backupAlerted:    make(map[string]backupAlert),
 		client:           client,
 		crClient:         crClient,
 		history:          make(map[workloadKey][]usageObservation),
 		historySize:      make(map[workloadKey]string),
 		reportedChanges:  make(map[workloadKey]map[string]bool),
 		skippedLogged:    make(map[string]bool),
+
+		manualBackupAlerted: make(map[string]time.Time),
 	}
 	rc.readPreviousLog = rc.readPreviousContainerLog
 	rc.listReplicas = rc.longhornReplicas
@@ -205,6 +227,7 @@ func NewResourceController(client kubernetes.Interface, crClient crclient.Client
 // Run starts the controller loop. It blocks until the context is canceled.
 func (rc *ResourceController) Run(ctx context.Context) {
 	log.Printf("resource controller started (interval: %s)", checkInterval)
+	rc.forgetAlerted()
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()
 
@@ -223,6 +246,7 @@ func (rc *ResourceController) tick(ctx context.Context) {
 	// Drop cooldown/dedup entries for resources that are long gone so the
 	// state maps stay bounded on a long-running controller.
 	rc.pruneAlertState()
+	restored := rc.restoreAlerted(ctx)
 
 	// List nodes once per tick and reuse the result for every node-based
 	// check below instead of listing them again in each.
@@ -242,10 +266,15 @@ func (rc *ResourceController) tick(ctx context.Context) {
 	rc.forgetStoppedApps(ctx, deployments)
 
 	batches := rc.checkPodProblems(ctx)
-	batches = append(batches, rc.checkNodeReady(ctx, nodes)...)
-	batches = append(batches, rc.checkFailedJobs(ctx)...)
-	if deployErr == nil {
+	if restored {
+		batches = append(batches, rc.checkNodeReady(ctx, nodes)...)
+		batches = append(batches, rc.checkFailedJobs(ctx)...)
+	}
+	if restored && deployErr == nil {
 		batches = append(batches, rc.checkStuckRollouts(deployments, rc.explainStuckRollout(ctx))...)
+	}
+	if restored {
+		batches = append(batches, rc.checkBackups(ctx, time.Now())...)
 	}
 	batches = append(batches, rc.checkAutoscaling(ctx)...)
 	batches = append(batches, rc.checkDumpVolumes(ctx, time.Now())...)
@@ -945,9 +974,9 @@ func (rc *ResourceController) commitMarks(marks []pendingMark) {
 	}
 }
 
-// pruneAlertState bounds alert, episode, and CPU-tracking maps by activity age.
-// Keep oomHandledAt: it stores event timestamps, and pruning it could reprocess
-// an old OOM still present in LastTerminationState.
+// pruneAlertState expires inactive alert, episode and CPU tracking entries.
+// Retain OOM timestamps to avoid reprocessing LastTerminationState. Node, job,
+// open rollout and backup checks remove their own stale entries.
 func (rc *ResourceController) pruneAlertState() {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
@@ -955,8 +984,7 @@ func (rc *ResourceController) pruneAlertState() {
 	cutoff := time.Now().Add(-alertStateTTL)
 	for _, m := range []map[string]time.Time{
 		rc.imagePullAlerted, rc.crashLoopAlerted,
-		rc.rolloutAlerted, rc.jobFailAlerted, rc.nodeReadyAlerted,
-		rc.quotaBlockAlert, rc.updateFailAlert, rc.proposedAt,
+		rc.rolloutAlerted, rc.quotaBlockAlert, rc.updateFailAlert, rc.proposedAt,
 	} {
 		for k, t := range m {
 			if t.Before(cutoff) {
@@ -2058,35 +2086,64 @@ func (rc *ResourceController) checkPodProblems(ctx context.Context) []alertBatch
 	return batches
 }
 
-// checkNodeReady prepares alerts for nodes that are not Ready or are fenced.
-// Committed cooldown marks limit repeat alerts, and recovery resets the mark
-// so the next outage alerts again. Service details are read after the cooldown
-// check, outside the lock.
+// checkNodeReady prepares cooldown-limited alerts for unready or fenced nodes.
+// Storing an all-clear resets the cooldown for the next outage. Service lookups
+// run outside the lock only for alerts that are due. An empty list may indicate
+// a failed read, so it leaves alert state intact.
 func (rc *ResourceController) checkNodeReady(ctx context.Context, nodes []corev1.Node) []alertBatch {
+	if len(nodes) == 0 {
+		return nil
+	}
 	now := time.Now()
+	nowStr := now.UTC().Format(time.RFC3339)
 	var due []*corev1.Node
+	var batches []alertBatch
+	present := make(map[string]bool, len(nodes))
 	rc.mu.Lock()
 	for i := range nodes {
 		node := &nodes[i]
-		if stranded.Ready(node) {
+		present[node.Name] = true
+		last, alerted := rc.nodeReadyAlerted[node.Name]
+		if alerted && node.CreationTimestamp.After(last) {
+			// The alert was about an earlier node with the same name.
 			delete(rc.nodeReadyAlerted, node.Name)
+			alerted = false
+		}
+		if stranded.Ready(node) {
+			if alerted {
+				batches = append(batches, alertBatch{
+					entry: ResourceLogEntry{
+						Time:      nowStr,
+						App:       "cluster",
+						Namespace: handlers.NodeAlertNamespace,
+						Action:    nodeDownAction + resolvedSuffix,
+						Reason:    fmt.Sprintf("node %q is Ready again", node.Name),
+						Severity:  "info",
+					},
+					marks: []pendingMark{{dst: rc.nodeReadyAlerted, key: node.Name, del: true}},
+				})
+			}
 			continue
 		}
-		if last, seen := rc.nodeReadyAlerted[node.Name]; seen && now.Sub(last) < nodeAlertCooldown {
+		if alerted && now.Sub(last) < nodeAlertCooldown {
 			continue
 		}
 		due = append(due, node)
 	}
+	for name := range rc.nodeReadyAlerted {
+		if !present[name] {
+			delete(rc.nodeReadyAlerted, name)
+		}
+	}
 	rc.mu.Unlock()
 
-	var batches []alertBatch
 	for _, node := range due {
 		batches = append(batches, alertBatch{
 			entry: ResourceLogEntry{
-				Time:      now.UTC().Format(time.RFC3339),
+				Time:      nowStr,
 				App:       "cluster",
-				Namespace: "system",
-				Action:    "node NotReady",
+				Namespace: handlers.NodeAlertNamespace,
+				Action:    nodeDownAction,
 				Reason:    rc.nodeDownReason(ctx, node),
 				Severity:  "critical",
 			},
@@ -2096,9 +2153,9 @@ func (rc *ResourceController) checkNodeReady(ctx context.Context, nodes []corev1
 	return batches
 }
 
-// checkFailedJobs alerts on Kipper-managed Jobs that ended in failure. This
-// covers app builds, one-off Jobs, and CronJob runs, since all of them are
-// batch Jobs. Each Job is alerted at most once per cooldown.
+// checkFailedJobs reports each failed Kipper-managed Job once, including app
+// builds, one-off Jobs and CronJob runs. After a restart, it treats failures
+// older than the oldest alert in a full store as already reported.
 func (rc *ResourceController) checkFailedJobs(ctx context.Context) []alertBatch {
 	jobs, err := rc.client.BatchV1().Jobs("").List(ctx, metav1.ListOptions{
 		LabelSelector: labels.KipperManagedSelector,
@@ -2107,20 +2164,13 @@ func (rc *ResourceController) checkFailedJobs(ctx context.Context) []alertBatch 
 		return nil
 	}
 
-	rc.mu.Lock()
-	defer rc.mu.Unlock()
-
 	now := time.Now()
-	var batches []alertBatch
+	present := make(map[string]bool, len(jobs.Items))
+	var due []alertEpisode
+	rc.mu.Lock()
 	for i := range jobs.Items {
 		job := &jobs.Items[i]
-		failed := false
-		for _, c := range job.Status.Conditions {
-			if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
-				failed = true
-				break
-			}
-		}
+		failedAt, failed := jobFailedAt(job)
 		if !failed {
 			continue
 		}
@@ -2128,60 +2178,121 @@ func (rc *ResourceController) checkFailedJobs(ctx context.Context) []alertBatch 
 		// recreated with the same name per commit, and keying on name would
 		// suppress the alert for a genuinely new failed run.
 		key := string(job.UID)
-		if last, seen := rc.jobFailAlerted[key]; seen && now.Sub(last) < jobAlertCooldown {
+		present[key] = true
+		if _, seen := rc.jobFailAlerted[key]; seen || failedAt.Before(rc.evictedBefore) {
 			continue
 		}
-		batches = append(batches, alertBatch{
+		due = append(due, alertEpisode{since: failedAt, batch: alertBatch{
 			entry: ResourceLogEntry{
 				Time:      now.UTC().Format(time.RFC3339),
 				App:       job.Labels["app"],
 				Namespace: job.Namespace,
-				Action:    "job failed",
+				Action:    jobFailedAction,
 				Reason:    fmt.Sprintf("job %q failed. Check its logs", job.Name),
 				Severity:  "warning",
 			},
 			marks: []pendingMark{{dst: rc.jobFailAlerted, key: key, at: now}},
+		}})
+	}
+	for key := range rc.jobFailAlerted {
+		if !present[key] {
+			delete(rc.jobFailAlerted, key)
+		}
+	}
+	rc.mu.Unlock()
+	return rc.unstoredEpisodes(ctx, due)
+}
+
+// jobFailedAt returns the transition time of a true JobFailed condition and
+// whether one exists.
+func jobFailedAt(job *batchv1.Job) (time.Time, bool) {
+	for _, c := range job.Status.Conditions {
+		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+			return c.LastTransitionTime.Time, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// checkStuckRollouts requires a complete deployment list to detect deletions.
+// It limits ProgressDeadlineExceeded alerts by cooldown and calls explain
+// outside the lock only for alerts that are due. Progress resets the cooldown,
+// but an all-clear waits for completion with nonzero replicas. Stopping,
+// deleting or replacing the app discards its pending all-clear.
+func (rc *ResourceController) checkStuckRollouts(deployments []appsv1.Deployment, explain func(*appsv1.Deployment) string) []alertBatch {
+	now := time.Now()
+	nowStr := now.UTC().Format(time.RFC3339)
+	var due []*appsv1.Deployment
+	var batches []alertBatch
+	present := make(map[string]bool, len(deployments))
+	rc.mu.Lock()
+	for i := range deployments {
+		d := &deployments[i]
+		key := d.Namespace + "/" + d.Name
+		present[key] = true
+		if deploymentStopped(d) || rc.appStoppedLocked(d.Namespace+"/"+appNameOf(d)) {
+			delete(rc.rolloutAlerted, key)
+			delete(rc.rolloutOpen, key)
+			continue
+		}
+		if at, open := rc.rolloutOpen[key]; open && replacedSince(d, at) {
+			delete(rc.rolloutAlerted, key)
+			delete(rc.rolloutOpen, key)
+		}
+		if rollout.Failed(d) {
+			if last, seen := rc.rolloutAlerted[key]; !seen || now.Sub(last) >= rolloutAlertCooldown {
+				due = append(due, d)
+			}
+			continue
+		}
+		delete(rc.rolloutAlerted, key)
+		if _, open := rc.rolloutOpen[key]; !open || !rollout.Finished(d) || (d.Spec.Replicas != nil && *d.Spec.Replicas == 0) {
+			continue
+		}
+		batches = append(batches, alertBatch{
+			entry: ResourceLogEntry{
+				Time:      nowStr,
+				App:       d.Labels["app"],
+				Namespace: d.Namespace,
+				Action:    rolloutStuckAction + resolvedSuffix,
+				Reason:    fmt.Sprintf("deployment %q finished rolling out", d.Name),
+				Severity:  "info",
+			},
+			marks: []pendingMark{{dst: rc.rolloutOpen, key: key, del: true}},
+		})
+	}
+	for key := range rc.rolloutOpen {
+		if !present[key] {
+			delete(rc.rolloutOpen, key)
+		}
+	}
+	rc.mu.Unlock()
+
+	for _, d := range due {
+		key := d.Namespace + "/" + d.Name
+		batches = append(batches, alertBatch{
+			entry: ResourceLogEntry{
+				Time:      nowStr,
+				App:       d.Labels["app"],
+				Namespace: d.Namespace,
+				Action:    rolloutStuckAction,
+				Reason:    fmt.Sprintf("deployment %q did not roll out within its progress deadline. %s", d.Name, explain(d)),
+				Severity:  "warning",
+			},
+			marks: []pendingMark{{dst: rc.rolloutAlerted, key: key, at: now}, {dst: rc.rolloutOpen, key: key, at: now}},
 		})
 	}
 	return batches
 }
 
-// checkStuckRollouts alerts on ProgressDeadlineExceeded, subject to the
-// alert cooldown. It calls explain outside the lock only for alerts that
-// are due, and clears the cooldown when the rollout recovers.
-func (rc *ResourceController) checkStuckRollouts(deployments []appsv1.Deployment, explain func(*appsv1.Deployment) string) []alertBatch {
-	now := time.Now()
-	var due []*appsv1.Deployment
-	rc.mu.Lock()
-	for i := range deployments {
-		d := &deployments[i]
-		key := d.Namespace + "/" + d.Name
-		if !rollout.Failed(d) || deploymentStopped(d) || rc.appStoppedLocked(d.Namespace+"/"+appNameOf(d)) {
-			delete(rc.rolloutAlerted, key)
-			continue
-		}
-		if last, seen := rc.rolloutAlerted[key]; seen && now.Sub(last) < rolloutAlertCooldown {
-			continue
-		}
-		due = append(due, d)
+// replacedSince reports whether the Deployment was created or the app stopped
+// after the alert.
+func replacedSince(d *appsv1.Deployment, at time.Time) bool {
+	if d.CreationTimestamp.After(at) {
+		return true
 	}
-	rc.mu.Unlock()
-
-	var batches []alertBatch
-	for _, d := range due {
-		batches = append(batches, alertBatch{
-			entry: ResourceLogEntry{
-				Time:      now.UTC().Format(time.RFC3339),
-				App:       d.Labels["app"],
-				Namespace: d.Namespace,
-				Action:    "rollout stuck",
-				Reason:    fmt.Sprintf("deployment %q did not roll out within its progress deadline. %s", d.Name, explain(d)),
-				Severity:  "warning",
-			},
-			marks: []pendingMark{{dst: rc.rolloutAlerted, key: d.Namespace + "/" + d.Name, at: now}},
-		})
-	}
-	return batches
+	stopped, err := time.Parse(time.RFC3339, d.Annotations[labels.AnnoLastStop])
+	return err == nil && stopped.After(at)
 }
 
 // explainStuckRollout uses the newest pods to explain a stalled rollout,

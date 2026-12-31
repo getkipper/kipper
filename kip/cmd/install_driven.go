@@ -206,6 +206,8 @@ func runDrivenInstall(cmd *cobra.Command, credentialsFile string) error {
 	if err := upgradeAgentsAfterInstall(os.Stdout, client, sshDialer(workerSSH), "kip install"); err != nil {
 		return err
 	}
+	fmt.Println()
+	printAlertDestinationNote(os.Stdout, installer.AlertsHaveNoDestination(client))
 	if noLogin {
 		fmt.Printf("\n  Sign in later with: kip auth login\n\n")
 		return nil

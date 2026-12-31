@@ -1,6 +1,6 @@
 # Alerts
 
-Kipper tracks important cluster events (resource changes, OOM kills, stuck pods) and surfaces them through an in-console alerting system with optional Slack integration.
+Kipper shows important cluster events in the console, including failed backups, crash loops, OOM kills, and resource changes. You can also configure Kipper to send alerts to Slack or by email.
 
 ## The bell icon
 
@@ -17,7 +17,7 @@ Each alert shows:
 ## What triggers alerts
 
 Alerts come from the resource controller. Failure alerts (crash loops, read-only
-volumes, unready nodes, failed jobs, stalled rollouts), node memory pressure and
+volumes, unready nodes, failed jobs, stalled rollouts, failed backups), node memory pressure and
 the autoscaling warnings run whether the controller is in auto or expert mode,
 because an operator needs to know about those either way. The alerts about resource changes below only appear in auto mode, since
 expert mode makes no such changes.
@@ -40,7 +40,7 @@ If a pod remains in `ContainerCreating` state for more than 5 minutes, the contr
 
 ### Stalled rollouts
 
-When a rollout exceeds its Kubernetes progress deadline, the controller raises a warning alert with the available diagnostic details. These may identify a scheduling problem, a quota limit, or pods that have not become ready. See [When a rollout waits](/en/deploying-apps#when-a-rollout-waits) for troubleshooting steps.
+When a rollout exceeds its Kubernetes progress deadline, the controller raises a warning alert with the available diagnostic details. These may identify a scheduling problem, a quota limit, or pods that have not become ready. See [When a rollout waits](/en/deploying-apps#when-a-rollout-waits) for troubleshooting steps. The alert repeats at most once every 30 minutes, and an all-clear follows once the rollout finishes.
 
 ### Node resource pressure
 
@@ -49,6 +49,29 @@ When a node's memory use stays at or above 80% of its allocatable memory for 15 
 ### Nodes that are down
 
 When a node is not Ready, or is fenced, the controller raises a critical alert on its next check and repeats it at most once every 30 minutes while the node stays down. When the node hosts Kipper services with a single-node Longhorn volume, the alert names each service, the nodes that hold a current copy of its data, and the command `kip node fence <node>` to run once you know the node is down for good. The copy locations are left out when Longhorn's replicas cannot be read. The alert for a fenced node names `kip node add` to rejoin it and `kip node remove <node> --force` to remove it. See [When a node dies](/en/worker-nodes#when-a-node-dies).
+
+Kipper sends an all-clear when the affected node is Ready again. Only cluster admins can see node alerts in the console.
+
+### Backups
+
+Kipper checks Velero backups every 5 minutes. Only cluster admins can see the following backup alerts in the console.
+
+| Alert | Severity | When |
+| --- | --- | --- |
+| **backup failed** | critical | The latest finished backup for a schedule failed, or a manual backup failed. |
+| **backup partially failed** | warning | Velero saved the backup, but some data may be missing. |
+| **backup overdue** | critical | A daily or more frequent schedule last ran more than two days ago, or a weekly schedule last ran more than two weeks ago. |
+| **backup never ran** | critical | The schedule has no recorded run since creation and is older than two days (daily or more frequent) or two weeks (weekly). |
+
+For a failed or partially failed backup, the alert includes the backup name. Run `kip backup describe <name>` to see what went wrong.
+
+Kipper checks each schedule’s latest finished backup by start time and alerts once for each new failure it detects. If the schedule stays unhealthy without a new failure, Kipper sends a daily reminder. It sends an all-clear when a later backup completes successfully and the schedule is back on track.
+
+Kipper reports a failed or partially failed manual backup once if it finished within the last 24 hours. It skips paused schedules and all backup alerts on clusters with read-only backup storage, such as recovery installations. If Kipper cannot read Velero backups, it logs the error and checks again 5 minutes later.
+
+### Failed jobs
+
+Kipper raises one warning when a managed job run fails permanently. Each later failed run gets its own warning.
 
 ### Faulted dump volumes
 
@@ -83,15 +106,23 @@ When a container with a writable persistent volume fails, Kipper checks its prev
 
 The message identifies a write failure, but may not identify which filesystem failed. Check the affected mount before recreating the pod. See [Recovering a read-only volume](#recovering-a-read-only-volume).
 
+## All-clear messages {#all-clear}
+
+Kipper sends one informational all-clear when an escalated crash loop ends, a stalled rollout finishes, a node recovers, or a backup schedule returns to normal. The action ends in “resolved,” as in **rollout stuck resolved** or **backup problem resolved**. Only problems that triggered an alert get an all-clear. Kipper skips the all-clear if you stop or delete the app.
+
+## After a console-api restart
+
+At startup, the controller reads up to 50 stored alerts to avoid repeating reports about nodes, rollouts, jobs, and backups. It can still send an all-clear for a backup schedule with an open alert. For nodes and rollouts, it restores open alerts from the last 24 hours.
+
+If a job or backup failed while console-api was down, the controller can still alert you if Kubernetes retains the record and the failure meets the criteria above. Failed builds are eligible for removal after an hour and one-off jobs after a day.
+
+When the store is full, Kipper treats job and backup failures older than the oldest stored alert as already reported. If the original alert has dropped out of the store, Kipper skips its all-clear. For an unhealthy backup schedule, the next reminder may come up to a day after the restart.
+
 ## Where alerts go
 
-Alerts are delivered to Slack when a webhook is configured, and by email to the
-cluster admins when one is not. With neither configured they are stored in the
-bell and go nowhere else, which means only somebody who already has the console
-open will see them.
+Kipper sends alerts to Slack if you configure a webhook. Otherwise, it emails cluster admins if you configure SMTP and at least one admin has an email address. Without a delivery channel, only people who check the console bell see alerts. `kip install` prints a note at the end if it detects neither a Slack webhook nor an SMTP host.
 
-Both the console's Settings page and `kip status` say which of the three is
-happening:
+The console’s **Settings** page and `kip status` show whether alerts go to Slack, to email, or only to the bell.
 
 ```
 $ kip status
@@ -104,6 +135,29 @@ $ kip status
 
 Configure a channel under **Settings** in the console. See
 [Configuration](/en/configuration#slack-notifications) for the Slack setup.
+
+### When a delivery fails
+
+For temporary failures, Kipper retries a Slack post or email up to three times, waiting 5, 15, and 45 seconds between attempts. If Slack requests a longer delay, Kipper waits up to 2 minutes. It stops posting the rest of the batch to Slack if the requested delay exceeds 2 minutes or Slack keeps requesting delays without a successful post.
+
+Once retries run out, Kipper tries each subsequent alert once until delivery succeeds. For email, this limit applies separately to each admin address. Without a confirmed SMTP fallback, each new batch of Slack posts starts with the full retry schedule.
+
+Kipper skips retries for permanent rejections, such as a deleted webhook, and treats redirects as rejections. If Slack or the mail server may have received a message without confirming it, Kipper skips retries to avoid duplicates.
+
+If a Slack post fails and SMTP is configured, Kipper emails the alert to the cluster admins. If Slack received the message without confirming it, you may see it in both places.
+
+Kipper can queue about 200 alerts for a slow channel, including the batch in progress. It accepts the entire batch that reaches the limit. Until space opens up, new alerts appear only in the bell. Alerts still waiting when console-api stops also remain in the bell only.
+
+If the last delivery through the configured channel failed, **Settings** and `kip status` show the recorded failure.
+
+```
+  Alerts:
+    ⚠  the last delivery to Slack failed at 2026-10-21T12:00:00Z
+       the webhook returned status 404
+       The alert was emailed to the cluster admins instead.
+```
+
+The message disappears after a successful delivery through that channel or when you change its settings. A successful Slack test also clears a Slack failure.
 
 ## Dismissing alerts
 
