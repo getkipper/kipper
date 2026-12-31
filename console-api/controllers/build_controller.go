@@ -155,6 +155,11 @@ func (r *BuildReconciler) applyBuildOutcome(ctx context.Context, req ctrl.Reques
 	}
 
 	if job.Status.Succeeded > 0 {
+		// After a restart, the controller can reconcile a finished Job again.
+		// Reapplying its image would undo a later rollback or other image change.
+		if imageAlreadyApplied(app.Status.Build, &job) {
+			return nil
+		}
 		logger.Info("build succeeded", "app", appName, "job", job.Name)
 
 		// Read the full commit SHA from the annotation set by the builder.
@@ -307,6 +312,13 @@ func completionAlreadyApplied(status *kipperv1.AppBuildStatus, job *batchv1.Job)
 		return false
 	}
 	return status.Phase == "Succeeded" || status.Phase == "Failed" || status.Phase == "Discarded"
+}
+
+// imageAlreadyApplied reports whether the App's build status records success
+// for this Job. The creation time must match because a new Job can reuse the name.
+func imageAlreadyApplied(status *kipperv1.AppBuildStatus, job *batchv1.Job) bool {
+	return completionAlreadyApplied(status, job) && status.Phase == "Succeeded" &&
+		status.JobCreatedAt != nil && status.JobCreatedAt.Equal(&job.CreationTimestamp)
 }
 
 // staleSourceReason reports why a build job may not write to its App, or the
