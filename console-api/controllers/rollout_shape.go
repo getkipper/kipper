@@ -15,7 +15,12 @@ const (
 	probePeriodSeconds         = 5
 	probeFailureThreshold      = 3
 	defaultProbeTimeoutSeconds = 2
-	preStopSleepSeconds        = 10
+
+	livenessPeriodSeconds    = 10
+	livenessTimeoutSeconds   = 5
+	livenessFailureThreshold = 6
+
+	preStopSleepSeconds = 10
 	// The 10s drain plus the 30s an app has after SIGTERM by default.
 	shapedGracePeriodSeconds = 40
 )
@@ -55,13 +60,42 @@ func declaredReadiness(app *kipperv1.App) *corev1.Probe {
 		port = *h.Port
 	}
 	if h.Type == "http" {
-		p := tcpProbe(port, timeout)
-		p.ProbeHandler = corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
-			Path: h.Path, Port: intstr.FromInt32(port), Scheme: corev1.URISchemeHTTP,
-		}}
-		return p
+		return httpProbe(h.Path, port, timeout)
 	}
 	return tcpProbe(port, timeout)
+}
+
+// livenessProbes returns two nil probes for Git placeholders and apps without
+// a liveness check. Otherwise, the startup probe must succeed before readiness
+// and liveness checks begin. Exhausting its retries restarts the container.
+func livenessProbes(app *kipperv1.App) (liveness, startup *corev1.Probe) {
+	if app.Spec.Liveness == nil || isPlaceholder(app) {
+		return nil, nil
+	}
+	liveness = httpProbe(app.Spec.Liveness.Path, app.Spec.Port, livenessTimeoutSeconds)
+	liveness.PeriodSeconds = livenessPeriodSeconds
+	liveness.FailureThreshold = livenessFailureThreshold
+
+	startup = httpProbe(app.Spec.Liveness.Path, app.Spec.Port, livenessTimeoutSeconds)
+	periods := (livenessStartupSeconds(app) + probePeriodSeconds - 1) / probePeriodSeconds
+	// Allow one extra attempt because the first can run as soon as the container starts.
+	startup.FailureThreshold = periods + 1
+	return liveness, startup
+}
+
+// livenessStartupSeconds gives the container at least the default startup time.
+// A shorter timeout reports slow pods earlier but could cause a restart loop
+// if enforced while a rebooted node starts many containers at once.
+func livenessStartupSeconds(app *kipperv1.App) int32 {
+	return max(appStartupTimeoutSeconds(app), defaultStartupTimeoutSeconds)
+}
+
+func httpProbe(path string, port, timeout int32) *corev1.Probe {
+	p := tcpProbe(port, timeout)
+	p.ProbeHandler = corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{
+		Path: path, Port: intstr.FromInt32(port), Scheme: corev1.URISchemeHTTP,
+	}}
+	return p
 }
 
 // tcpProbe sets probe defaults explicitly so API server defaulting preserves

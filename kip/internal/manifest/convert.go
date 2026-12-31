@@ -248,6 +248,9 @@ func convertApp(name, namespace string, app AppSpec, resolve LinkNamespace) Reso
 		}
 		spec["health"] = health
 	}
+	if app.Liveness != nil {
+		spec["liveness"] = map[string]interface{}{"path": app.Liveness.Path}
+	}
 
 	if app.Stopped != nil {
 		stopped := map[string]interface{}{}

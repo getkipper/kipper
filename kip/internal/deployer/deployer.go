@@ -57,7 +57,7 @@ type Options struct {
 	GitCredentials string // name of the K8s Secret with git credentials
 	BuildMemory    string // build container memory limit override, e.g. "6Gi"
 	BuildCPU       string // build container CPU limit override, e.g. "2"
-	// Health updates the declared check; the zero value preserves it.
+
 	Health HealthEdit
 
 	// Changed marks which deploy flags the user explicitly set (keyed by flag
@@ -96,10 +96,9 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) error {
 
 	apps := d.Dynamic.Resource(AppGVR).Namespace(opts.Namespace)
 
-	// Whether an app of this name turned out to exist. The retry below consumes
-	// the AlreadyExists that says so, and the error this returns is then the
-	// update's own, so the fact has to be carried: rolling the reservation back
-	// over an app that exists would free its name for another kind.
+	// Keep the name reserved once we find or create the app. A later update
+	// error can mask AlreadyExists, and check verification can fail after
+	// creation. Releasing the name would let another workload kind claim it.
 	existed := false
 
 	// Retry on conflict: the reconciler bumps the App's resourceVersion
@@ -138,8 +137,8 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) error {
 			}
 			written, err := apps.Create(ctx, app, metav1.CreateOptions{})
 			if err == nil {
-				_, sent := spec["health"]
-				return RequireHealthStored(written, sent)
+				existed = true
+				return RequireHealthStored(written, spec)
 			}
 			if !errors.IsAlreadyExists(err) {
 				return fmt.Errorf("creating app: %w", err)
@@ -203,8 +202,10 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) error {
 		if err != nil {
 			return fmt.Errorf("updating app: %w", err)
 		}
-		_, sent := merged["health"]
-		return RequireHealthStored(written, sent && opts.Health.Any())
+		if !opts.Health.Any() {
+			return nil
+		}
+		return RequireHealthStored(written, merged)
 	}); err != nil {
 		// See function.Create: a reservation backfilled for an app that exists
 		// must not be rolled back.

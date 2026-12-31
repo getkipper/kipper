@@ -159,6 +159,9 @@ type AppSpec struct {
 	// +optional
 	Health *AppHealth `json:"health,omitempty"`
 
+	// +optional
+	Liveness *AppLiveness `json:"liveness,omitempty"`
+
 	// Stopped requests zero pods until the field is removed. The configured
 	// replica count and autoscaling settings are preserved for the next start.
 	// +optional
@@ -208,8 +211,7 @@ type AppHealth struct {
 	// +optional
 	Port *int32 `json:"port,omitempty"`
 
-	// StartupTimeoutSeconds is the readiness deadline measured from pod
-	// creation, including image pulls. The default is 300 seconds.
+	// The timeout starts at pod creation, includes image pulls, and defaults to 300 seconds.
 	// +kubebuilder:validation:Minimum=10
 	// +kubebuilder:validation:Maximum=3600
 	// +optional
@@ -220,6 +222,20 @@ type AppHealth struct {
 	// +kubebuilder:validation:Maximum=60
 	// +optional
 	TimeoutSeconds *int32 `json:"timeoutSeconds,omitempty"`
+}
+
+// AppLiveness configures an optional HTTP check for a hung process.
+// Each container has at least 300 seconds from startup to pass the check
+// on spec.port. A higher health.startupTimeoutSeconds extends this window.
+// HTTP status codes 200 through 399 pass. After startup, six consecutive
+// failures restart the app container in about a minute. Check only the
+// app process so a database or service outage cannot restart a healthy app.
+// Without this check, a process that exits still triggers a restart,
+// but a hung process can keep running.
+type AppLiveness struct {
+	// +kubebuilder:validation:Pattern=`^/\S*$`
+	// +kubebuilder:validation:MaxLength=1024
+	Path string `json:"path"`
 }
 
 // AppHealthCheckStatus is the check Kipper applies to new pods, and where it

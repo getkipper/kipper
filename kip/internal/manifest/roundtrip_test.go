@@ -153,7 +153,8 @@ func fullApp() AppSpec {
 			StartupTimeoutSeconds: 600,
 			TimeoutSeconds:        3,
 		},
-		Stopped: &StoppedSpec{Reason: "freeing memory", ForMigration: true},
+		Liveness: &LivenessSpec{Path: "/actuator/health/liveness"},
+		Stopped:  &StoppedSpec{Reason: "freeing memory", ForMigration: true},
 	}
 }
 

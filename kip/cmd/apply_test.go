@@ -1152,6 +1152,25 @@ func TestApplyResource_NoticesAnOlderSchemaDroppingHealth(t *testing.T) {
 	assert.Contains(t, err.Error(), "kip upgrade")
 }
 
+func TestApplyResource_NoticesAnOlderSchemaDroppingLiveness(t *testing.T) {
+	dyn := fakeWorkloadDynamic()
+	dyn.PrependReactor("create", "apps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if u, ok := action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured); ok {
+			unstructured.RemoveNestedField(u.Object, "spec", "liveness")
+		}
+		return false, nil, nil
+	})
+	res := appResource("shop", map[string]interface{}{
+		"image": "shop:v1", "port": int64(8080),
+		"liveness": map[string]interface{}{"path": "/livez"},
+	})
+
+	_, err := applyResource(context.Background(), dyn, "default", res, false, nil, false)
+
+	require.ErrorContains(t, err, "liveness")
+	require.ErrorContains(t, err, "kip upgrade")
+}
+
 // Project commands need a Project resource to manage an applied manifest.
 func TestApplyPlans_RegistersTheProjectOfAManifestWithoutAnEnvironmentList(t *testing.T) {
 	dyn := fakeWorkloadDynamic()

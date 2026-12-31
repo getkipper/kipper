@@ -86,3 +86,42 @@ func TestAppHealthValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestAppLivenessValidation(t *testing.T) {
+	cfg := apiservertest.Start(t)
+	scheme := runtime.NewScheme()
+	if err := AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c, err := crclient.New(cfg, crclient.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		{name: "a path", path: "/livez"},
+		{name: "the longest path", path: "/" + strings.Repeat("a", 1023)},
+		{name: "empty", path: "", wantErr: true},
+		{name: "relative", path: "livez", wantErr: true},
+		{name: "a space", path: "/live z", wantErr: true},
+		{name: "too long", path: "/" + strings.Repeat("a", 1024), wantErr: true},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := &App{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("liveness-%d", i), Namespace: "default"},
+				Spec:       AppSpec{Image: "registry.example.com/web:1", Port: 8080, Liveness: &AppLiveness{Path: tt.path}},
+			}
+			err := c.Create(context.Background(), app)
+			if !tt.wantErr && err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			if tt.wantErr && (err == nil || !strings.Contains(err.Error(), "spec.liveness.path")) {
+				t.Fatalf("error = %v, want a refusal naming spec.liveness.path", err)
+			}
+		})
+	}
+}

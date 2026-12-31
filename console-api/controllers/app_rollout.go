@@ -9,10 +9,12 @@ import (
 	"k8s.io/apimachinery/pkg/version"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/controller/pkg/healthcheck"
 )
 
 const (
-	defaultStartupTimeoutSeconds = 300
+	defaultStartupTimeoutSeconds = healthcheck.DefaultStartupTimeoutSeconds
+	maxStartupTimeoutSeconds     = 3600
 	minProgressDeadlineSeconds   = 600
 	progressDeadlineSlackSeconds = 300
 )

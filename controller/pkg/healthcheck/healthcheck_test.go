@@ -75,3 +75,30 @@ func TestValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateLivenessPath(t *testing.T) {
+	tests := []struct {
+		name    string
+		path    string
+		wantErr string
+	}{
+		{name: "a path", path: "/livez"},
+		{name: "empty", wantErr: "needs a path"},
+		{name: "relative", path: "livez", wantErr: "start with /"},
+		{name: "a space", path: "/live z", wantErr: "no spaces"},
+		{name: "too long", path: "/" + strings.Repeat("a", 1024), wantErr: "1024"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateLivenessPath(tt.path)
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Fatalf("rejected: %v", err)
+			case tt.wantErr != "" && err == nil:
+				t.Fatalf("accepted, want an error mentioning %q", tt.wantErr)
+			case tt.wantErr != "" && (!strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "liveness")):
+				t.Fatalf("error %q does not mention %q and liveness", err, tt.wantErr)
+			}
+		})
+	}
+}

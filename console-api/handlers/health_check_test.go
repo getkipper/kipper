@@ -152,3 +152,68 @@ func TestHealthCheckUpdate(t *testing.T) {
 		assert.Equal(t, http.StatusNotFound, serveHealthCheck(t, c, http.MethodPut, `{"type":"tcp"}`).Code)
 	})
 }
+
+func TestHealthCheckLiveness(t *testing.T) {
+	stored := func(health *kipperv1.AppHealth) *kipperv1.App {
+		app := healthCheckApp(health)
+		app.Spec.Liveness = &kipperv1.AppLiveness{Path: "/livez"}
+		return app
+	}
+	client := func(app *kipperv1.App) crclient.Client {
+		return crfake.NewClientBuilder().WithScheme(testCRScheme()).WithObjects(app).Build()
+	}
+
+	t.Run("get returns the path next to an automatic readiness check", func(t *testing.T) {
+		rec := serveHealthCheck(t, client(stored(nil)), http.MethodGet, "")
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.JSONEq(t, `{"health":{"type":"auto","liveness_path":"/livez"},"status":{"type":"tcp","port":8080,"source":"inferred"}}`, rec.Body.String())
+	})
+	t.Run("sets it for an automatic app", func(t *testing.T) {
+		c := client(healthCheckApp(nil))
+		rec := serveHealthCheck(t, c, http.MethodPut, `{"type":"auto","liveness_path":"/livez"}`)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		app := storedHealth(t, c)
+		assert.Nil(t, app.Spec.Health)
+		assert.Equal(t, &kipperv1.AppLiveness{Path: "/livez"}, app.Spec.Liveness)
+	})
+	t.Run("sets it next to a readiness check", func(t *testing.T) {
+		c := client(healthCheckApp(nil))
+		rec := serveHealthCheck(t, c, http.MethodPut, `{"type":"http","path":"/ready","liveness_path":"/livez"}`)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		app := storedHealth(t, c)
+		assert.Equal(t, "/ready", app.Spec.Health.Path)
+		assert.Equal(t, "/livez", app.Spec.Liveness.Path)
+	})
+	t.Run("an empty path turns it off", func(t *testing.T) {
+		c := client(stored(&kipperv1.AppHealth{Type: "tcp"}))
+		rec := serveHealthCheck(t, c, http.MethodPut, `{"type":"tcp","liveness_path":""}`)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Nil(t, storedHealth(t, c).Spec.Liveness)
+	})
+	t.Run("a request that leaves it out keeps it", func(t *testing.T) {
+		c := client(stored(nil))
+		require.Equal(t, http.StatusOK, serveHealthCheck(t, c, http.MethodPut, `{"type":"tcp"}`).Code)
+		assert.Equal(t, "/livez", storedHealth(t, c).Spec.Liveness.Path)
+	})
+	t.Run("a path Kipper would refuse is explained", func(t *testing.T) {
+		c := client(healthCheckApp(nil))
+		rec := serveHealthCheck(t, c, http.MethodPut, `{"type":"auto","liveness_path":"livez"}`)
+		assert.Equal(t, http.StatusUnprocessableEntity, rec.Code)
+		assert.Contains(t, rec.Body.String(), "liveness path must start with /")
+		assert.Nil(t, storedHealth(t, c).Spec.Liveness)
+	})
+	t.Run("an older App schema that drops it is reported", func(t *testing.T) {
+		c := crfake.NewClientBuilder().WithScheme(testCRScheme()).WithObjects(healthCheckApp(nil)).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Update: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.UpdateOption) error {
+					pruned := obj.DeepCopyObject().(*kipperv1.App)
+					pruned.Spec.Liveness = nil
+					return c.Update(ctx, pruned, opts...)
+				},
+			}).Build()
+		rec := serveHealthCheck(t, c, http.MethodPut, `{"type":"auto","liveness_path":"/livez"}`)
+		assert.Equal(t, http.StatusConflict, rec.Code)
+		assert.Contains(t, rec.Body.String(), "liveness")
+		assert.Contains(t, rec.Body.String(), "kip upgrade")
+	})
+}

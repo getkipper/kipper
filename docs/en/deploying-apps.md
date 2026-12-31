@@ -80,6 +80,7 @@ kip app deploy \
 | `--profile` | No | `standard` | Resource profile: `lightweight`, `standard`, `compute-heavy`, `memory-heavy`, `jvm` |
 | `--cpu` / `--memory` | No | — | Fixed CPU/memory size: sets request and limit to the same value and selects the `custom` profile |
 | `--health` and `--health-*` | No | automatic | How Kipper checks whether a pod is ready for traffic. See [Health checks and rollouts](#health-checks-and-rollouts) |
+| `--liveness-path` | No | off | Restarts the app container after repeated HTTP failures on this path. See [Restarting an app that hangs](#restarting-an-app-that-hangs) |
 
 Secrets passed at deploy time are written before the app starts, so the first pod boot already sees them. A key set via `--secret` behaves exactly like one set with `kip app secret set` afterwards: masked in the console and CLI listings, kept out of `kip export`, with the previous value retained for `kip app secret rollback`. Passing the same key through both `--env` and `--secret` fails the deploy.
 
@@ -604,7 +605,7 @@ Removes the Deployment, Service, Ingress, and all associated Secrets.
 
 Kipper uses rollouts to deploy apps and apply image, resource, or readiness changes. A health check determines when a pod is ready to receive traffic. How many old pods remain available during the rollout depends on the replica count; see [How pods are replaced](#how-pods-are-replaced).
 
-A failed readiness check keeps traffic away from the pod and can delay the rollout. It does not restart the container.
+A failed readiness check keeps traffic away from the pod and can delay the rollout. It does not restart the container. To restart an app that hangs, add a [liveness check](#restarting-an-app-that-hangs).
 
 ### What Kipper checks on its own
 
@@ -645,22 +646,57 @@ kip app update backend --health auto      # remove the declared check and let Ki
 | Flag | `kipper.yaml` field | Default | What it sets |
 |---|---|---|---|
 | `--health` | `type` | automatic | `http`, `tcp` or `none`. `auto` removes a declared check |
-| `--health-path` | `path` | — | HTTP check path: starts with `/`, contains no whitespace, and is at most 1024 characters. Implies `http` when `--health` is omitted |
+| `--health-path` | `path` | — | The HTTP path must start with `/`, contain no whitespace, and fit in 1024 bytes. Implies `http` when `--health` is omitted |
 | `--health-port` | `port` | the app port | Port to check, such as a separate management port. Cannot be the instance proxy's port (app port + 10000) |
 | `--health-startup-timeout` | `startupTimeoutSeconds` | 300 | Time from pod creation to readiness before the pod is reported as stuck, including image pulls: 10-3600 seconds |
-| `--health-timeout` | `timeoutSeconds` | 2 | Timeout for each check: 1-60 seconds |
+| `--health-timeout` | `timeoutSeconds` | 2 | Timeout for each readiness check, in seconds (1-60) |
 
 The startup timeout includes scheduling and image pulls. Kipper can report specific scheduling, image, configuration, or repeated-crash errors before it expires.
 
-These flags work with both `kip app deploy` and `kip app update`. Updates merge into the existing check, so `--health-timeout 5` preserves its path. Switching types clears unsupported settings: `none` accepts a startup timeout but no path, port, or check timeout. Changes to the readiness probe trigger a rollout. Changing only the startup timeout does not restart pods.
+These flags work with both `kip app deploy` and `kip app update`. Updates merge into the existing check, so `--health-timeout 5` preserves its path. Switching types clears unsupported settings. For example, `none` accepts a startup timeout but no path, port, or check timeout. Changes to the readiness probe trigger a rollout. Changing only the startup timeout leaves pods running unless it changes how long a container has to pass its first [liveness check](#restarting-an-app-that-hangs).
 
 Older clusters may silently discard health settings. The CLI and console verify that the cluster stored a declared check and ask you to run `kip upgrade` if it was dropped. In a manifest, put the settings under `health:`; see [The health block](/en/gitops#the-health-block).
 
-Kipper configures checks every 5 seconds. Three consecutive failures mark a pod unready and remove it from traffic; one successful check makes it ready again. Detection time depends on the check timeout.
+Kipper schedules readiness checks every 5 seconds. Three consecutive failures mark a pod unready and remove it from traffic. One successful check makes it ready again. Detection time depends on the check timeout.
 
 Git apps run a placeholder page until their first build is deployed. While it runs, any declared HTTP or TCP check uses a TCP check on the app port.
 
 In the console, open the app's **Settings** tab and use **Health check**. Choose Automatic, Port check (TCP), HTTP path, or None, then click **Save health check**. The status line shows the current check or whether a saved change is still being applied.
+
+### Restarting an app that hangs
+
+Kubernetes restarts a container when its process exits. If the process hangs without exiting, a failed readiness check takes the pod out of traffic but leaves the container running. A liveness check can restart it. This check is off by default because choosing the wrong path can repeatedly restart a healthy app.
+
+```bash
+kip app update backend --liveness-path /livez
+kip app update backend --liveness-path ""     # turn it off again
+```
+
+::: warning
+Check only the app process. Keep checks for databases, caches, and other services in the readiness path. If the liveness path fails whenever the database is down, an outage lasting a minute or more can restart the app container in every pod, even if the app would recover on its own. In Spring Boot, use `/actuator/health/liveness` for liveness and `/actuator/health/readiness` for readiness.
+:::
+
+Kipper checks the path on the app port every 10 seconds and waits up to 5 seconds for a response. HTTP status codes 200 through 399 pass. After six consecutive failures, about a minute after the app hangs, Kubernetes stops the app container and starts it again. If the process ignores the termination signal, the restart can take up to 40 seconds longer on clusters with Kipper's [shutdown grace period](#how-pods-are-replaced).
+
+The path follows the same rules as `--health-path`. Configure the app to listen on `0.0.0.0` and respond directly, without a redirect or login. Verify that the path reaches the intended endpoint. If the app serves its home page for every unknown path, even a typo can pass the check.
+
+During startup, Kubernetes checks the same path every 5 seconds. The startup timeout starts at pod creation for readiness reporting. For the first successful response on the liveness path, Kubernetes counts from each container's start and allows at least 300 seconds. If the check keeps failing, Kubernetes restarts the container shortly after that window closes. A timeout below 300 seconds reports a slow pod earlier without shortening the restart window.
+
+For a slower app, raise `--health-startup-timeout`. If readiness is automatic, declare the readiness check in the same command.
+
+```bash
+kip app update backend --liveness-path /livez --health tcp --health-startup-timeout 600
+```
+
+A pod can become ready only after the startup check succeeds. An error on the liveness path can stall the rollout while healthy existing pods continue serving traffic.
+
+Liveness works with any readiness setting, including automatic readiness and `none`. Switching to `--health auto` keeps the liveness check but removes the declared readiness check and its startup timeout. If the timeout was longer than 300 seconds, the CLI and console warn that each container will have 300 seconds again.
+
+Adding, changing, or removing a liveness check triggers a rollout. So does changing how long a container has to pass the startup check. For Git apps, the checks start when the first build replaces the placeholder page. The [instance proxy](#instance-id-header) has no liveness check.
+
+Rolling back to an older image changes only the image. If that version lacks the configured path, disable the check first with `--liveness-path ""`. Otherwise, an error response on that path will keep the new pods from becoming ready.
+
+In a manifest, use the [liveness block](/en/gitops#the-liveness-block). In the console, open **Settings** and set **Liveness path** under **Health check**.
 
 ### How pods are replaced
 

@@ -125,6 +125,9 @@ func exportApps(ctx context.Context, dynClient dynamic.Interface, namespace stri
 		app.Volumes = exportVolumeMounts(spec)
 		app.Autoscale = exportAutoscale(spec)
 		app.Health = exportHealth(spec)
+		if path, ok := extractMap(spec, "liveness")["path"].(string); ok {
+			app.Liveness = &LivenessSpec{Path: path}
+		}
 		app.Stopped = exportStopped(spec)
 		noteSecrets(ctx, dynClient, namespace, secretname.KindApp, name, m)
 

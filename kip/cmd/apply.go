@@ -639,7 +639,7 @@ func applyResource(ctx context.Context, dyn dynamic.Interface, namespace string,
 		}
 		written, err := dyn.Resource(res.GVR).Namespace(namespace).Create(ctx, objectForCreate(name, res.Object), metav1.CreateOptions{})
 		if err == nil {
-			if err := deployer.RequireHealthStored(written, sendsHealth(res)); err != nil {
+			if err := deployer.RequireHealthStored(written, sentAppSpec(res)); err != nil {
 				return "", err
 			}
 			if err := deployer.RequireStopStored(written, sendsStop(res)); err != nil {
@@ -713,7 +713,7 @@ func applyResource(ctx context.Context, dyn dynamic.Interface, namespace string,
 		if err != nil {
 			return err
 		}
-		if err := deployer.RequireHealthStored(written, sendsHealth(res)); err != nil {
+		if err := deployer.RequireHealthStored(written, sentAppSpec(res)); err != nil {
 			return err
 		}
 		return deployer.RequireStopStored(written, sendsStop(res))
@@ -876,10 +876,11 @@ func workloadKindOf(gvr schema.GroupVersionResource) string {
 	}
 }
 
-func sendsHealth(res manifest.Resource) bool {
+// sentAppSpec returns the spec of an App resource, or nil for other kinds.
+func sentAppSpec(res manifest.Resource) map[string]interface{} {
 	if res.Object.GetKind() != "App" {
-		return false
+		return nil
 	}
-	_, found, _ := unstructured.NestedMap(res.Object.Object, "spec", "health")
-	return found
+	spec, _ := res.Object.Object["spec"].(map[string]interface{})
+	return spec
 }

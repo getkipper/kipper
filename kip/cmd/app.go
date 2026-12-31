@@ -346,6 +346,7 @@ func runAppDeploy(cmd *cobra.Command, args []string) error {
 	gitCredsCreated := false
 	appExisted := false
 	secretsCreated := false
+	droppedStartup := d.DroppedStartupTimeout(ctx, namespace, name, healthEdit)
 	deployErr := func() error {
 		// Store git credentials as a K8s Secret if provided.
 		if gitToken != "" {
@@ -460,6 +461,9 @@ func runAppDeploy(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("  ✔  Deployment created\n")
 	fmt.Printf("  ✔  Service created\n")
+	if note := droppedStartupTimeoutNote(droppedStartup); note != "" {
+		fmt.Printf("  ⚠  %s\n", note)
+	}
 	if gitURL != "" {
 		fmt.Printf("  ✔  Git source configured: %s (%s)\n", gitURL, gitBranch)
 		fmt.Printf("     Configure a webhook or run 'kip app rebuild %s' to trigger the first build\n", name)
@@ -616,7 +620,7 @@ func runAppUpdate(cmd *cobra.Command, args []string) error {
 	closedSet := cmd.Flags().Changed("closed")
 	closed, _ := cmd.Flags().GetBool("closed")
 	if image == "" && profile == "" && !redirectSet && !internalSet && !publicSet && !closedSet && resourceEdits == nil && !healthEdit.Any() {
-		return fmt.Errorf("nothing to update. Pass --image, --profile, --memory, --cpu, their -request/-limit forms, --tuning auto, --redirect-from, --internal-path, --public-path, --closed, --health, a --health-* flag, or a combination")
+		return fmt.Errorf("nothing to update. Pass one or more of --image, --profile, --memory, --cpu, their -request or -limit forms, --tuning auto, --redirect-from, --internal-path, --public-path, --closed, --health, a --health-* flag, or --liveness-path")
 	}
 
 	ns, k8sClient, err := resolveAppNamespace(cmd, appName)
@@ -645,10 +649,16 @@ func runAppUpdate(cmd *cobra.Command, args []string) error {
 	}
 
 	if healthEdit.Any() {
+		dropped := d.DroppedStartupTimeout(ctx, ns, appName, healthEdit)
 		if err := d.UpdateHealth(ctx, ns, appName, healthEdit); err != nil {
 			return err
 		}
-		fmt.Printf("\n  ✔  %s\n", describeHealthEdit(healthEdit))
+		for _, line := range describeHealthEdit(healthEdit) {
+			fmt.Printf("\n  ✔  %s\n", line)
+		}
+		if note := droppedStartupTimeoutNote(dropped); note != "" {
+			fmt.Printf("  ⚠  %s\n", note)
+		}
 	}
 
 	if redirectSet {

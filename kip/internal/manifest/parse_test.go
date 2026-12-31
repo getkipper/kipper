@@ -66,3 +66,18 @@ func TestValidate_HealthCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestValidate_Liveness(t *testing.T) {
+	base := func(l *LivenessSpec) *Manifest {
+		return &Manifest{Project: "acme", Apps: map[string]AppSpec{"api": {Image: "nginx:1.27", Port: 8080, Liveness: l}}}
+	}
+	if err := Validate(base(&LivenessSpec{Path: "/livez"})); err != nil {
+		t.Fatalf("a valid path is refused: %v", err)
+	}
+	for path, want := range map[string]string{"": "needs a path", "livez": "start with /"} {
+		err := Validate(base(&LivenessSpec{Path: path}))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Validate(%q) = %v, want an error mentioning %q", path, err, want)
+		}
+	}
+}

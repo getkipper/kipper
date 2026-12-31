@@ -244,9 +244,9 @@ var printable = map[string]struct{}{
 	"resources.profile":      {},
 	"git.buildResources.cpu": {}, "git.buildResources.memory": {},
 
-	// Health check.
 	"health.type": {}, "health.path": {}, "health.port": {},
 	"health.startupTimeoutSeconds": {}, "health.timeoutSeconds": {},
+	"liveness.path": {},
 
 	// Stop. Who stopped the app is withheld: it is a person's name or address.
 	"stopped.reason": {}, "stopped.forMigration": {},

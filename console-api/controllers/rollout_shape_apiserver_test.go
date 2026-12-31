@@ -24,14 +24,21 @@ func TestRolloutShape_SurvivesTheAPIServer(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shop-prod"}}))
 
-	for _, health := range []*kipperv1.AppHealth{nil, {Type: "http", Path: "/ready"}, {Type: "tcp"}} {
-		name := "automatic"
-		if health != nil {
-			name = health.Type
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		health   *kipperv1.AppHealth
+		liveness *kipperv1.AppLiveness
+	}{
+		{name: "automatic"},
+		{name: "http", health: &kipperv1.AppHealth{Type: "http", Path: "/ready"}},
+		{name: "tcp", health: &kipperv1.AppHealth{Type: "tcp"}},
+		{name: "automatic-live", liveness: &kipperv1.AppLiveness{Path: "/livez"}},
+	} {
+		health := tc.health
+		t.Run(tc.name, func(t *testing.T) {
 			app := healthApp(health)
-			app.Name = "shop-" + name
+			app.Spec.Liveness = tc.liveness
+			app.Name = "shop-" + tc.name
 			app.Spec.Route = &kipperv1.AppRoute{}
 			r := &AppReconciler{Client: c, Scheme: testScheme(), SidecarImage: "ghcr.io/getkipper/kipper-sidecar:latest"}
 			built, err := r.buildDeployment(ctx, app, nil, "gen-1", "")
@@ -66,6 +73,8 @@ func TestRolloutShape_SurvivesTheAPIServer(t *testing.T) {
 			assert.True(t, platformShapeEqual(&shaped.Spec.Template, &stored.Spec.Template),
 				"admission adds nothing to the fields Kipper owns:\nbuilt  %+v\nstored %+v",
 				platformShapeOf(&shaped.Spec.Template), platformShapeOf(&stored.Spec.Template))
+			assert.Equal(t, shaped.Spec.Template.Spec.Containers[0].LivenessProbe, stored.Spec.Template.Spec.Containers[0].LivenessProbe)
+			assert.Equal(t, shaped.Spec.Template.Spec.Containers[0].StartupProbe, stored.Spec.Template.Spec.Containers[0].StartupProbe)
 			settles, _, err = templateSettlesAs(ctx, c, &stored, shaped.Spec.Template)
 			require.NoError(t, err)
 			assert.True(t, settles, "a shaped template settles as itself, so nothing churns")

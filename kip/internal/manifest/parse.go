@@ -169,6 +169,11 @@ func Validate(m *Manifest) error {
 				return fmt.Errorf("app %q: health: %w", name, err)
 			}
 		}
+		if app.Liveness != nil {
+			if err := healthcheck.ValidateLivenessPath(app.Liveness.Path); err != nil {
+				return fmt.Errorf("app %q: liveness: %w", name, err)
+			}
+		}
 		if err := validateLinks(app.Links); err != nil {
 			return fmt.Errorf("app %q: %w", name, err)
 		}

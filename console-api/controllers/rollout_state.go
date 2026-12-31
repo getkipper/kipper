@@ -73,6 +73,10 @@ func (r *AppReconciler) observeRollout(ctx context.Context, app *kipperv1.App, d
 	if reason == rollout.NotBecomingReady {
 		message += " " + checkHint(app, &deploy.Spec.Template)
 	}
+	if reason == rollout.PodsNotStarting && livenessCanRestart(app, newPods) {
+		message += fmt.Sprintf(" Kipper also restarts a container that does not answer %s on port %d within %d seconds of starting.",
+			app.Spec.Liveness.Path, app.Spec.Port, livenessStartupSeconds(app))
+	}
 	previous := apimeta.FindStatusCondition(app.Status.Conditions, kipperv1.ConditionRolloutComplete)
 	if reason == rollout.Unschedulable && (previous == nil || previous.Reason != string(rollout.Unschedulable)) && r.Recorder != nil {
 		r.Recorder.Event(app, corev1.EventTypeWarning, "RolloutWaitingForCapacity", message)
@@ -123,26 +127,67 @@ func newestPods(ctx context.Context, reader client.Reader, deploy *appsv1.Deploy
 	return rollout.PodsOf(newest, pods.Items), nil
 }
 
-// checkHint describes the declared or inferred check and suggests next steps.
+// livenessCanRestart reports whether a failed probe could explain an app
+// container's crash loop. CrashLoopBackOff alone cannot identify the cause.
+func livenessCanRestart(app *kipperv1.App, pods []corev1.Pod) bool {
+	if app.Spec.Liveness == nil || isPlaceholder(app) {
+		return false
+	}
+	for i := range pods {
+		if pods[i].DeletionTimestamp != nil {
+			continue
+		}
+		for _, cs := range pods[i].Status.ContainerStatuses {
+			if cs.Name == app.Name && cs.State.Waiting != nil && cs.State.Waiting.Reason == "CrashLoopBackOff" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// checkHint explains which checks a pod must pass and suggests next steps.
 func checkHint(app *kipperv1.App, live *corev1.PodTemplateSpec) string {
+	h := app.Spec.Health
+	if app.Spec.Liveness == nil || isPlaceholder(app) {
+		return readinessHint(app, live)
+	}
+	hint := fmt.Sprintf("The liveness check requests %s on port %d. The pod can become ready only after this path returns HTTP 200-399.", app.Spec.Liveness.Path, app.Spec.Port)
+	switch {
+	case h == nil && storedInference(app, live) != inferredTCP:
+		return fmt.Sprintf("%s Inspect the logs with `kip app logs %s`. To allow more startup time, declare a TCP readiness check with `kip app update %s --health tcp --health-startup-timeout %d`.", hint, app.Name, app.Name, longerStartupTimeout(app))
+	case h != nil && h.Type == "none":
+		return fmt.Sprintf("%s Inspect the logs with `kip app logs %s`. If the startup timeout is below 3600 seconds, extend it with `kip app update %s --health-startup-timeout %d`.", hint, app.Name, app.Name, longerStartupTimeout(app))
+	}
+	return hint + " " + readinessHint(app, live)
+}
+
+// readinessHint describes the declared or inferred readiness check.
+func readinessHint(app *kipperv1.App, live *corev1.PodTemplateSpec) string {
 	h := app.Spec.Health
 	switch {
 	case h == nil && storedInference(app, live) != inferredTCP, h != nil && h.Type == "none":
 		return fmt.Sprintf("The app container has no check. Inspect the pod and its container logs with `kip app logs %s`.", app.Name)
 	case h == nil:
-		return fmt.Sprintf("Kipper checks that port %d accepts connections, because the app's earlier pods did. If this version needs longer to start, declare the check with more time: `kip app update %s --health tcp --health-startup-timeout 600`.", app.Spec.Port, app.Name)
+		return fmt.Sprintf("Kipper checks whether port %d accepts connections because earlier pods accepted them. If this version needs more time to start, set a longer timeout with `kip app update %s --health tcp --health-startup-timeout %d`.", app.Spec.Port, app.Name, longerStartupTimeout(app))
 	case h.Type == "http" && !isPlaceholder(app):
 		port := app.Spec.Port
 		if h.Port != nil {
 			port = *h.Port
 		}
-		return fmt.Sprintf("Kipper runs an HTTP check of %s on port %d. It must return 200-399 when the app is ready. Allow more startup time with `kip app update %s --health-startup-timeout 600`.", h.Path, port, app.Name)
+		return fmt.Sprintf("Kipper runs an HTTP check of %s on port %d. The endpoint must return HTTP 200-399 when the app is ready. If the startup timeout is below 3600 seconds, extend it with `kip app update %s --health-startup-timeout %d`.", h.Path, port, app.Name, longerStartupTimeout(app))
 	}
 	port := app.Spec.Port
 	if h.Port != nil && !isPlaceholder(app) {
 		port = *h.Port
 	}
-	return fmt.Sprintf("Kipper checks that port %d accepts connections. If the app listens only on localhost, bind it to 0.0.0.0. Allow more startup time with `kip app update %s --health-startup-timeout 600`.", port, app.Name)
+	return fmt.Sprintf("Kipper checks that port %d accepts connections. If the app listens only on localhost, bind it to 0.0.0.0. If the startup timeout is below 3600 seconds, extend it with `kip app update %s --health-startup-timeout %d`.", port, app.Name, longerStartupTimeout(app))
+}
+
+// longerStartupTimeout doubles the timeout and limits the suggestion to
+// 600 through 3600 seconds. At the schema maximum it returns the current value.
+func longerStartupTimeout(app *kipperv1.App) int32 {
+	return min(2*livenessStartupSeconds(app), maxStartupTimeoutSeconds)
 }
 
 // healthCheckStatus describes the desired check and whether the live template
