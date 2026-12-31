@@ -34,9 +34,10 @@ type KernelState struct {
 	SignalDenials int
 }
 
-// BlocksContainerSignals reports whether the kernel log contains AppArmor
-// signal denials between container profiles. These can block Go programs from
-// signaling their own threads and hang the Postgres image's startup helper.
+// BlocksContainerSignals reports whether the kernel log shows AppArmor
+// denying signals between processes under containerd's profile. These denials
+// can prevent Go programs from signaling their own threads, causing database
+// startup helpers to hang.
 func (k KernelState) BlocksContainerSignals() bool {
 	return k.SignalDenials > 0
 }

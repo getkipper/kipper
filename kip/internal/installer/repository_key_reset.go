@@ -983,47 +983,126 @@ func veleroStoppedByAReset(client CommandRunner) (bool, error) {
 	return strings.TrimSpace(out) == veleroStoppedByReset+"|0", nil
 }
 
-// veleroChartCheck prints six whitespace-separated fields for veleroChartApplied:
+// refuseK3sMoveDuringReset rejects a server version change while a repository
+// key reset has Velero stopped. A new Helm controller can reapply every chart
+// and restart Velero while the reset is emptying the bucket.
+func refuseK3sMoveDuringReset(client CommandRunner, running, target, rerun string) error {
+	stopped, err := veleroStoppedByAReset(client)
+	if err != nil || !stopped {
+		return err
+	}
+	return fmt.Errorf("an unfinished repository key reset has left Velero stopped. Changing k3s from %s to %s could restart Velero, so kip left k3s unchanged. Run kip backup repository-key reset to finish the reset, then run %s again", running, target, rerun)
+}
+
+// refuseK3sInstallDuringReset compares the running version with the version
+// kip install would start. An interrupted upgrade may already have replaced
+// the binary without restarting the server.
+func refuseK3sInstallDuringReset(client CommandRunner) error {
+	stopped, err := veleroStoppedByAReset(client)
+	if err != nil || !stopped {
+		return err
+	}
+	loads, err := installedK3sVersion(client)
+	if err != nil {
+		return err
+	}
+	if replace, _, err := decideK3sInstall(loads, k3sVersion); err != nil {
+		return err
+	} else if replace {
+		loads = k3sVersion
+	}
+	running, err := runningK3sVersion(client)
+	if err != nil {
+		return err
+	}
+	if running == loads {
+		return nil
+	}
+	return refuseK3sMoveDuringReset(client, running, loads, "kip install")
+}
+
+// veleroChartCheck supplies nine whitespace-separated fields to veleroChartApplied
+// when the install Job is present. A pipe separates values within a field.
 //
 //  1. The hash of the chart's current values.
 //  2. The hash of the values stored by the Helm controller.
-//  3. The expected Job signature: 1|version|repository|namespace|configHash.
-//  4. The actual Job signature, with its succeeded count in place of 1.
+//  3. The expected Job signature, false1|version|repository|namespace|configHash.
+//     The prefix combines suspend=false with one successful completion.
+//  4. The actual Job signature.
 //  5. The Job's arguments.
-//  6. The content ConfigMap's data keys and the values Secret's data keys,
-//     separated by "|".
+//  6. The Job's CONFIG_HASH (empty before helm-controller v0.17.4) and creation time.
+//  7. The content ConfigMap's data keys and the values Secret's data keys.
+//  8. The Helm controller's last write time for the values Secret, followed by
+//     the latest Helm release's status and hash label.
+//  9. The running k3s version, which identifies the bundled Helm controller.
 //
-// Reading the Secret once keeps its values, keys and config hash on the same
-// revision. The config hash uses sorted keys followed by their stored values.
-// The controller hashes ConfigMap data first, so the check requires that data
-// to be empty. A deleting Job's signature includes its deletion timestamp so
-// it cannot match. Older controllers use the values-01_HelmChart.yaml key.
+// Reading the Secret once keeps its values, keys, write time and hash on the
+// same revision. The hash includes each key in sorted order followed by its
+// stored value. The controller hashes ConfigMap data first, so kip requires
+// an empty ConfigMap. Older controllers use the values-01_HelmChart.yaml key.
+//
+// A deletion timestamp or replace-wait annotation prefixes the signature
+// so a Job pending deletion or replacement fails the comparison.
 const veleroChartCheck = `spec=$(kubectl -n kube-system get helmchart velero -o jsonpath='{.spec.valuesContent}' 2>/dev/null | sha256sum | cut -d' ' -f1); ` +
 	`want=$(kubectl -n kube-system get helmchart velero -o jsonpath='{.spec.version}|{.spec.repo}|{.spec.targetNamespace}' 2>/dev/null); ` +
-	`stored=$(kubectl -n kube-system get secret chart-values-velero -o go-template='{{range $k, $v := .data}}{{$k}} {{$v}}{{"\n"}}{{end}}' 2>/dev/null); ` +
+	`secret=$(kubectl -n kube-system get secret chart-values-velero --show-managed-fields -o go-template='{{range .metadata.managedFields}}@ {{.manager}} {{.time}}{{"\n"}}{{end}}{{range $k, $v := .data}}{{$k}} {{$v}}{{"\n"}}{{end}}' 2>/dev/null); ` +
+	`stored=$(printf '%s\n' "$secret" | grep -v '^@'); ` +
+	`written=$(printf '%s\n' "$secret" | awk '$1 == "@" && $2 ~ /^helm-controller/ {print $3}' | sort | tail -n 1); ` +
 	`applied=$(printf '%s\n' "$stored" | awk '$1 == "HelmChartValuesContent" || $1 == "values-01_HelmChart.yaml" {print $2}' | base64 -d 2>/dev/null | sha256sum | cut -d' ' -f1); ` +
 	`config=$(printf '%s\n' "$stored" | tr -d ' \n' | sha256sum | cut -d' ' -f1 | tr a-f A-F); ` +
 	`keys=$(kubectl -n kube-system get configmap chart-content-velero -o go-template='{{range $k, $v := .data}}{{$k}},{{end}}' 2>/dev/null)"|"$(printf '%s\n' "$stored" | awk 'NF {printf "%s,", $1}'); ` +
-	`job=$(kubectl -n kube-system get job helm-install-velero --ignore-not-found -o jsonpath='{.metadata.deletionTimestamp}{.status.succeeded}` +
+	`job=$(kubectl -n kube-system get job helm-install-velero --ignore-not-found -o jsonpath='{.metadata.deletionTimestamp}{.metadata.annotations.helmcharts\.helm\.cattle\.io/replace-wait}{.spec.suspend}{.status.succeeded}` +
 	`|{.spec.template.spec.containers[0].env[?(@.name=="VERSION")].value}` +
 	`|{.spec.template.spec.containers[0].env[?(@.name=="REPO")].value}` +
 	`|{.spec.template.spec.containers[0].env[?(@.name=="TARGET_NAMESPACE")].value}` +
-	`|{.spec.template.metadata.annotations.helmcharts\.helm\.cattle\.io/configHash} {.spec.template.spec.containers[0].args}' 2>/dev/null); ` +
-	`echo "$spec $applied 1|$want|SHA256=$config ${job:-none} $keys"`
+	`|{.spec.template.metadata.annotations.helmcharts\.helm\.cattle\.io/configHash} {.spec.template.spec.containers[0].args}` +
+	` {.spec.template.spec.containers[0].env[?(@.name=="CONFIG_HASH")].value}|{.metadata.creationTimestamp}' 2>/dev/null); ` +
+	`release=$(kubectl -n velero get secret --field-selector type=helm.sh/release.v1 -l owner=helm,name=velero -o jsonpath='{range .items[*]}{.metadata.labels.version} {.metadata.labels.status}|{.metadata.labels.helmcharts\.helm\.cattle\.io/configHash}{"\n"}{end}' 2>/dev/null | sort -n | tail -n 1 | cut -d' ' -f2); ` +
+	`server=$(` + runningK3sVersionCmd + ` 2>/dev/null | tr -d ' \n' | sed -n 's/.*"gitVersion":"\([^"]*\)".*/\1/p'); ` +
+	`echo "$spec $applied false1|$want|SHA256=$config ${job:-none} $keys $written|$release $server"`
 
-// veleroChartApplied reports whether the stored values and successful install
-// Job match the current chart's values, version, repository and namespace.
-// The Job's config hash must also match the stored values. Because kip uses
-// only valuesContent, extra stored data or Job arguments containing --set
-// indicate an unsupported or earlier configuration and return false.
+// veleroChartApplied reports whether a successful install Job matches the
+// current chart version, repository, namespace and stored values. kip uses
+// only valuesContent, so extra stored data or --set arguments indicate an
+// earlier or unsupported configuration and cause the check to return false.
 func veleroChartApplied(client CommandRunner) (bool, error) {
 	out, err := client.Run(veleroChartCheck)
 	if err != nil {
 		return false, failedRead("checking whether the Velero chart is applied", out, err)
 	}
 	f := strings.Fields(out)
-	return len(f) == 6 && f[0] == f[1] && f[2] == f[3] && !strings.Contains(f[4], "--set") &&
-		(f[5] == "|HelmChartValuesContent," || f[5] == "|values-01_HelmChart.yaml,"), nil
+	return len(f) == 9 && f[0] == f[1] && !strings.Contains(f[4], "--set") &&
+		(f[6] == "|HelmChartValuesContent," || f[6] == "|values-01_HelmChart.yaml,") &&
+		veleroJobRanStoredValues(f[2], f[3], f[5], f[7], f[8]), nil
+}
+
+// firstLabelingK3s is the first k3s 1.36 release whose Helm controller
+// labels Helm releases with the configuration hash.
+const firstLabelingK3s = "v1.36.3+k3s1"
+
+// veleroJobRanStoredValues checks whether the install Job used the stored
+// values. Starting with v0.17.4, helm-controller also hashes the Job's pod
+// template, so the stored values alone cannot reproduce the hash. Instead,
+// the latest release must have status "deployed" and a hash label matching
+// the Job's CONFIG_HASH. The controller writes the Secret just before replacing
+// the Job, so its last write time must be known and no later than Job creation.
+//
+// For Jobs without CONFIG_HASH, kip requires matching signatures and a
+// server version older than firstLabelingK3s. Newer controllers must replace
+// these Jobs before kip can confirm the deployment.
+func veleroJobRanStoredValues(want, got, job, release, server string) bool {
+	releaseHash, created, _ := strings.Cut(job, "|")
+	if releaseHash == "" {
+		neverLabels, err := k3sVersionNewer(firstLabelingK3s, server)
+		return err == nil && neverLabels && want == got
+	}
+	written, deployed, _ := strings.Cut(release, "|")
+	return withoutConfigHash(want) == withoutConfigHash(got) && deployed == "deployed|"+releaseHash &&
+		written != "" && written <= created
+}
+
+func withoutConfigHash(signature string) string {
+	return signature[:strings.LastIndex(signature, "|")+1]
 }
 
 // veleroChartInputsCheck prints the Velero HelmChart's spec as JSON, then the

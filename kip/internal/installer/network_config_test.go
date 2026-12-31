@@ -22,6 +22,8 @@ type k3sInstallHost struct {
 	external      string
 	configErr     bool
 	encryptionKey bool
+	resetOpen     bool
+	running       string
 	commands      []string
 	config        string
 	locked        []string
@@ -57,6 +59,12 @@ func (h *k3sInstallHost) Run(cmd string) (string, error) {
 			return "", errors.New("exit status 2")
 		}
 		return h.route, nil
+	}
+	if strings.Contains(cmd, "get deploy velero") && h.resetOpen {
+		return veleroStoppedByReset + "|0", nil
+	}
+	if cmd == runningK3sVersionCmd {
+		return `{"major":"1","gitVersion":"` + h.running + `"}`, nil
 	}
 	if strings.HasPrefix(cmd, "test ! -f /etc/rancher/k3s/config.yaml") {
 		if h.configErr {
@@ -261,6 +269,25 @@ func TestInstallK3sRestartsK3sOnARerun(t *testing.T) {
 		assert.Equal(t, tc.restart, strings.Contains(h.commands[i], "INSTALL_K3S_FORCE_RESTART=true"), tc.name)
 		assert.Equal(t, -1, h.index("systemctl restart k3s"), tc.name)
 	}
+}
+
+func TestInstallK3sWaitsForAnUnfinishedRepositoryKeyResetBeforeMovingK3s(t *testing.T) {
+	h := &k3sInstallHost{installed: true, version: "v1.36.2+k3s1", running: "v1.36.2+k3s1", addrs: publicAddrs, resetOpen: true}
+
+	err := InstallK3s(h, "203.0.113.10", nil, true, false, StorageLonghorn)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "kip backup repository-key reset")
+	assert.Equal(t, -1, h.index("get.k3s.io"))
+	assert.Empty(t, h.config, "nothing is written before the check")
+
+	replaced := &k3sInstallHost{installed: true, running: "v1.36.2+k3s1", addrs: publicAddrs, resetOpen: true}
+	err = InstallK3s(replaced, "203.0.113.10", nil, true, false, StorageLonghorn)
+	require.Error(t, err, "an interrupted update replaced the binary, and the restart would load it")
+	assert.Equal(t, -1, replaced.index("get.k3s.io"))
+
+	same := &k3sInstallHost{installed: true, running: k3sVersion, addrs: publicAddrs, resetOpen: true}
+	require.NoError(t, InstallK3s(same, "203.0.113.10", nil, true, false, StorageLonghorn), "a restart on the same k3s applies no chart")
 }
 
 func TestInstallK3sRestartsK3sItLeavesAtItsVersionOnARerun(t *testing.T) {

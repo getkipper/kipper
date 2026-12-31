@@ -212,9 +212,9 @@ func (c *veleroCluster) Run(cmd string) (string, error) {
 		return out, nil
 	case strings.Contains(cmd, "chart-values-velero"):
 		if c.chartBusy {
-			return "values values 1|12.1.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,", nil
+			return "values values 1|12.1.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1", nil
 		}
-		return "values values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,", nil
+		return "values values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1", nil
 	case strings.Contains(cmd, "delete jobs -l velero.io/repo-name"):
 		if c.helmRaced {
 			c.replicas, c.veleroPods = 1, 1

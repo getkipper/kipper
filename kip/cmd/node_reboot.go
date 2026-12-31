@@ -270,7 +270,7 @@ func (r *nodeReboot) warnAboutKernel() string {
 	}
 	say(r.Out, "  ⚠  Kernel %s blocks signals inside containers (%d AppArmor %s since boot).\n",
 		state.Running, state.SignalDenials, plural(state.SignalDenials, "denial", "denials"))
-	say(r.Out, "     Container programs can hang, and Postgres services may never start.\n")
+	say(r.Out, "     Programs in containers can hang, and Postgres, MySQL, and MongoDB services may never start.\n")
 	say(r.Out, "     %s.\n", hint)
 	say(r.Out, "     Installed: %s\n", strings.Join(state.Installed, ", "))
 	return state.Running
@@ -293,13 +293,9 @@ func (r *nodeReboot) likelyCause(blockingKernel string) string {
 		}
 	}
 	if blockingKernel != "" {
-		cause += fmt.Sprintf(". Kernel %s blocks signals inside containers. Pin a kernel that worked before with '%s', then run '%s'", blockingKernel, r.pinCommand(), r.rebootCommand())
+		cause += fmt.Sprintf(". Kernel %s blocks signals inside containers. %s", blockingKernel, blockedSignalsAdvice(r.hostArg(), r.rebootCommand()))
 	}
 	return cause
-}
-
-func (r *nodeReboot) pinCommand() string {
-	return "kip node kernel pin <version>" + r.hostArg()
 }
 
 // hostArg returns the --host flag for the rebooted worker, or "" for the server.

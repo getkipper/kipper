@@ -23,9 +23,10 @@ the installed kernels of every recorded node, or of one node with --host.
 
 It also counts AppArmor denials of signals sent inside containers since the
 node booted. Some kernels make AppArmor deny these signals, causing programs
-that signal their own threads to hang. This affects the Postgres image's
-startup helper, preventing Postgres services from starting. Pin a kernel that
-worked before and reboot the node to recover.
+that signal their own threads to hang. The startup helpers in the Postgres,
+MySQL, and MongoDB images can hang and prevent these services from starting.
+Run 'kip upgrade --k3s' and reboot the node to recover. If the signals are
+still blocked, pin a kernel that worked before and reboot again.
 
 Examples:
   kip node kernel
@@ -216,9 +217,16 @@ func kernelHint(state installer.KernelState, target, reboot string, booted bool)
 	case pinned:
 		return fmt.Sprintf("Kernel %s is pinned. Run '%s' to boot it", state.Pinned, reboot)
 	case state.BlocksContainerSignals():
-		return fmt.Sprintf("Pin a kernel that worked before with 'kip node kernel pin <version>%s', then run '%s'", target, reboot)
+		return blockedSignalsAdvice(target, reboot)
 	}
 	return ""
+}
+
+// blockedSignalsAdvice recommends upgrading k3s and rebooting before pinning
+// a kernel. The updated AppArmor profile allows these signals. Since containerd
+// reuses a loaded profile with the same name, the new rules take effect at boot.
+func blockedSignalsAdvice(target, reboot string) string {
+	return fmt.Sprintf("Run 'kip upgrade --k3s', then '%s'. If signals are still blocked inside containers, pin a kernel that worked before with 'kip node kernel pin <version>%s' and reboot again", reboot, target)
 }
 
 func runNodeKernelPin(cmd *cobra.Command, args []string) error {

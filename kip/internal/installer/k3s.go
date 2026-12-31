@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -13,15 +14,14 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// k3sVersion is the exact k3s release every install runs. Unpinned installs
-// take whatever get.k3s.io serves that day, so two clusters built a week
-// apart could run different Kubernetes versions and nothing version-dependent
-// (structured authentication needs 1.30+) could be relied on.
-// v1.36.2+k3s1 verified 2026-07-20: stable channel head at
-// https://update.k3s.io/v1-release/channels, published (non-prerelease)
-// GitHub release. INSTALL_K3S_VERSION per
-// https://docs.k3s.io/reference/env-variables.
-const k3sVersion = "v1.36.2+k3s1"
+// k3sVersion pins the release for new installs and supported upgrades.
+// Without a pin, clusters built a week apart could get different Kubernetes
+// versions from get.k3s.io. Structured authentication requires at least 1.30.
+//
+// On December 22, 2026, v1.36.8+k3s1 was a published GitHub release and led
+// the v1.36 channel at https://update.k3s.io/v1-release/channels.
+// See https://docs.k3s.io/reference/env-variables for INSTALL_K3S_VERSION.
+const k3sVersion = "v1.36.8+k3s1"
 
 // k3sVersionRe matches a k3s release tag: vMAJOR.MINOR.PATCH+k3sREVISION.
 var k3sVersionRe = regexp.MustCompile(`^v(\d+)\.(\d+)\.(\d+)\+k3s(\d+)$`)
@@ -62,11 +62,27 @@ func k3sVersionNewer(a, b string) (bool, error) {
 	return false, nil
 }
 
-// k3sVersionProbeCmd reports the installed k3s version with marker lines
-// distinguishing "not installed" from "installed but unable to report a
-// version" — the SSH layer only returns combined output, and a broken binary
-// must not read as absent, because absence authorises a fresh install. The
-// command itself always exits zero.
+const runningK3sVersionCmd = "kubectl get --raw /version"
+
+// runningK3sVersion reads the server version from the Kubernetes API.
+// After a binary replacement, the server runs the old version until it restarts.
+func runningK3sVersion(client CommandRunner) (string, error) {
+	out, err := client.Run(runningK3sVersionCmd)
+	if err != nil {
+		return "", failedRead("reading the running k3s version", out, err)
+	}
+	var answer struct {
+		GitVersion string `json:"gitVersion"`
+	}
+	if err := json.Unmarshal([]byte(out), &answer); err != nil || answer.GitVersion == "" {
+		return "", fmt.Errorf("could not read the running k3s version from %q", strings.TrimSpace(out))
+	}
+	return answer.GitVersion, nil
+}
+
+// k3sVersionProbeCmd exits successfully and uses markers to distinguish a
+// missing binary from a failed version check in the combined SSH output.
+// Only a missing binary permits a fresh install.
 const k3sVersionProbeCmd = "if command -v k3s >/dev/null 2>&1; then k3s --version || echo KIP_K3S_VERSION_FAILED; else echo KIP_K3S_ABSENT; fi"
 
 // parseInstalledK3sVersion interprets k3sVersionProbeCmd output: "" when k3s
@@ -685,9 +701,11 @@ func writeAgentKubeletConfig(client CommandRunner) error {
 // an error. On an existing cluster, k3s is restarted so that it runs with the
 // config written here.
 //
-// The caller must sample k3sPreexisting before installation to ensure existing
-// k3s services reload their configuration and existing CoreDNS deployments
-// restart to pick up resolver changes.
+// Set k3sPreexisting before installation so existing k3s and CoreDNS services
+// restart to load configuration and resolver changes. On existing clusters,
+// hold the node lifecycle lease to prevent a concurrent repository key reset.
+// InstallK3s returns an error if a reset has left Velero stopped and restarting
+// k3s would change the running version.
 //
 // Existing clusters require changeNetwork consent to migrate to WireGuard,
 // otherwise the function returns ErrNetworkChangeNotConfirmed.
@@ -703,6 +721,9 @@ func InstallK3s(client CommandRunner, host string, dnsResolvers []string, k3sPre
 
 	var change NetworkChange
 	if k3sPreexisting {
+		if err := refuseK3sInstallDuringReset(client); err != nil {
+			return err
+		}
 		if change, err = PlanNetworkChange(client); err != nil {
 			return err
 		}
@@ -759,9 +780,8 @@ func InstallK3s(client CommandRunner, host string, dnsResolvers []string, k3sPre
 		return err
 	}
 
-	// The files the apiserver flags reference must exist before k3s starts.
-	// A fresh install starts k3s afterwards, so the policy it just wrote is the
-	// one the API server loads; whether it changed says nothing here.
+	// The API server needs both files at startup. A fresh install loads the
+	// policy on first start, so it only matters that the write succeeded.
 	if _, err := writeAuthnStubAndAuditPolicy(client); err != nil {
 		return err
 	}
@@ -807,11 +827,8 @@ func InstallK3s(client CommandRunner, host string, dnsResolvers []string, k3sPre
 		fmt.Printf("  ⚠  %v\n", err)
 	}
 
-	// CoreDNS only re-reads resolv.conf at startup. On a re-run against an
-	// existing cluster it is already running with the old upstream, so roll
-	// it to pick up the curated file. On a fresh install CoreDNS reads the
-	// file when it first starts, so there is nothing to restart — the
-	// pre-install sample above is what distinguishes the two.
+	// CoreDNS reads resolv.conf at startup. Only an existing deployment
+	// needs a restart to pick up the new resolvers.
 	if k3sPreexisting {
 		if _, err := client.Run("kubectl -n kube-system rollout restart deploy/coredns"); err != nil {
 			fmt.Printf("  ⚠  could not restart CoreDNS (it will pick up the resolvers when it next starts): %v\n", err)
@@ -819,6 +836,17 @@ func InstallK3s(client CommandRunner, host string, dnsResolvers []string, k3sPre
 	}
 
 	return nil
+}
+
+// installK3sStep holds the node lifecycle lease on existing clusters to
+// prevent a repository key reset during installation.
+func installK3sStep(client CommandRunner, host string, dnsResolvers []string, k3sPreexisting, changeNetwork bool, storageMode string) error {
+	if !k3sPreexisting {
+		return InstallK3s(client, host, dnsResolvers, false, changeNetwork, storageMode)
+	}
+	return WithNodeLease(client, "kip install", "k3s", func(c CommandRunner) error {
+		return InstallK3s(c, host, dnsResolvers, true, changeNetwork, storageMode)
+	})
 }
 
 // writeServerK3sConfig writes the server config. A rerun keeps an existing

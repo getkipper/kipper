@@ -73,8 +73,10 @@ to delete. A run that reports the repository key as reset has finished, and
 only its new backups may still be running. Follow them with kip backup list.
 While a reset is unfinished, kip install refuses to set up backups on the
 same bucket, kip upgrade skips Velero, and kip node add leaves the Velero
-chart unchanged. Running kip install to move backups to another bucket
-starts Velero again with the old key, so run the reset again afterward.
+chart unchanged. While the reset keeps Velero stopped, kip install and
+kip upgrade --k3s refuse to change the server's k3s version because the new
+release could restart Velero. Moving backups to another bucket with
+kip install restarts Velero with the old key, so run the reset again afterward.
 
 Examples:
   kip backup repository-key reset
