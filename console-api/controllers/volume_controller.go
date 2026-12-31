@@ -54,6 +54,11 @@ func (r *VolumeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		if err := r.syncAppVolumes(ctx, &vol); err != nil {
 			return ctrl.Result{}, fmt.Errorf("detaching volume from apps: %w", err)
 		}
+		// A holder restored from a backup may not have an owner yet, so garbage
+		// collection would leave it running on the claim.
+		if err := r.holders().remove(ctx, volumeHolderTarget(&vol)); err != nil {
+			return ctrl.Result{}, fmt.Errorf("removing backup holder: %w", err)
+		}
 		controllerutil.RemoveFinalizer(&vol, volumeFinalizer)
 		return ctrl.Result{}, r.Update(ctx, &vol)
 	}

@@ -345,7 +345,8 @@ func (s storageConverter) waitForDetach(ctx context.Context, pvc *corev1.Persist
 }
 
 // claimUsers returns sorted names of active pods in pvc's namespace that
-// mount the claim, excluding the service's StatefulSet pods and backup holder.
+// mount the claim, excluding the service's StatefulSet pods and both backup
+// holder names.
 // Pods being deleted are returned separately as terminating because they
 // keep the volume attached until termination finishes.
 func (s storageConverter) claimUsers(ctx context.Context, pvc *corev1.PersistentVolumeClaim) (users, terminating []string, err error) {
@@ -356,7 +357,7 @@ func (s storageConverter) claimUsers(ctx context.Context, pvc *corev1.Persistent
 	for i := range pods.Items {
 		p := &pods.Items[i]
 		ended := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
-		if ended || (s.Holder != "" && p.Name == s.Holder) || s.ownPod(p) || !mountsClaim(p, pvc.Name) {
+		if ended || slices.Contains(s.Holders, p.Name) || s.ownPod(p) || !mountsClaim(p, pvc.Name) {
 			continue
 		}
 		if p.DeletionTimestamp != nil {

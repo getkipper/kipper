@@ -26,12 +26,15 @@ const (
 
 	// projectHolderName differs from every Volume holder's name, because a
 	// Volume named uploads has a claim of the same name.
-	projectHolderName = "shared-uploads-holder"
+	projectHolderName = "0--shared-uploads-holder"
+
+	// earlierProjectHolderName identifies project holders from Kipper 0.48 and earlier.
+	earlierProjectHolderName = "shared-uploads-holder"
 )
 
 func projectHolderTarget(project *kipperv1.Project, ns string) holderTarget {
 	return holderTarget{
-		owner: project, kind: "Project", namespace: ns, pod: projectHolderName, claim: sharedUploadsClaim,
+		owner: project, kind: "Project", namespace: ns, pod: projectHolderName, earlierPod: earlierProjectHolderName, claim: sharedUploadsClaim,
 		labels: map[string]string{
 			kipperLabel:         kipperValue,
 			labels.ResourceType: labels.ResourceTypeVolumeHolder,

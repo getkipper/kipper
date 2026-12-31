@@ -907,10 +907,10 @@ func (r *ProjectReconciler) reconcileSharedStorage(ctx context.Context, project 
 }
 
 // sharedConverter configures copy changes for project's shared storage.
-// It identifies Kipper's backup holder so holder reconciliation can stop it
-// for the change.
+// Both holder names are exempt from the check for other claim users because
+// holder reconciliation stops those pods during the change.
 func (r *ProjectReconciler) sharedConverter(project *kipperv1.Project) storageConverter {
-	return storageConverter{Reader: r.longhornReader(), Writer: r.Client, Commands: projectStorageCommands(project.Name), Holder: projectHolderName}
+	return storageConverter{Reader: r.longhornReader(), Writer: r.Client, Commands: projectStorageCommands(project.Name), Holders: []string{projectHolderName, earlierProjectHolderName}}
 }
 
 // followRetainedSharedClaim releases a retained shared claim from a copy-change

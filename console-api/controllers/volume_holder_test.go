@@ -17,6 +17,7 @@ import (
 	k8slabels "k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -76,7 +77,7 @@ func (h *holderHarness) reconcile(t *testing.T) ctrl.Result {
 func (h *holderHarness) holder(t *testing.T) (*corev1.Pod, bool) {
 	t.Helper()
 	var pod corev1.Pod
-	err := h.client.Get(context.Background(), types.NamespacedName{Name: "volume-holder-uploads", Namespace: holderTestNamespace}, &pod)
+	err := h.client.Get(context.Background(), types.NamespacedName{Name: volumeHolderName("uploads"), Namespace: holderTestNamespace}, &pod)
 	if apierrors.IsNotFound(err) {
 		return nil, false
 	}
@@ -408,7 +409,7 @@ func TestVolumeHolderJudgesAPodOutsideTheCache(t *testing.T) {
 	res := h.reconcile(t)
 
 	var pod corev1.Pod
-	require.NoError(t, direct.Get(context.Background(), types.NamespacedName{Name: "volume-holder-uploads", Namespace: holderTestNamespace}, &pod))
+	require.NoError(t, direct.Get(context.Background(), types.NamespacedName{Name: volumeHolderName("uploads"), Namespace: holderTestNamespace}, &pod))
 	assert.Equal(t, types.UID("squatter"), pod.UID)
 	cond := h.holderCondition(t)
 	require.NotNil(t, cond)
@@ -778,4 +779,144 @@ func TestVolumeHolderStopsForACopyChange(t *testing.T) {
 	h.reconcile(t)
 	_, ok := h.holder(t)
 	assert.True(t, ok, "a restore is never interrupted for a copy change")
+}
+
+func TestHolderPodsSortBeforeAppPods(t *testing.T) {
+	// Velero uses the first running pod in name order that mounts the claim.
+	// Drills skip app pods, so the holder must sort ahead of them.
+	for _, holder := range []string{volumeHolderName("zebra"), projectHolderName} {
+		for _, pod := range []string{"a-0", "0-api-7ffb75c646-zwsm2", "shop-7ffb75c646-zwsm2"} {
+			assert.Less(t, holder, pod)
+		}
+		assert.Empty(t, validation.IsDNS1123Subdomain(holder))
+	}
+	assert.NotEqual(t, projectHolderName, volumeHolderName("uploads"))
+}
+
+// earlierHolder models a running Kipper 0.48 holder whose name sorts after
+// common app names.
+func earlierHolder(vol *kipperv1.Volume) *corev1.Pod {
+	pod := buildVolumeHolder(vol)
+	pod.Name = "volume-holder-" + vol.Name
+	pod.OwnerReferences = []metav1.OwnerReference{volumeControllerRef(vol)}
+	markHolderReady(pod)
+	return pod
+}
+
+func markHolderReady(pod *corev1.Pod) {
+	pod.Status.Phase = corev1.PodRunning
+	pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+}
+
+func (h *holderHarness) hasPod(t *testing.T, name string) bool {
+	t.Helper()
+	err := h.client.Get(context.Background(), types.NamespacedName{Name: name, Namespace: holderTestNamespace}, &corev1.Pod{})
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	require.NoError(t, err)
+	return true
+}
+
+func TestAnEarlierHolderKeepsItsNameUntilOldBackupsExpired(t *testing.T) {
+	for name, age := range map[string]time.Duration{"new": time.Hour, "old": earlierHolderKeep + time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			vol := sharedVolume()
+			ready := buildVolumeHolder(vol)
+			ready.OwnerReferences = []metav1.OwnerReference{volumeControllerRef(vol)}
+			ready.CreationTimestamp = metav1.NewTime(time.Now().Add(-age))
+			markHolderReady(ready)
+			h := newHolderHarness(t, interceptor.Funcs{}, vol, sharedClaim(vol), ready, earlierHolder(vol))
+			h.reconcile(t)
+			assert.Equal(t, name == "new", h.hasPod(t, "volume-holder-uploads"))
+			assert.Equal(t, metav1.ConditionTrue, h.holderCondition(t).Status)
+		})
+	}
+}
+
+func TestAPodOfSomethingElseUnderTheEarlierNameIsKept(t *testing.T) {
+	vol := sharedVolume()
+	ready := buildVolumeHolder(vol)
+	ready.OwnerReferences = []metav1.OwnerReference{volumeControllerRef(vol)}
+	markHolderReady(ready)
+	foreign := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "volume-holder-uploads", Namespace: holderTestNamespace}}
+	h := newHolderHarness(t, interceptor.Funcs{}, vol, sharedClaim(vol), ready, foreign)
+	h.reconcile(t)
+	assert.True(t, h.hasPod(t, "volume-holder-uploads"))
+}
+
+func TestAnEarlierHolderReleasesTheVolumeForACopyChange(t *testing.T) {
+	vol := sharedVolume()
+	pvc := sharedClaim(vol)
+	pvc.Annotations = map[string]string{platform.CopyChangeStopAnnotation: `{"at":"2026-10-24T11:59:00Z"}`}
+	h := newHolderHarness(t, interceptor.Funcs{}, vol, pvc, earlierHolder(vol))
+	h.reconcile(t)
+	assert.False(t, h.hasPod(t, "volume-holder-uploads"))
+}
+
+func TestARestoringEarlierHolderStaysTheHolder(t *testing.T) {
+	vol := sharedVolume()
+	restoring := restoredHolder()
+	restoring.Name = "volume-holder-uploads"
+	restoring.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+	ready := buildVolumeHolder(vol)
+	ready.OwnerReferences = []metav1.OwnerReference{volumeControllerRef(vol)}
+	markHolderReady(ready)
+
+	h := newHolderHarness(t, interceptor.Funcs{}, vol, sharedClaim(vol), restoring.DeepCopy())
+	h.reconcile(t)
+	_, ok := h.holder(t)
+	assert.False(t, ok, "no second holder starts while the files are being restored")
+	assert.Equal(t, "Restoring", h.holderCondition(t).Reason)
+	assert.True(t, h.owned(t, "volume-holder-uploads"), "the restored holder is adopted")
+
+	// The volume is in use here, so an older backup must not overwrite it.
+	vol = sharedVolume()
+	h = newHolderHarness(t, interceptor.Funcs{}, ready, vol, sharedClaim(vol), restoring.DeepCopy())
+	h.reconcile(t)
+	assert.False(t, h.hasPod(t, "volume-holder-uploads"))
+	assert.Equal(t, metav1.ConditionTrue, h.holderCondition(t).Status)
+}
+
+func TestAnEarlierHolderKeepsRunningWhenItsReplacementIsRefused(t *testing.T) {
+	vol := sharedVolume()
+	full := interceptor.Funcs{Create: func(context.Context, crclient.WithWatch, crclient.Object, ...crclient.CreateOption) error {
+		return apierrors.NewForbidden(corev1.Resource("pods"), "holder", errors.New("exceeded quota"))
+	}}
+	h := newHolderHarness(t, full, vol, sharedClaim(vol), earlierHolder(vol))
+	h.reconcile(t)
+	assert.True(t, h.hasPod(t, "volume-holder-uploads"))
+	cond := h.holderCondition(t)
+	assert.Equal(t, "CreateRejected", cond.Reason)
+	assert.Contains(t, cond.Message, "The earlier one keeps running")
+}
+
+func TestAnEarlierHolderWithoutAnOwnerIsAdopted(t *testing.T) {
+	vol := sharedVolume()
+	earlier := earlierHolder(vol)
+	earlier.OwnerReferences = nil
+	h := newHolderHarness(t, interceptor.Funcs{}, vol, sharedClaim(vol), earlier)
+	h.reconcile(t)
+	assert.True(t, h.owned(t, "volume-holder-uploads"))
+}
+
+func (h *holderHarness) owned(t *testing.T, name string) bool {
+	t.Helper()
+	var pod corev1.Pod
+	require.NoError(t, h.client.Get(context.Background(), types.NamespacedName{Name: name, Namespace: holderTestNamespace}, &pod))
+	return metav1.GetControllerOf(&pod) != nil
+}
+
+func TestDeletingAVolumeRemovesAHolderWithoutAnOwner(t *testing.T) {
+	for _, name := range []string{"volume-holder-uploads", volumeHolderName("uploads")} {
+		vol := sharedVolume()
+		deleted := metav1.Now()
+		vol.DeletionTimestamp = &deleted
+		vol.Finalizers = []string{volumeFinalizer}
+		pod := restoredHolder()
+		pod.Name = name
+		h := newHolderHarness(t, interceptor.Funcs{}, vol, sharedClaim(vol), pod)
+		h.reconcile(t)
+		assert.False(t, h.hasPod(t, name), name)
+	}
 }

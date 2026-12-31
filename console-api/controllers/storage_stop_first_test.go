@@ -545,7 +545,7 @@ func TestAVolumeIsStoppedOnlyOnceNothingElseUsesIt(t *testing.T) {
 			lhAttachmentObj(""), dbDataClaim()}, objs...)...)...)
 	}
 	sc, c := converterFor(t, world(claimPod("app-7d9", "worker-1"))...)
-	sc.Holder = "holder"
+	sc.Holders = []string{"holder", "earlier-holder"}
 	sc.Commands = volumeStorageCommands("files")
 	cond := convertDB(t, sc, 1)
 	assert.Equal(t, kipperv1.StorageCopiesBlocked, cond.Reason)
@@ -554,7 +554,7 @@ func TestAVolumeIsStoppedOnlyOnceNothingElseUsesIt(t *testing.T) {
 	assert.Nil(t, stopOf(t, c))
 
 	sc, c = converterFor(t, world(claimPod("holder", "worker-1"))...)
-	sc.Holder = "holder"
+	sc.Holders = []string{"holder", "earlier-holder"}
 	cond = convertDB(t, sc, 1)
 	assert.Equal(t, kipperv1.StorageCopiesConversionPending, cond.Reason)
 
