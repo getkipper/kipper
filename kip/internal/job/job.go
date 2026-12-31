@@ -29,19 +29,21 @@ const (
 	kipperValue = "kipper"
 )
 
-// Options describes a job to create.
+// Options describes a job to create. Schedule requires a cron expression,
+// while Run ignores the schedule for one-off jobs.
 type Options struct {
 	Name      string
 	Namespace string
 	Image     string
 	Command   []string
-	Schedule  string // cron expression, empty for one-off
+	Schedule  string
 }
 
-// Status holds summary info for a job as displayed in `kip job list`.
+// Status summarizes a "job" or "cronjob" for display. A restored one-off job
+// with an unknown outcome appears as "not started" when Kipper skips it.
 type Status struct {
 	Name     string
-	Type     string // "cronjob" or "job"
+	Type     string
 	Schedule string
 	Last     string
 	Status   string
@@ -110,7 +112,9 @@ func (m *Manager) Schedule(ctx context.Context, opts Options) error {
 	return nil
 }
 
-// List returns all jobs in a namespace by reading Job CRs.
+// List returns Kipper jobs in API list order, or an empty slice if none
+// match. An empty namespace includes all namespaces. A missing dynamic
+// client or a failed lookup returns an error.
 func (m *Manager) List(ctx context.Context, namespace string) ([]Status, error) {
 	if m.Dynamic == nil {
 		return nil, fmt.Errorf("job manager is not configured with a dynamic client")
@@ -265,6 +269,10 @@ func jobStatusFromCR(cr *unstructured.Unstructured) Status {
 		phase = "Pending"
 	}
 
+	if runSkipped(cr) {
+		phase = "not started"
+	}
+
 	last := "never"
 	if lastRun, found, _ := unstructured.NestedString(cr.Object, "status", "lastRun"); found && lastRun != "" {
 		if t, err := time.Parse(time.RFC3339, lastRun); err == nil {
@@ -279,6 +287,17 @@ func jobStatusFromCR(cr *unstructured.Unstructured) Status {
 		Last:     last,
 		Status:   strings.ToLower(phase),
 	}
+}
+
+// runSkipped reports whether Kipper skipped a restored one-off job.
+func runSkipped(cr *unstructured.Unstructured) bool {
+	conditions, _, _ := unstructured.NestedSlice(cr.Object, "status", "conditions")
+	for _, c := range conditions {
+		if m, ok := c.(map[string]interface{}); ok && m["type"] == "RunSkipped" && m["status"] == "True" {
+			return true
+		}
+	}
+	return false
 }
 
 func nativeJobStatus(j batchv1.Job) string {

@@ -293,6 +293,44 @@ func matchNamespace(pattern, namespace string) (matched, certain bool) {
 	return matched, err == nil
 }
 
+// PodReplacedAnnotation marks a cancellation request for a volume restore
+// whose original pod disappeared or was replaced.
+const PodReplacedAnnotation = "kipper.run/pod-replaced"
+
+// jobRunLabel identifies pods created by the Kubernetes Job controller.
+const jobRunLabel = "batch.kubernetes.io/job-name"
+
+// RestoreJobsWithoutRunning sets restoreStatus on a non-nil Velero Restore
+// spec to preserve Kipper Job outcomes. By default, Velero drops custom
+// resource status and can rerun failed or unfinished batch Jobs.
+//
+// Pass the restore's resource filter as requested, or an empty slice for all
+// resources. Explicitly requesting "jobs" or "jobs.batch" leaves the resource
+// exclusions and selector unchanged. Otherwise, the function excludes batch
+// Jobs and, if pods are in scope, replaces labelSelector to exclude objects
+// with the Job pod label. Velero applies this selector to every resource kind
+// and rejects it in combination with orLabelSelectors.
+func RestoreJobsWithoutRunning(spec map[string]interface{}, requested []string) {
+	spec["restoreStatus"] = map[string]interface{}{"includedResources": []interface{}{"jobs.kipper.run"}}
+	pods := len(requested) == 0
+	for _, r := range requested {
+		switch strings.TrimSpace(r) {
+		case "jobs", "jobs.batch":
+			return
+		case "pods", "*":
+			pods = true
+		}
+	}
+	excluded, _ := spec["excludedResources"].([]interface{})
+	spec["excludedResources"] = append(excluded, "jobs.batch")
+	if !pods {
+		return
+	}
+	spec["labelSelector"] = map[string]interface{}{"matchExpressions": []interface{}{
+		map[string]interface{}{"key": jobRunLabel, "operator": "DoesNotExist"},
+	}}
+}
+
 // Unfinished reports whether a Backup in phase may still write data. Completed,
 // PartiallyFailed, Failed, FailedValidation and Deleting return false. All other
 // phases return true, including unknown phases and an empty phase before Velero

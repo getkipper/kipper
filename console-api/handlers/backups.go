@@ -228,7 +228,9 @@ func (b *Backups) Create(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]string{"status": "created", "name": req.Name})
 }
 
-// Restore creates a restore from a backup.
+// Restore submits a Velero restore and returns its name without waiting for
+// completion. The optional body limits namespaces and resources. Batch Jobs
+// are excluded unless the request explicitly includes jobs or jobs.batch.
 // POST /api/v1/backups/{name}/restore
 func (b *Backups) Restore(w http.ResponseWriter, r *http.Request) {
 	if b.refuseWithoutBackups(w, r) {
@@ -236,12 +238,9 @@ func (b *Backups) Restore(w http.ResponseWriter, r *http.Request) {
 	}
 	backupName := r.PathValue("name")
 	if backupName == "" {
-		// Chi uses URLParam
 		backupName = r.URL.Query().Get("name")
 	}
 
-	// Try to get backup name from chi
-	// The route is /backups/{backup}/restore
 	parts := strings.Split(r.URL.Path, "/")
 	for i, p := range parts {
 		if p == "backups" && i+1 < len(parts) {
@@ -259,7 +258,7 @@ func (b *Backups) Restore(w http.ResponseWriter, r *http.Request) {
 		Namespace string `json:"namespace"`
 		Resources string `json:"resources"`
 	}
-	// Body is optional — empty body means restore everything
+	// An empty body keeps the default restore scope.
 	_ = decodeJSON(r, &req)
 
 	restoreName := "restore-" + backupName + "-" + time.Now().Format("150405")
@@ -273,13 +272,16 @@ func (b *Backups) Restore(w http.ResponseWriter, r *http.Request) {
 	if req.Namespace != "" {
 		spec["includedNamespaces"] = []interface{}{req.Namespace}
 	}
+	var requested []string
 	if req.Resources != "" {
+		requested = strings.Split(req.Resources, ",")
 		var resList []interface{}
-		for _, r := range strings.Split(req.Resources, ",") {
+		for _, r := range requested {
 			resList = append(resList, strings.TrimSpace(r))
 		}
 		spec["includedResources"] = resList
 	}
+	backupscope.RestoreJobsWithoutRunning(spec, requested)
 
 	restore := &unstructured.Unstructured{
 		Object: map[string]interface{}{

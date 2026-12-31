@@ -33,6 +33,7 @@ import (
 
 	"github.com/getkipper/kipper/controller/pkg/secretname"
 	"github.com/getkipper/kipper/kip/internal/auth"
+	"github.com/getkipper/kipper/kip/internal/config"
 	"github.com/getkipper/kipper/kip/internal/deployer"
 	"github.com/getkipper/kipper/kip/internal/installer"
 	"github.com/getkipper/kipper/kip/internal/manifest"
@@ -820,45 +821,13 @@ func runAppRebuild(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("app %q has no git source configured: deploy with --git first", appName)
 	}
 
-	// Get auth token
-	store, err := auth.Load()
-	if err != nil {
-		return fmt.Errorf("loading auth: %w", err)
-	}
-
-	token, err := store.Token(cluster.Domain, cluster.DexHost())
+	job, err := requestRebuild(ctx, cluster, ns, appName, commit)
 	if err != nil {
 		return err
 	}
 
-	// Call the console-api rebuild endpoint with auth
-	consoleAPI := fmt.Sprintf("https://%s", cluster.ConsoleAPIHost())
-	body, _ := json.Marshal(map[string]string{"commit": commit})
-	url := fmt.Sprintf("%s/api/v1/projects/%s/apps/%s/rebuild", consoleAPI, ns, appName)
-
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("calling rebuild API: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode == http.StatusUnauthorized {
-		return authRejectedError(ctx, cluster)
-	}
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("rebuild failed: %s", string(respBody))
-	}
-
-	var result map[string]interface{}
-	_ = json.NewDecoder(resp.Body).Decode(&result)
-
 	fmt.Printf("\n  ✔  Build triggered for %s\n", appName)
-	if job, ok := result["job"].(string); ok {
+	if job != "" {
 		fmt.Printf("     Job: %s\n", job)
 	}
 	fmt.Printf("     Stream logs: kip app build-logs %s --project %s", appName, project)
@@ -868,6 +837,47 @@ func runAppRebuild(cmd *cobra.Command, args []string) error {
 	fmt.Printf("\n\n")
 
 	return nil
+}
+
+// requestRebuild asks the console API to build the app from its Git source and
+// returns the build Job's name, or "" when the API does not report it. An empty
+// commit lets the API choose the image tag.
+func requestRebuild(ctx context.Context, cluster *config.Cluster, namespace, appName, commit string) (string, error) {
+	store, err := auth.Load()
+	if err != nil {
+		return "", fmt.Errorf("loading auth: %w", err)
+	}
+	token, err := store.Token(cluster.Domain, cluster.DexHost())
+	if err != nil {
+		return "", err
+	}
+
+	body, _ := json.Marshal(map[string]string{"commit": commit})
+	url := fmt.Sprintf("https://%s/api/v1/projects/%s/apps/%s/rebuild", cluster.ConsoleAPIHost(), namespace, appName)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("calling rebuild API: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return "", authRejectedError(ctx, cluster)
+	}
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("rebuild failed: %s", string(respBody))
+	}
+	var result struct {
+		Job string `json:"job"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&result)
+	return result.Job, nil
 }
 
 // latestBuildPod returns the most recent build Pod for an app.

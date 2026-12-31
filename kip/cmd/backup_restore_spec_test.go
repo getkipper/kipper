@@ -63,3 +63,14 @@ func TestRestoreSpecRefusesClusterObjectsIntoAMappedCopy(t *testing.T) {
 	_, err := restoreSpec("nightly", "", "", "shop:shop-restored", true, false)
 	assert.Error(t, err)
 }
+
+func TestRestoreSpecDoesNotRepeatJobRuns(t *testing.T) {
+	spec, err := restoreSpec("nightly", "", "", "", true, false)
+	require.NoError(t, err)
+	assert.Contains(t, spec["excludedResources"], "jobs.batch")
+	assert.Contains(t, spec, "restoreStatus")
+
+	spec, err = restoreSpec("nightly", "", "jobs", "", false, false)
+	require.NoError(t, err)
+	assert.NotContains(t, spec["excludedResources"], "jobs.batch")
+}

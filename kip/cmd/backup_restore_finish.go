@@ -14,41 +14,53 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
 
+	"github.com/getkipper/kipper/kip/internal/config"
 	"github.com/getkipper/kipper/kip/internal/service"
 	"github.com/getkipper/kipper/kip/internal/velerolabel"
 )
 
 const restoreWaitLimit = 4 * time.Hour
 
+// restoreState records the Velero result and destination namespaces.
+// An empty scope includes all namespaces.
 type restoreState struct {
 	Phase, Reason string
-	// Scope contains destination namespaces; empty means unrestricted.
-	Scope []string
+	Errors        int64
+	Scope         []string
 }
 
 type restoredSecret struct {
 	Namespace, Name string
 }
 
+// restoreSteps supplies the operations for finishRestore. Without a terminal,
+// ask is nil. The waited callback releases the interrupt handler before the
+// credential audit and any prompts.
 type restoreSteps struct {
-	phase    func(context.Context) (restoreState, error)
-	pause    func(context.Context) error
-	restored func(context.Context) ([]restoredSecret, error)
-	audit    func(context.Context, string) (service.CredentialAudit, error)
-	repair   func(context.Context, string, service.CredentialAudit) ([]string, error)
-	// ask is nil without a terminal.
-	ask func(string) bool
-	// waited releases the wait-specific interrupt handler before auditing or prompting.
-	waited func()
+	phase         func(context.Context) (restoreState, error)
+	pause         func(context.Context) error
+	restored      func(context.Context) ([]restoredSecret, error)
+	audit         func(context.Context, string) (service.CredentialAudit, error)
+	repair        func(context.Context, string, service.CredentialAudit) ([]string, error)
+	ask           func(string) bool
+	replaced      func(context.Context) ([]replacedVolume, error)
+	missingImages func(context.Context, []string) (missing, unknown []builtApp, err error)
+	rebuild       func(context.Context, builtApp) error
+	waited        func()
+	// partialBackup is true when the source backup may lack data.
+	partialBackup bool
 }
 
 const restoreReadRetries = 5
 
 // errWaitStopped tells the caller to print follow-up commands for the restore.
-var errWaitStopped = errors.New("stopped waiting; the restore continues on the cluster")
+var errWaitStopped = errors.New("stopped waiting. The restore continues on the cluster")
 
-// finishRestore waits for completion and offers credential repair, including after
-// partial failure. A partially failed restore returns an error even if repair succeeds.
+// finishRestore waits for Velero and offers credential repair even after a
+// partial failure. It requests rebuilds for missing Git app images on
+// success, unless the source backup was incomplete.
+// A partial failure counts as success only if skipped platform volumes explain
+// every restore error. Otherwise it returns an error even if repairs succeed.
 func finishRestore(ctx context.Context, s restoreSteps, out io.Writer, repair bool, org string) error {
 	var state restoreState
 	last := ""
@@ -78,6 +90,9 @@ func finishRestore(ctx context.Context, s restoreSteps, out io.Writer, repair bo
 			if reason == "" {
 				reason = "Velero gave no reason"
 			}
+			if state.Phase == "Failed" {
+				return fmt.Errorf("the restore ended with status Failed: %s. If the restore had already started, apps and services may be running with incomplete data. Check the restored apps and services before using them", reason)
+			}
 			return fmt.Errorf("the restore ended %s: %s", state.Phase, reason)
 		}
 		if err := s.pause(ctx); err != nil {
@@ -89,15 +104,16 @@ func finishRestore(ctx context.Context, s restoreSteps, out io.Writer, repair bo
 		s.waited()
 	}
 
-	err := reattachRestored(ctx, s, state.Scope, out, repair, org)
-	if state.Phase == "PartiallyFailed" {
-		return errors.Join(err, errors.New("the restore ended PartiallyFailed: resources or volume data may be incomplete; check the restored projects before using them"))
+	complete := state.Phase == "Completed" || reportReplacedVolumes(ctx, s, state.Errors, out)
+	err := errors.Join(reattachRestored(ctx, s, state.Scope, out, repair, org), rebuildMissingImages(ctx, s, state.Scope, out, org, complete && !s.partialBackup))
+	if !complete {
+		return errors.Join(err, errors.New("the restore ended with status PartiallyFailed. Resources or volume data may be incomplete. Check the restored projects before using them"))
 	}
 	return err
 }
 
 // reattachRestored offers repair for restored credentials within the destination scope.
-// Repair requires consent through the flag or prompt; matching services may already exist.
+// Existing services may match, so repair requires consent through the flag or prompt.
 func reattachRestored(ctx context.Context, s restoreSteps, scope []string, out io.Writer, repair bool, org string) error {
 	labelled, err := s.restored(ctx)
 	if err != nil {
@@ -199,12 +215,12 @@ func reattachRestored(ctx context.Context, s restoreSteps, scope []string, out i
 		}
 	}
 	if len(unfixable) > 0 {
-		return fmt.Errorf("kip cannot re-attach the credentials of %s; run kip service credentials for those projects to see why", strings.Join(unfixable, ", "))
+		return fmt.Errorf("kip cannot reattach credentials for %s. Run kip service credentials for those projects to see why", strings.Join(unfixable, ", "))
 	}
 	return nil
 }
 
-func clusterRestoreSteps(dyn dynamic.Interface, mgr *service.Manager, restoreName string, ask func(string) bool) restoreSteps {
+func clusterRestoreSteps(dyn dynamic.Interface, mgr *service.Manager, restoreName string, ask func(string) bool, cluster *config.Cluster) restoreSteps {
 	return restoreSteps{
 		phase: func(ctx context.Context) (restoreState, error) {
 			r, err := dyn.Resource(restoreGVR).Namespace("velero").Get(ctx, restoreName, metav1.GetOptions{})
@@ -237,6 +253,19 @@ func clusterRestoreSteps(dyn dynamic.Interface, mgr *service.Manager, restoreNam
 		audit:  mgr.AuditCredentials,
 		repair: mgr.RepairCredentials,
 		ask:    ask,
+		replaced: func(ctx context.Context) ([]replacedVolume, error) {
+			return readReplacedVolumes(ctx, dyn, restoreName)
+		},
+		missingImages: func(ctx context.Context, scope []string) ([]builtApp, []builtApp, error) {
+			return readMissingImages(ctx, mgr.Client, dyn, restoreName, scope)
+		},
+		rebuild: func(ctx context.Context, a builtApp) error {
+			if err := requireUnchanged(ctx, dyn, a); err != nil {
+				return err
+			}
+			_, err := requestRebuild(ctx, cluster, a.Namespace, a.Name, "")
+			return err
+		},
 	}
 }
 
@@ -244,11 +273,12 @@ func restoreStateOf(r *unstructured.Unstructured) restoreState {
 	var s restoreState
 	s.Phase, _, _ = unstructured.NestedString(r.Object, "status", "phase")
 	s.Reason, _, _ = unstructured.NestedString(r.Object, "status", "failureReason")
+	s.Errors, _, _ = unstructured.NestedInt64(r.Object, "status", "errors")
 	included, _, _ := unstructured.NestedStringSlice(r.Object, "spec", "includedNamespaces")
 	mapping, _, _ := unstructured.NestedStringMap(r.Object, "spec", "namespaceMapping")
 	for _, ns := range included {
 		if ns == "*" {
-			return restoreState{Phase: s.Phase, Reason: s.Reason}
+			return restoreState{Phase: s.Phase, Reason: s.Reason, Errors: s.Errors}
 		}
 		if target, ok := mapping[ns]; ok {
 			ns = target
@@ -261,7 +291,7 @@ func restoreStateOf(r *unstructured.Unstructured) restoreState {
 // credentialsCommandFor checks namespace resolution before suggesting a project command.
 func credentialsCommandFor(ns, org string, repair bool) string {
 	if org != "" && !strings.HasPrefix(ns, org+"-") {
-		return fmt.Sprintf("namespace %s is outside organization %s; kip service credentials requires a namespace in this organization", ns, org)
+		return fmt.Sprintf("namespace %s is outside organization %s. kip service credentials requires a namespace in this organization", ns, org)
 	}
 	cmd := "kip service credentials --project " + ns
 	if repair {

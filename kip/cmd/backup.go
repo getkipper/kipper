@@ -511,8 +511,9 @@ func runBackupRestore(cmd *cobra.Command, args []string) error {
 	mgr := &service.Manager{Client: k8sClient.Clientset(), Dynamic: k8sClient.Dynamic()}
 	waitCtx, cancel := context.WithTimeout(cmd.Context(), restoreWaitLimit)
 	defer cancel()
-	steps := clusterRestoreSteps(k8sClient.Dynamic(), mgr, restoreName, ask)
+	steps := clusterRestoreSteps(k8sClient.Dynamic(), mgr, restoreName, ask, cluster)
 	steps.waited = func() { signal.Stop(interrupts) }
+	steps.partialBackup = partial
 	err = finishRestore(waitCtx, steps, os.Stdout, repairCredentials, cluster.Org)
 	if errors.Is(err, errWaitStopped) {
 		fmt.Print(follow)
@@ -598,9 +599,12 @@ func restoreSpec(backupName, namespace, resources, mapping string, clusterResour
 	if namespace != "" {
 		spec["includedNamespaces"] = []interface{}{namespace}
 	}
+	var requested []string
 	if resources != "" {
-		spec["includedResources"] = strings.Split(resources, ",")
+		requested = strings.Split(resources, ",")
+		spec["includedResources"] = requested
 	}
+	backupscope.RestoreJobsWithoutRunning(spec, requested)
 	if mapping != "" {
 		source, target, ok := strings.Cut(mapping, ":")
 		if !ok || source == target || len(validation.IsDNS1123Label(source)) > 0 || len(validation.IsDNS1123Label(target)) > 0 {
