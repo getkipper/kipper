@@ -541,7 +541,7 @@ func (r *VolumeReconciler) reportStorageCopies(ctx context.Context, vol *kipperv
 	commands := volumeStorageCommands(vol.Name)
 	if owned, _ := claimProvenance(pvc, vol); owned {
 		var err error
-		sc := storageConverter{Reader: r.longhornReader(), Writer: r.Client, Commands: commands, Holder: volumeHolderName(vol.Name)}
+		sc := storageConverter{Reader: r.longhornReader(), Writer: r.Client, Commands: commands, Holders: []string{volumeHolderName(vol.Name), earlierHolderPrefix + vol.Name}}
 		if converted, err = convertShared(ctx, sc, pvc, vol.Spec.Copies); err != nil {
 			return err
 		}

@@ -167,8 +167,7 @@ func runBackupDrill(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("creating the Kubernetes client: %w", err)
 	}
 	failed := false
-	for i := range pods {
-		pod := &pods[i]
+	for _, pod := range podsToReport(pods) {
 		if err := reportServiceRows(ctx, execClient, kubeconfig, pod, earliestDump(backup)); err != nil {
 			fmt.Printf("  ✘  %s: %v\n", pod.Name, err)
 			failed = true
@@ -280,6 +279,11 @@ func restoreIntoDrill(ctx context.Context, clientset kubernetes.Interface, dyn d
 	}
 	if err := requireVolumesRestored(ctx, dyn, name, pods.Items); err != nil {
 		return nil, err
+	}
+	if service == "" {
+		if err := requireVolumesCovered(ctx, dyn, backup.GetName(), source, pods.Items); err != nil {
+			return nil, err
+		}
 	}
 	return pods.Items, nil
 }
@@ -820,8 +824,8 @@ func unplacedWatch(clientset kubernetes.Interface, copies func(context.Context, 
 	}
 }
 
-// requireVolumesRestored checks that every PVC-backed volume of the restored
-// pods has a completed PodVolumeRestore from this restore.
+// requireVolumesRestored requires one completed PodVolumeRestore per claim.
+// Velero backs up a shared claim through just one of the pods that mount it.
 func requireVolumesRestored(ctx context.Context, dyn dynamic.Interface, restoreName string, pods []corev1.Pod) error {
 	list, err := dyn.Resource(podVolumeRestoreGVR).Namespace("velero").List(ctx, metav1.ListOptions{
 		LabelSelector: "velero.io/restore-name=" + velerolabel.ValidName(restoreName),
@@ -837,10 +841,18 @@ func requireVolumesRestored(ctx context.Context, dyn dynamic.Interface, restoreN
 			done[pod+"/"+volume] = true
 		}
 	}
+	restored := map[string]bool{}
+	for _, pod := range pods {
+		for _, vol := range pod.Spec.Volumes {
+			if vol.PersistentVolumeClaim != nil && done[pod.Name+"/"+vol.Name] {
+				restored[vol.PersistentVolumeClaim.ClaimName] = true
+			}
+		}
+	}
 	var missing []string
 	for _, pod := range pods {
 		for _, vol := range pod.Spec.Volumes {
-			if vol.PersistentVolumeClaim != nil && !done[pod.Name+"/"+vol.Name] {
+			if vol.PersistentVolumeClaim != nil && !restored[vol.PersistentVolumeClaim.ClaimName] {
 				missing = append(missing, pod.Name+"/"+vol.Name)
 			}
 		}
@@ -848,6 +860,36 @@ func requireVolumesRestored(ctx context.Context, dyn dynamic.Interface, restoreN
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		return fmt.Errorf("these volumes were not restored from the backup: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// requireVolumesCovered checks that the drill includes every source pod
+// named in a PVC backup. If a holder was down, Velero may have backed up
+// files through an app pod, which the drill skips.
+func requireVolumesCovered(ctx context.Context, dyn dynamic.Interface, backupName, source string, pods []corev1.Pod) error {
+	list, err := dyn.Resource(podVolumeBackupGVR).Namespace("velero").List(ctx, metav1.ListOptions{
+		LabelSelector: "velero.io/backup-name=" + velerolabel.ValidName(backupName),
+	})
+	if err != nil {
+		return fmt.Errorf("listing the backup's volumes: %w", err)
+	}
+	restored := map[string]bool{}
+	for _, pod := range pods {
+		restored[pod.Name] = true
+	}
+	var unchecked []string
+	for _, v := range list.Items {
+		namespace, _, _ := unstructured.NestedString(v.Object, "spec", "pod", "namespace")
+		pod, _, _ := unstructured.NestedString(v.Object, "spec", "pod", "name")
+		volume, _, _ := unstructured.NestedString(v.Object, "spec", "volume")
+		if namespace == source && !restored[pod] && v.GetLabels()["velero.io/pvc-uid"] != "" {
+			unchecked = append(unchecked, pod+"/"+volume)
+		}
+	}
+	if len(unchecked) > 0 {
+		sort.Strings(unchecked)
+		return fmt.Errorf("the drill could not check the files in these volumes because it skipped the pods used for backup: %s. Drills skip app pods. Run kip volume list to verify that every shared volume has a running backup holder. Then create a new backup and run the drill on it", strings.Join(unchecked, ", "))
 	}
 	return nil
 }
@@ -864,6 +906,23 @@ func drillHolderClaim(pod *corev1.Pod) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// podsToReport preserves pod order and keeps only the first holder for each
+// claim because a backup can include both the old holder and its replacement.
+func podsToReport(pods []corev1.Pod) []*corev1.Pod {
+	seen := map[string]bool{}
+	var kept []*corev1.Pod
+	for i := range pods {
+		if claim, ok := drillHolderClaim(&pods[i]); ok {
+			if seen[claim] {
+				continue
+			}
+			seen[claim] = true
+		}
+		kept = append(kept, &pods[i])
+	}
+	return kept
 }
 
 func reportServiceRows(ctx context.Context, clientset kubernetes.Interface, restConfig *rest.Config, pod *corev1.Pod, earliest time.Time) error {

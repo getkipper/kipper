@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -34,7 +35,13 @@ import (
 const (
 	conditionBackupHolderReady = "BackupHolderReady"
 
-	volumeHolderPrefix = "volume-holder-"
+	// volumeHolderPrefix puts holders ahead of app and service pods in name
+	// order, even for names like 0-api. Velero backs up a claim through the
+	// first running pod that mounts it. Drills restore holders but skip app pods.
+	volumeHolderPrefix = "0--volume-holder-"
+
+	// earlierHolderPrefix identifies volume holders from Kipper 0.48 and earlier.
+	earlierHolderPrefix = "volume-holder-"
 
 	// volumeHolderImage uses the same digest-pinned BusyBox image as the node-join check.
 	volumeHolderImage = "docker.io/library/busybox:1.37.0@sha256:bdf57e528e45e4433820e045b29b4597825a1c9e38353532d90a01445013f82e"
@@ -51,6 +58,11 @@ const (
 	// holderRetryInterval covers changes that produce no watched event,
 	// such as quota becoming available.
 	holderRetryInterval = time.Minute
+
+	// earlierHolderKeep reserves the old pod name alongside the replacement
+	// so Velero skips the old holder instead of restoring over live files.
+	// The overlap outlasts the seven-day retention period for daily backups.
+	earlierHolderKeep = 8 * 24 * time.Hour
 
 	// holderStartGrace limits how long a holder may start or terminate before
 	// the owning resource reports a problem. A restore has its own deadline.
@@ -84,11 +96,14 @@ func volumeHolderLabels(volume string) map[string]string {
 // holderTarget names a holder pod, the shared claim it keeps mounted and the
 // Kipper object that controls the pod. claimOwned checks that the claim is
 // the one Kipper created for owner and returns a reason when it is not.
+// Upgraded clusters and restored backups can still use the Kipper 0.48
+// holder name stored in earlierPod.
 type holderTarget struct {
 	owner      client.Object
 	kind       string
 	namespace  string
 	pod        string
+	earlierPod string
 	claim      string
 	labels     map[string]string
 	claimOwned func(*corev1.PersistentVolumeClaim) (bool, string)
@@ -97,7 +112,7 @@ type holderTarget struct {
 func volumeHolderTarget(vol *kipperv1.Volume) holderTarget {
 	return holderTarget{
 		owner: vol, kind: "Volume", namespace: vol.Namespace,
-		pod: volumeHolderName(vol.Name), claim: sharedClaimName(vol.Name), labels: volumeHolderLabels(vol.Name),
+		pod: volumeHolderName(vol.Name), earlierPod: earlierHolderPrefix + vol.Name, claim: sharedClaimName(vol.Name), labels: volumeHolderLabels(vol.Name),
 		claimOwned: func(pvc *corev1.PersistentVolumeClaim) (bool, string) { return claimProvenance(pvc, vol) },
 	}
 }
@@ -302,6 +317,29 @@ func (h holderOps) reconcile(ctx context.Context, t holderTarget, pvc *corev1.Pe
 	key := types.NamespacedName{Namespace: t.namespace, Name: t.pod}
 	var pod corev1.Pod
 	err := h.client.Get(ctx, key, &pod)
+
+	// Let the old holder finish restoring files on a fresh cluster. If the
+	// current holder exists and has no restore in progress, remove the old
+	// one to protect the volume's existing files.
+	earlier, earlierErr := h.ownPod(ctx, t, t.earlierPod)
+	if earlierErr != nil {
+		return 0, earlierErr
+	}
+	if earlier != nil {
+		if err := h.adopt(ctx, t, earlier); err != nil {
+			return 0, err
+		}
+		switch {
+		case !restoreUnfinished(earlier):
+		case errors.IsNotFound(err):
+			pod, err = *earlier, nil
+		case err == nil && !restoreUnfinished(&pod):
+			if err := h.deletePod(ctx, earlier); err != nil {
+				return 0, fmt.Errorf("removing a restored backup holder: %w", err)
+			}
+			earlier = nil
+		}
+	}
 	if pvc.Annotations[platform.CopyChangeStopAnnotation] != "" {
 		return 0, h.stopForCopyChange(ctx, t, &pod, err, st)
 	}
@@ -321,6 +359,10 @@ func (h holderOps) reconcile(ctx context.Context, t holderTarget, pvc *corev1.Pe
 			if err := h.reader.Get(ctx, key, &pod); err != nil {
 				return 0, err
 			}
+		case errors.IsForbidden(err) && earlier != nil:
+			st.setFalse("CreateRejected", fmt.Sprintf(
+				"The cluster rejected the replacement for the backup holder from a previous Kipper version. The earlier one keeps running. Until the replacement starts, restore drills may report the volume's files as unchecked. The cluster reported %v", err))
+			return holderRetryInterval, nil
 		case errors.IsForbidden(err) || errors.IsInvalid(err):
 			st.setFalse("CreateRejected", fmt.Sprintf(
 				"The cluster refused the backup holder, so the volume's files are backed up only while an app mounts it: %v", err))
@@ -337,13 +379,8 @@ func (h holderOps) reconcile(ctx context.Context, t holderTarget, pvc *corev1.Pe
 			"The pod %s %s. Remove or rename that pod so the volume's backup holder can run.", pod.Name, why))
 		return holderRetryInterval, nil
 	}
-	if metav1.GetControllerOf(&pod) == nil {
-		if err := controllerutil.SetControllerReference(t.owner, &pod, h.scheme); err != nil {
-			return 0, err
-		}
-		if err := h.client.Update(ctx, &pod); err != nil {
-			return 0, fmt.Errorf("adopting backup holder: %w", err)
-		}
+	if err := h.adopt(ctx, t, &pod); err != nil {
+		return 0, err
 	}
 
 	ended := pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded
@@ -377,7 +414,13 @@ func (h holderOps) reconcile(ctx context.Context, t holderTarget, pvc *corev1.Pe
 		return 0, nil
 	case podReady(&pod):
 		st.setReady()
-		return 0, nil
+		if earlier == nil {
+			return 0, nil
+		}
+		if left := earlierHolderKeep - holderAge(&pod); left > 0 {
+			return left, nil
+		}
+		return 0, h.deletePod(ctx, earlier)
 	case restoreUnfinished(&pod) && holderAge(&pod) >= holderRestoreDeadline:
 		// Velero's restore container waits for a done file that a failed
 		// volume restore never writes, so the pod would stay in its init
@@ -392,10 +435,8 @@ func (h holderOps) reconcile(ctx context.Context, t holderTarget, pvc *corev1.Pe
 	return reportHolderNotReady(&pod, st), nil
 }
 
-// stopForCopyChange removes t's holder pod, read with getErr, while a copy
-// change waits for the volume to detach. A pod Kipper cannot prove is the
-// holder is left alone, and so is a holder still restoring the volume's files,
-// which the copy change then waits for.
+// stopForCopyChange waits for an active restore on pod before removing both
+// generations of verified holders so the volume can detach.
 func (h holderOps) stopForCopyChange(ctx context.Context, t holderTarget, pod *corev1.Pod, getErr error, st holderReport) error {
 	switch {
 	case errors.IsNotFound(getErr):
@@ -412,23 +453,58 @@ func (h holderOps) stopForCopyChange(ctx context.Context, t holderTarget, pod *c
 			}
 		}
 	}
+	if err := h.remove(ctx, t); err != nil {
+		return fmt.Errorf("stopping backup holder: %w", err)
+	}
 	st.setFalse(holderStoppedForCopyChange,
 		"The backup holder is stopped while the volume's copies change, so the volume's files are backed up only while an app mounts it. It starts again once the change is done.")
 	return nil
 }
 
-// remove deletes t's holder after verifying ownership. A missing, foreign or
-// already deleting pod needs no action.
+// remove tries both holder names and combines any errors. It skips missing,
+// unverified and terminating pods.
 func (h holderOps) remove(ctx context.Context, t holderTarget) error {
-	var pod corev1.Pod
-	if err := h.client.Get(ctx, types.NamespacedName{Namespace: t.namespace, Name: t.pod}, &pod); err != nil {
-		return client.IgnoreNotFound(err)
+	var errs []error
+	for _, name := range []string{t.pod, t.earlierPod} {
+		pod, err := h.ownPod(ctx, t, name)
+		if err == nil && pod != nil {
+			err = h.deletePod(ctx, pod)
+		}
+		errs = append(errs, err)
 	}
-	if ok, _ := holderProvenance(&pod, t); !ok || pod.DeletionTimestamp != nil {
+	return stderrors.Join(errs...)
+}
+
+// adopt makes t's owner the controller of a restored pod that has none.
+func (h holderOps) adopt(ctx context.Context, t holderTarget, pod *corev1.Pod) error {
+	if metav1.GetControllerOf(pod) != nil {
 		return nil
 	}
+	if err := controllerutil.SetControllerReference(t.owner, pod, h.scheme); err != nil {
+		return err
+	}
+	if err := h.client.Update(ctx, pod); err != nil {
+		return fmt.Errorf("adopting backup holder: %w", err)
+	}
+	return nil
+}
+
+// ownPod returns the verified holder or nil if the pod is missing, terminating
+// or fails the ownership check.
+func (h holderOps) ownPod(ctx context.Context, t holderTarget, name string) (*corev1.Pod, error) {
+	var pod corev1.Pod
+	if err := h.client.Get(ctx, types.NamespacedName{Namespace: t.namespace, Name: name}, &pod); err != nil {
+		return nil, client.IgnoreNotFound(err)
+	}
+	if ok, _ := holderProvenance(&pod, t); !ok || pod.DeletionTimestamp != nil {
+		return nil, nil
+	}
+	return &pod, nil
+}
+
+func (h holderOps) deletePod(ctx context.Context, pod *corev1.Pod) error {
 	uid := pod.UID
-	return client.IgnoreNotFound(h.client.Delete(ctx, &pod, client.Preconditions{UID: &uid}))
+	return client.IgnoreNotFound(h.client.Delete(ctx, pod, client.Preconditions{UID: &uid}))
 }
 
 // replace calls st.save, when provided, before deleting pod to trigger

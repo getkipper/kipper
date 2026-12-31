@@ -742,3 +742,72 @@ func TestADrillWaitsForAVolumeLonghornPlacesLate(t *testing.T) {
 	placed = false
 	assert.NoError(t, check(ctx), "the wait starts again after a copy was placed")
 }
+
+func TestADrillAcceptsAClaimRestoredThroughOneOfTwoHolders(t *testing.T) {
+	holder := func(name, claim string) corev1.Pod {
+		return corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: corev1.PodSpec{Volumes: []corev1.Volume{{
+			Name: "data", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim}},
+		}}}}
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podVolumeRestoreGVR: "PodVolumeRestoreList"},
+		&unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "velero.io/v1", "kind": "PodVolumeRestore",
+			"metadata": map[string]interface{}{"name": "uploads", "namespace": "velero", "labels": map[string]interface{}{"velero.io/restore-name": "drill-1"}},
+			"spec":     map[string]interface{}{"volume": "data", "pod": map[string]interface{}{"name": "0--volume-holder-uploads"}},
+			"status":   map[string]interface{}{"phase": "Completed"},
+		}})
+	pods := []corev1.Pod{holder("0--volume-holder-uploads", "volume-uploads"), holder("volume-holder-uploads", "volume-uploads")}
+	require.NoError(t, requireVolumesRestored(context.Background(), dyn, "drill-1", pods))
+
+	pods = append(pods, holder("0--volume-holder-media", "volume-media"))
+	err := requireVolumesRestored(context.Background(), dyn, "drill-1", pods)
+	require.ErrorContains(t, err, "0--volume-holder-media/data")
+	assert.NotContains(t, err.Error(), "uploads")
+}
+
+func TestADrillReportsVolumesSavedThroughAnAppPod(t *testing.T) {
+	saved := func(namespace, pod string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "velero.io/v1", "kind": "PodVolumeBackup",
+			"metadata": map[string]interface{}{"name": namespace + "-" + pod, "namespace": "velero", "labels": map[string]interface{}{"velero.io/backup-name": "daily-1", "velero.io/pvc-uid": "c1"}},
+			"spec":     map[string]interface{}{"volume": "uploads", "pod": map[string]interface{}{"namespace": namespace, "name": pod}},
+		}}
+	}
+	temporary := saved("shop", "mover")
+	temporary.SetLabels(map[string]string{"velero.io/backup-name": "daily-1"})
+	kinds := map[schema.GroupVersionResource]string{podVolumeBackupGVR: "PodVolumeBackupList"}
+	pods := []corev1.Pod{{ObjectMeta: metav1.ObjectMeta{Name: "db-0"}}}
+
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), kinds, saved("shop", "db-0"), saved("other", "web-1"), temporary)
+	require.NoError(t, requireVolumesCovered(context.Background(), dyn, "daily-1", "shop", pods))
+
+	dyn = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), kinds, saved("shop", "db-0"), saved("shop", "web-1"))
+	err := requireVolumesCovered(context.Background(), dyn, "daily-1", "shop", pods)
+	require.ErrorContains(t, err, "web-1/uploads")
+	assert.NotContains(t, err.Error(), "db-0")
+}
+
+func TestDrillReportsASharedVolumeOnce(t *testing.T) {
+	holder := func(name, claim string) corev1.Pod {
+		return corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: holderPods()["volume holder"]},
+			Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim},
+			}}}},
+		}
+	}
+	pods := []corev1.Pod{
+		holder("0--volume-holder-uploads", "shared-uploads"),
+		{ObjectMeta: metav1.ObjectMeta{Name: "db-0"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "db-1"}},
+		holder("0--volume-holder-media", "shared-media"),
+		holder("volume-holder-uploads", "shared-uploads"),
+	}
+
+	var names []string
+	for _, pod := range podsToReport(pods) {
+		names = append(names, pod.Name)
+	}
+
+	assert.Equal(t, []string{"0--volume-holder-uploads", "db-0", "db-1", "0--volume-holder-media"}, names)
+}
