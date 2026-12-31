@@ -22,7 +22,7 @@ func healthyReadyCluster() *readyCluster {
 		secrets: "Encryption Status: Enabled\nCurrent Rotation Stage: reencrypt_finished\nServer Encryption Hashes: All hashes match\n",
 		running: "v1.12.2",
 		csi:     "7\t7\t2\t2\t2\tlonghornio/longhorn-manager:v1.12.2",
-		nodes:   "server-1\t3\tm-1\tm-1\nworker-1\t3\tm-2\tm-2\n",
+		nodes:   nodesOnVersion(StorageRestartConfigVersion, "m-2"),
 	}
 }
 
@@ -61,6 +61,12 @@ func (c *readyCluster) Run(command string) (string, error) {
 		}
 	}
 	return "", errors.New("unexpected command: " + command)
+}
+
+// nodesOnVersion pairs a fully configured server with a worker whose
+// recorded settings version and machine ID can differ from the current ones.
+func nodesOnVersion(worker, recorded string) string {
+	return "server-1\t" + StorageRestartConfigVersion + "\tm-1\tm-1\nworker-1\t" + worker + "\tm-2\t" + recorded + "\n"
 }
 
 func (c *readyCluster) RunStdin(command string, _ io.Reader) (string, error) {
@@ -114,10 +120,10 @@ func TestVolumeEncryptionBlockersNameEachUnmetCondition(t *testing.T) {
 			c.csi = "7\t7\t2\t2\t2\tlonghornio/longhorn-manager:v1.12.1"
 		}, "The longhorn-csi-plugin DaemonSet runs Longhorn v1.12.1"},
 		"unprepared node": {func(c *readyCluster) {
-			c.nodes = "server-1\t3\tm-1\tm-1\nworker-1\t2\tm-2\tm-2\n"
+			c.nodes = nodesOnVersion("2", "m-2")
 		}, "Node worker-1 is not prepared for encrypted volumes (configured with an older version). Run 'kip node repair-host'"},
 		"reimaged node": {func(c *readyCluster) {
-			c.nodes = "server-1\t3\tm-1\tm-1\nworker-1\t3\tm-2\tm-9\n"
+			c.nodes = nodesOnVersion(StorageRestartConfigVersion, "m-9")
 		}, "Node worker-1 is not prepared for encrypted volumes (reimaged since it was configured)"},
 	}
 	for name, c := range cases {

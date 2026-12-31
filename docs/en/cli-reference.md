@@ -588,6 +588,16 @@ kip node reboot worker-1
 | `--drain-timeout` | No | Maximum wait for a worker to drain, including volume copies to other nodes (default `30m`, minimum `1s`) |
 | `--ignore-degraded-volumes` | No | Reboot even when an attached volume is not healthy or its health cannot be read |
 
+### Orderly shutdown {#orderly-shutdown}
+
+During an orderly shutdown, the kubelet stops pods in three groups. Apps and services share up to 60 seconds. Longhorn pods then share up to 10 seconds, followed by up to 10 seconds for system pods. This order lets the kubelet unmount volumes while Longhorn still serves them. Even if an app's `terminationGracePeriodSeconds` exceeds 60 seconds, the kubelet gives it at most 60 seconds to stop.
+
+This sequence applies to `kip node reboot`, graceful reboots from the shell or your provider's control panel, and automatic updates that restart the host. A power cut or forced stop bypasses it.
+
+`kip install` and `kip node add` configure orderly shutdown. If you installed a Longhorn cluster with an older version of `kip`, use `kip status` to see which nodes need the settings. Run `kip node repair-host` to apply them. It restarts k3s on the server or k3s-agent on a worker once if needed to load the settings. For a cluster with local storage, rerun `kip install`.
+
+### What the command does
+
 Apps on a single-server cluster are unavailable during the reboot. For a server, the command:
 
 1. Reads the server's boot ID over SSH. Stops if the server cannot be reached.

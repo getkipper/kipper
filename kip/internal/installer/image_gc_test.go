@@ -142,7 +142,7 @@ func TestInstallK3sWritesImageGCBeforeK3sStarts(t *testing.T) {
 	assert.Less(t, written, installed, "the kubelet reads its flags only when k3s starts")
 }
 
-func TestApplyImageGCRestartsOnlyAStaleK3s(t *testing.T) {
+func TestApplyKubeletSettingsRestartsOnlyAStaleK3s(t *testing.T) {
 	tests := []struct {
 		name     string
 		stale    string
@@ -157,7 +157,7 @@ func TestApplyImageGCRestartsOnlyAStaleK3s(t *testing.T) {
 			host := &routedRunner{routes: []route{{contains: "ExecMainStartTimestamp", out: tc.stale}}}
 			var notices []string
 
-			restarted, err := ApplyImageGC(host, func(msg string) { notices = append(notices, msg) })
+			restarted, err := ApplyKubeletSettings(host, func(msg string) { notices = append(notices, msg) })
 
 			require.NoError(t, err)
 			assert.True(t, host.ran(imageGCDropIn))
@@ -173,23 +173,23 @@ func TestApplyImageGCRestartsOnlyAStaleK3s(t *testing.T) {
 	}
 }
 
-func TestApplyImageGCWaitsForTheAPIAfterRestartingAServer(t *testing.T) {
+func TestApplyKubeletSettingsWaitsForTheAPIAfterRestartingAServer(t *testing.T) {
 	host := &routedRunner{routes: []route{{contains: "ExecMainStartTimestamp", out: "k3s\n"}}}
 
-	_, err := ApplyImageGC(host, func(string) {})
+	_, err := ApplyKubeletSettings(host, func(string) {})
 
 	require.NoError(t, err)
 	assert.True(t, host.ran("/readyz"), "the next step needs the API server")
 }
 
-func TestApplyImageGCReportsAFailedRestart(t *testing.T) {
+func TestApplyKubeletSettingsReportsAFailedRestart(t *testing.T) {
 	for unit, fail := range map[string]string{"k3s": "systemctl restart k3s", "k3s-agent": "systemctl restart k3s-agent"} {
 		host := &routedRunner{routes: []route{
 			{contains: "ExecMainStartTimestamp", out: unit + "\n"},
 			{contains: fail, err: errors.New("exit status 1")},
 		}}
 
-		_, err := ApplyImageGC(host, func(string) {})
+		_, err := ApplyKubeletSettings(host, func(string) {})
 
 		require.Error(t, err, unit)
 		assert.Contains(t, err.Error(), "restarting "+unit)
@@ -197,10 +197,10 @@ func TestApplyImageGCReportsAFailedRestart(t *testing.T) {
 	}
 }
 
-func TestApplyImageGCRefusesUnexpectedOutput(t *testing.T) {
+func TestApplyKubeletSettingsRefusesUnexpectedOutput(t *testing.T) {
 	host := &routedRunner{routes: []route{{contains: "ExecMainStartTimestamp", out: "k3s-server\n"}}}
 
-	_, err := ApplyImageGC(host, func(string) {})
+	_, err := ApplyKubeletSettings(host, func(string) {})
 
 	assert.Error(t, err)
 	assert.False(t, host.ran("systemctl restart"))
@@ -242,12 +242,12 @@ func staleUnitOn(t *testing.T, written time.Time, started, unsupported string) s
 		"systemctl() {\n  case \"$*\" in\n    *is-active*k3s-agent) return 3 ;;\n    *is-active*) return 0 ;;\n" +
 		"    *'" + unsupported + "'*) echo unknown option >&2; return 1 ;;\n    *show*) echo '" + started + "' ;;\n  esac\n}\n"
 
-	out, err := exec.Command("sh", "-c", stubs+imageGCStaleUnitCommand(conf)).CombinedOutput()
+	out, err := exec.Command("sh", "-c", stubs+kubeletStaleUnitCommand(filepath.Join(conf, imageGCDropIn), filepath.Join(conf, agentKubeletDropIn))).CombinedOutput()
 	require.NoError(t, err, string(out))
 	return strings.TrimSpace(string(out))
 }
 
-func TestImageGCStaleUnitCommandComparesWithTheK3sStart(t *testing.T) {
+func TestKubeletStaleUnitCommandComparesWithTheK3sStart(t *testing.T) {
 	written := time.Date(2026, 11, 7, 12, 0, 0, 100_000_000, time.UTC)
 
 	assert.Empty(t, staleUnit(t, written, "Sat 2026-11-07 12:00:00.900000 UTC"),
@@ -259,10 +259,10 @@ func TestImageGCStaleUnitCommandComparesWithTheK3sStart(t *testing.T) {
 	assert.Equal(t, "k3s", staleUnit(t, written, ""), "an unknown start time restarts rather than guesses")
 }
 
-// systemd before 248 reports whole seconds. A start in the same second as the
-// write is ambiguous there and counts as stale. ApplyImageGC waits a second
-// before restarting so its own restart lands in a later second.
-func TestImageGCStaleUnitCommandOnOlderSystemd(t *testing.T) {
+// TestKubeletStaleUnitCommandOnOlderSystemd covers timestamps rounded down
+// to whole seconds before systemd 248. A start in the same second as a write
+// counts as stale, so ApplyKubeletSettings waits a second before restarting.
+func TestKubeletStaleUnitCommandOnOlderSystemd(t *testing.T) {
 	written := time.Date(2026, 11, 7, 12, 0, 0, 100_000_000, time.UTC)
 
 	assert.Empty(t, staleUnitOn(t, written, "Sat 2026-11-07 12:00:01 UTC", "--timestamp"))
@@ -270,10 +270,10 @@ func TestImageGCStaleUnitCommandOnOlderSystemd(t *testing.T) {
 	assert.Equal(t, "k3s", staleUnitOn(t, written, "Sat 2026-11-07 11:59:59 UTC", "--timestamp"))
 }
 
-func TestApplyImageGCRestartsInALaterSecondThanTheWrite(t *testing.T) {
+func TestApplyKubeletSettingsRestartsInALaterSecondThanTheWrite(t *testing.T) {
 	host := &routedRunner{routes: []route{{contains: "ExecMainStartTimestamp", out: "k3s-agent\n"}}}
 
-	_, err := ApplyImageGC(host, func(string) {})
+	_, err := ApplyKubeletSettings(host, func(string) {})
 
 	require.NoError(t, err)
 	wait, restart := -1, -1

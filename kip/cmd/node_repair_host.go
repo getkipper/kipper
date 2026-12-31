@@ -24,12 +24,16 @@ these requests.
 
 It then sets the kubelet's image garbage collection to start at 70% disk use and
 stop at 60%. Longhorn stops placing new replicas on a disk that is 75%
-full, while the kubelet's own default waits until 85%. The kubelet reads these
-settings only when k3s starts. The command compares the k3s start time with the
-settings' modification times and restarts k3s (or k3s-agent on a worker) if it
-started at or before the last change, or its start time cannot be read.
-Running pods keep running, and the server's Kubernetes API pauses until k3s
-is ready. A node with a later start time keeps running without a restart.
+full, while the kubelet's own default waits until 85%. The command also
+configures the kubelet to stop apps and services before Longhorn so it can
+unmount their volumes during shutdown.
+
+The kubelet loads these settings when k3s starts. The command compares the
+start time of k3s (k3s-agent on workers) with the modification times of the
+kubelet configuration files. It restarts the service if it started at or
+before the last change or if its start time is unreadable. A service that
+started later keeps running. Existing pods continue to run during a restart.
+On the server, the Kubernetes API pauses until k3s is ready.
 If a restart fails, the command stops and reports the error. Run it again to
 retry if the active unit's start time still requires a restart.
 
@@ -49,8 +53,8 @@ each worker one at a time, stopping at the first node it cannot reach or repair.
 Run it again to finish, starting from the server. With --host only that node
 is updated.
 
-This host configuration is only needed for Longhorn, so the command leaves
-local-storage nodes unchanged.
+This command repairs Longhorn hosts and leaves local-storage nodes unchanged.
+For orderly shutdown on a cluster with local storage, rerun kip install.
 
 Examples:
   kip node repair-host
@@ -128,27 +132,28 @@ func repairHostOnNodes(records []installer.NodeRecord, server installer.Firewall
 	})
 }
 
-// repairNodeHost turns off NFS directory delegations on one node, lowers its
-// kubelet image GC thresholds, and records the configuration on its Kubernetes
-// node through master. It defers storage-service restarts on hosts that use
-// needrestart and prints package update guidance on other OS families. It also
-// installs missing Longhorn host packages and prepares kernel modules, including
-// dm_crypt for encrypted volumes and boot-time loading.
-// ApplyImageGC checks timestamps to decide whether k3s needs a restart.
-// If machineID is empty, it reads the ID from the node. If that read fails,
-// it leaves the configuration in place, prints a warning, and returns nil
-// without recording the configuration.
+// repairNodeHost disables NFS directory delegations, lowers the kubelet image
+// GC thresholds, and configures orderly shutdown. ApplyKubeletSettings checks
+// timestamps to decide whether to restart k3s. On hosts with needrestart, the
+// repair defers storage service restarts. Elsewhere it prints update guidance.
+// It installs missing Longhorn packages and prepares kernel modules, including
+// loading dm_crypt for encrypted volumes now and at boot.
+//
+// The repair records the settings on the Kubernetes node through master.
+// If machineID is empty and the node's ID cannot be read, it warns and returns
+// nil, leaving the settings in place without recording them.
 func repairNodeHost(master, node installer.CommandRunner, nodeHost, machineID string) error {
 	if err := installer.DisableNFSDirectoryDelegations(node); err != nil {
 		return fmt.Errorf("repairing %s: %w", nodeHost, err)
 	}
 	fmt.Printf("  ✔  NFS client configured for shared volumes\n")
 
-	restarted, err := installer.ApplyImageGC(node, func(msg string) { fmt.Printf("  ...  %s\n", msg) })
+	restarted, err := installer.ApplyKubeletSettings(node, func(msg string) { fmt.Printf("  ...  %s\n", msg) })
 	if err != nil {
 		return fmt.Errorf("repairing %s: %w", nodeHost, err)
 	}
 	fmt.Printf("  ✔  Kubelet image cleanup starts before Longhorn's replica scheduling limit\n")
+	fmt.Printf("  ✔  During shutdown, apps and services stop before Longhorn.\n")
 	if restarted != "" {
 		fmt.Printf("  ✔  %s restarted with the new kubelet settings\n", restarted)
 	}
@@ -200,7 +205,7 @@ func repairHostNotNeeded(master installer.CommandRunner) (bool, error) {
 		return false, err
 	}
 	if mode == installer.StorageLocal {
-		fmt.Printf("\n  ℹ  This cluster uses local storage. The host settings applied by this command are only needed for Longhorn.\n\n")
+		fmt.Printf("\n  ℹ  This command repairs Longhorn hosts. This cluster uses local storage,\n     so rerun 'kip install' to configure orderly shutdown.\n\n")
 		return true, nil
 	}
 	return false, nil

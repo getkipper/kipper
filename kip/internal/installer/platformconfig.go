@@ -248,7 +248,7 @@ func discoverClusterStorage(client CommandRunner, savedProfile string) (existing
 	if savedProfile != "" {
 		return true, false
 	}
-	freshness, err := client.Run("test -d /var/lib/rancher/k3s && echo existing || echo fresh")
+	freshness, err := client.Run(k3sFreshnessCommand(k3sDataDir))
 	if !k3sPreexistingFromSample(freshness, err) {
 		return false, false
 	}

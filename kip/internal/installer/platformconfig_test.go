@@ -253,14 +253,14 @@ func TestResolveStorage(t *testing.T) {
 }
 
 func TestDiscoverClusterStorage(t *testing.T) {
-	k3s := route{contains: "test -d /var/lib/rancher/k3s", out: "existing\n"}
+	k3s := route{contains: "echo existing", out: "existing\n"}
 	for name, tc := range map[string]struct {
 		saved                string
 		routes               []route
 		existing, unreadable bool
 	}{
 		"a saved PlatformConfig":           {"nano", nil, true, false},
-		"no k3s on the host":               {"", []route{{contains: "test -d /var/lib/rancher/k3s", out: "fresh\n"}}, false, false},
+		"no k3s on the host":               {"", []route{{contains: "echo existing", out: "fresh\n"}}, false, false},
 		"k3s with Longhorn's classes":      {"", []route{k3s, {contains: "get storageclass", out: "storageclass.storage.k8s.io/longhorn-single\n"}}, true, false},
 		"k3s without Longhorn":             {"", []route{k3s, {contains: "get storageclass", out: ""}}, false, false},
 		"k3s with Longhorn still starting": {"", []route{k3s, {contains: "get storageclass", out: "namespace/longhorn-system\n"}}, true, false},
