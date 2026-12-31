@@ -236,6 +236,8 @@ if any were left behind.
 
 Create the target app before promoting, using `kip app deploy` or an environment copy. Its configuration supplies the route, resources, and bindings for that environment.
 
+You can promote a Git app once its first build succeeds. Until then, Kipper skips the app during bulk promotion and rejects individual promotion requests because the app has no image to deploy.
+
 The target must be image-based. For a target that builds from Git, deploy the desired branch there or [detach its Git source](/en/deploying-apps#moving-an-app-off-git) before promoting.
 
 The CLI confirms the stored image after writing it. This verifies the desired state; check the target workload's readiness to follow the rollout.

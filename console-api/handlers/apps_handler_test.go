@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,6 +21,7 @@ import (
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
 
 func int32Ptr(n int32) *int32 { return &n }
@@ -488,6 +492,40 @@ func TestAppsHandler_Restart(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAppsHandler_RecordsEachReleaseOnce(t *testing.T) {
+	cr := testCRClient()
+	handler := &Apps{Client: fake.NewClientset(), CRClient: cr, GitReach: gitAlwaysReachable}
+	r := chi.NewRouter()
+	r.Post("/projects/{name}/apps", handler.Create)
+	r.Put("/projects/{name}/apps/{app}/image", handler.UpdateImage)
+	send := func(method, path, body string, app string) []string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(method, path, strings.NewReader(body)))
+		require.Less(t, rec.Code, 300, rec.Body.String())
+		var stored kipperv1.App
+		require.NoError(t, cr.Get(context.Background(), crclient.ObjectKey{Namespace: "staging", Name: app}, &stored))
+		var images []string
+		for _, e := range deployhistory.Load(stored.Annotations) {
+			images = append(images, e.Image)
+		}
+		return images
+	}
+
+	assert.Equal(t, []string{"web:v1"}, send("POST", "/projects/staging/apps", `{"name":"web","image":"web:v1","port":80}`, "web"))
+	assert.Equal(t, []string{"web:v1"}, send("PUT", "/projects/staging/apps/web/image", `{"image":"web:v1"}`, "web"))
+	assert.Equal(t, []string{"web:v2", "web:v1"}, send("PUT", "/projects/staging/apps/web/image", `{"image":"web:v2"}`, "web"))
+
+	var unrecorded kipperv1.App
+	require.NoError(t, cr.Get(context.Background(), crclient.ObjectKey{Namespace: "staging", Name: "web"}, &unrecorded))
+	unrecorded.Annotations = nil
+	require.NoError(t, cr.Update(context.Background(), &unrecorded))
+	assert.Equal(t, []string{"web:v2"}, send("PUT", "/projects/staging/apps/web/image", `{"image":"web:v2"}`, "web"))
+
+	assert.Empty(t, send("POST", "/projects/staging/apps", `{"name":"built","port":80,"git":{"url":"https://git.example.com/shop/built.git"}}`, "built"),
+		"the image that runs until the first build finishes is no release")
 }
 
 func TestAppsHandler_UpdateImage(t *testing.T) {

@@ -28,6 +28,7 @@ import (
 	"github.com/getkipper/kipper/console-api/internal/resourcebounds"
 	"github.com/getkipper/kipper/controller/pkg/appowner"
 	"github.com/getkipper/kipper/controller/pkg/capacity"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/controller/pkg/gitcred"
 	"github.com/getkipper/kipper/controller/pkg/giturl"
 	"github.com/getkipper/kipper/controller/pkg/netguard"
@@ -123,7 +124,8 @@ func (a *Apps) List(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, apps)
 }
 
-// Create deploys a new application in the project.
+// Create deploys an app and starts its history with the supplied image.
+// Git apps using the placeholder get their first entry on a successful build.
 // POST /api/v1/projects/{name}/apps
 func (a *Apps) Create(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "name")
@@ -245,6 +247,7 @@ func (a *Apps) Create(w http.ResponseWriter, r *http.Request) {
 	cpuReq, cpuLim := pairOrPassThrough(req.CPURequest, req.CPULimit)
 	memReq, memLim := pairOrPassThrough(req.MemoryRequest, req.MemoryLimit)
 
+	annotations, _ := deployhistory.Record(nil, "", deployhistory.Entry{Image: req.Image, Trigger: deployhistory.TriggerManual})
 	app := &kipperv1.App{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      req.Name,
@@ -253,6 +256,7 @@ func (a *Apps) Create(w http.ResponseWriter, r *http.Request) {
 				"app":       req.Name,
 				kipperLabel: kipperValue,
 			},
+			Annotations: annotations,
 		},
 		Spec: kipperv1.AppSpec{
 			Image:    req.Image,
@@ -604,7 +608,8 @@ func (a *Apps) Restart(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]string{"status": "restarting"})
 }
 
-// UpdateImage changes the container image for an app and triggers a rollout.
+// UpdateImage saves the image and release history together. A changed image
+// triggers a rollout when the app is running. Git apps return HTTP 409.
 // PUT /api/v1/projects/{name}/apps/{app}/image
 func (a *Apps) UpdateImage(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "name")
@@ -631,9 +636,8 @@ func (a *Apps) UpdateImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The same rule the webhook and both CLI writers apply. Setting an image on
-	// an app that builds from git writes something the next build overwrites.
-	// Promotion in projects.go is the remaining writer that does it silently.
+	// The next Git build would overwrite a manual image. The webhook and CLI
+	// enforce the same rule, although console promotion can still set the image.
 	if app.Spec.Git != nil {
 		respondError(w, http.StatusConflict, fmt.Sprintf(
 			"%s builds its image from %s, so the image set here would be overwritten by the next build. Remove the git source first if it should deploy prebuilt images instead",
@@ -641,6 +645,12 @@ func (a *Apps) UpdateImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if app.Spec.Image == req.Image {
+		app.Annotations = deployhistory.KeepRunning(app.Annotations, req.Image)
+	} else {
+		app.Annotations, _ = deployhistory.Record(app.Annotations, app.Spec.Image,
+			deployhistory.Entry{Image: req.Image, Trigger: deployhistory.TriggerManual})
+	}
 	app.Spec.Image = req.Image
 
 	if err := a.CRClient.Update(ctx, app); err != nil {

@@ -283,7 +283,9 @@ The checks are grouped by where a problem could occur:
 - **Gateway hop** (kipper.run clusters only): the hop certificate is in place, Traefik mounts a copy with the same certificate, the default TLSStore points Traefik at it, port 443 actually serves it, the gateway heartbeat renews the name, and the cluster registers the address kip has on record.
 - **kipper.run gateway** (kipper.run clusters only): the gateway is up and routes the cluster's name to it.
 
-Checks that cannot run are marked as not checked. For example, reading the hop certificate requires SSH access. When a check fails, `kip doctor` prints a link to a prefilled GitHub issue form and a report to paste into it, as a failed `kip install` does. The link contains only check names and statuses, the kip version, your machine's OS and architecture, the server's distribution and version, the sizing profile and the names of the flags you set. The report replaces recognised addresses, hostnames and credentials with placeholders. The command exits with status 1 when a check fails.
+Checks that cannot run are marked as not checked. For example, reading the hop certificate requires SSH access. When a check fails, `kip doctor` prints a link to a prefilled GitHub issue form and a report to paste into it, as a failed `kip install` does. The link contains only check names and statuses, the kip version, your machine's OS and architecture, the server's distribution and version, the sizing profile and the names of the flags you set. The report replaces recognized addresses, hostnames and credentials with placeholders.
+
+The summary after the checks counts problems and warnings and excludes skipped checks. For example, it might read `1 problem and 2 warnings found.` The command exits with status 1 when a check fails and status 0 for warnings alone.
 
 | Flag | Meaning |
 |---|---|
@@ -977,6 +979,38 @@ kip app update backend --health-path /actuator/health/readiness --health-startup
 A request below its limit defines a range for automatic tuning. A request or limit supplied alone sets a fixed size; a request above its limit is rejected. Use either `--memory` or the separate memory request/limit flags. The same rule applies to CPU. `--tuning auto` cannot be combined with CPU or memory values. Changing the profile preserves explicit resource values. See [Your own CPU and memory values](/en/resource-management#your-own-values).
 
 The health and liveness flags also work with `kip app deploy`. Updates merge into the existing check. Switching types clears unsupported settings. Changing the readiness probe triggers a rollout. Changing only the startup timeout leaves pods running unless it changes how long a container has to pass its first liveness check. See [Health checks and rollouts](/en/deploying-apps#health-checks-and-rollouts).
+
+## kip app history {#kip-app-history}
+
+Lists an app's last 10 releases, newest first. Each row shows the revision, image, commit, trigger, and release time.
+
+```bash
+kip app history backend --project blog --environment test
+```
+
+Kipper records releases from `kip app deploy`, `kip app update --image`, `kip apply`, the console, webhooks, Git builds, promotions, and rollbacks. Recording starts with the first release. If an app has no history when its image changes, Kipper adds the previous image as the oldest entry so you can roll back to it. The CLI shows `-` for its release time because the original time is unknown.
+
+| Flag | Required | Description |
+|---|---|---|
+| `--project` | No | Project name |
+| `--environment` | No | Target environment |
+
+## kip app rollback {#kip-app-rollback}
+
+Sets an app's image back to an earlier release from [`kip app history`](#kip-app-history). Changing the image reference starts a rolling update for a running app. A stopped app uses the image the next time it starts. Releases that share a tag such as `:latest` point to the same image reference. Use a unique tag for each release so you can roll back between them.
+
+```bash
+kip app rollback backend                 # the release before the current one
+kip app rollback backend --revision 1    # a specific release
+```
+
+Rolling back changes only the app's image. It preserves environment variables, secrets, the route, resource settings, and data in the app's services and volumes. Kipper records the rollback as a new release when the image changes.
+
+| Flag | Required | Description |
+|---|---|---|
+| `--revision` | No | Release number from the history (default: the previous release) |
+| `--project` | No | Project name |
+| `--environment` | No | Target environment |
 
 ## kip app route {#kip-app-route}
 

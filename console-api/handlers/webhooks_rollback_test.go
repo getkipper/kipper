@@ -17,15 +17,16 @@ import (
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
 
-func rollbackApp(history []deployEntry) *kipperv1.App {
+func rollbackApp(history []deployhistory.Entry) *kipperv1.App {
 	data, _ := json.Marshal(history)
 	return &kipperv1.App{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        "api",
 			Namespace:   "blog",
-			Annotations: map[string]string{historyAnnotation: string(data)},
+			Annotations: map[string]string{deployhistory.Annotation: string(data)},
 		},
 		Spec: kipperv1.AppSpec{Image: "api:v2"},
 	}
@@ -42,7 +43,7 @@ func doRollback(t *testing.T, h *Webhooks, body string) *httptest.ResponseRecord
 }
 
 func TestRollback_ToPreviousSetsImage(t *testing.T) {
-	app := rollbackApp([]deployEntry{
+	app := rollbackApp([]deployhistory.Entry{
 		{Revision: 2, Image: "api:v2", Trigger: "webhook"},
 		{Revision: 1, Image: "api:v1", Trigger: "manual"},
 	})
@@ -58,7 +59,7 @@ func TestRollback_ToPreviousSetsImage(t *testing.T) {
 }
 
 func TestRollback_MissingExplicitRevisionErrors(t *testing.T) {
-	app := rollbackApp([]deployEntry{
+	app := rollbackApp([]deployhistory.Entry{
 		{Revision: 2, Image: "api:v2"},
 		{Revision: 1, Image: "api:v1"},
 	})
@@ -75,7 +76,7 @@ func TestRollback_MissingExplicitRevisionErrors(t *testing.T) {
 }
 
 func TestRollback_DeletesPendingBuildJob(t *testing.T) {
-	app := rollbackApp([]deployEntry{
+	app := rollbackApp([]deployhistory.Entry{
 		{Revision: 2, Image: "api:v2"},
 		{Revision: 1, Image: "api:v1"},
 	})
@@ -105,7 +106,7 @@ func TestRollback_DeletesPendingBuildJob(t *testing.T) {
 }
 
 func TestRollback_NoPreviousVersion(t *testing.T) {
-	app := rollbackApp([]deployEntry{{Revision: 1, Image: "api:v1"}})
+	app := rollbackApp([]deployhistory.Entry{{Revision: 1, Image: "api:v1"}})
 	h := &Webhooks{Client: fake.NewClientset(), CRClient: testCRClient(app)}
 
 	rec := doRollback(t, h, `{}`)

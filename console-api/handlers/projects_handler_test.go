@@ -31,6 +31,7 @@ import (
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/console-api/controllers"
 	"github.com/getkipper/kipper/console-api/middleware"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	kipperlabels "github.com/getkipper/kipper/controller/pkg/labels"
 	"github.com/getkipper/kipper/controller/pkg/platform"
 )
@@ -2378,4 +2379,40 @@ func TestProjectsHandler_CopyPreviewListsTheBasicAuthUsersTheCopyCarries(t *test
 		names = append(names, s.Name)
 	}
 	assert.Equal(t, []string{"web-basic-auth"}, names, "Only the current app's users are copied. Users of an earlier app or a deleted app stay in the source.")
+}
+
+func TestProjectsHandler_PromoteRefusesAGitAppBeforeItsFirstBuild(t *testing.T) {
+	built := &kipperv1.App{
+		ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "myapp-staging", Labels: kipperLabels("api")},
+		Spec:       kipperv1.AppSpec{Image: "api:v3", Port: 8080},
+	}
+	unbuilt := &kipperv1.App{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "myapp-staging", Labels: kipperLabels("web")},
+		Spec:       kipperv1.AppSpec{Image: deployhistory.PlaceholderImage, Port: 8080, Git: &kipperv1.AppGitSource{URL: "https://git.example.com/acme/web.git"}},
+	}
+	running := &kipperv1.App{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "myapp-production", Labels: kipperLabels("web")},
+		Spec:       kipperv1.AppSpec{Image: "web:v2", Port: 8080},
+	}
+	client := fake.NewClientset(promoteNamespaces()...)
+	cr := crClientOwning(t, client, promoteProject(), built, unbuilt, running)
+	handler := &Projects{Client: client, CRClient: cr}
+	r := chi.NewRouter()
+	r.Post("/api/v1/projects/{name}/promote", handler.Promote)
+	promote := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/projects/myapp/promote", strings.NewReader(body)))
+		var target kipperv1.App
+		require.NoError(t, cr.Get(context.Background(), crclient.ObjectKey{Namespace: "myapp-production", Name: "web"}, &target))
+		assert.Equal(t, "web:v2", target.Spec.Image)
+		return rec
+	}
+
+	rec := promote(`{"app":"web","from":"staging","to":"production"}`)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.JSONEq(t, `{"error":"web has no image in staging yet. Wait for its first build to finish, then promote it again"}`, rec.Body.String())
+
+	rec = promote(`{"all":true,"from":"staging","to":"production"}`)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `{"promoted":["api"],"awaitingBuild":["web"],"from":"staging","to":"production"}`, rec.Body.String())
 }

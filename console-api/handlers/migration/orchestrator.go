@@ -27,6 +27,7 @@ import (
 	"github.com/getkipper/kipper/console-api/builder"
 	"github.com/getkipper/kipper/console-api/internal/nsowner"
 	"github.com/getkipper/kipper/console-api/internal/resourcebounds"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/controller/pkg/labels"
 	"github.com/getkipper/kipper/controller/pkg/secretname"
 )
@@ -877,6 +878,10 @@ func (h *Handler) createApp(ctx context.Context, name, namespace string, spec ma
 				app.Annotations = map[string]string{}
 			}
 			app.Annotations[migrationBuildAnnotation] = commit
+		}
+		if app.Spec.Image != appSpec.Image {
+			app.Annotations, _ = deployhistory.Record(app.Annotations, app.Spec.Image,
+				deployhistory.Entry{Image: appSpec.Image, Trigger: deployhistory.TriggerManual})
 		}
 		app.Spec = appSpec
 		return nil

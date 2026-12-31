@@ -2,10 +2,8 @@ package controllers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -18,6 +16,7 @@ import (
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/console-api/builder"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
 
 const (
@@ -30,9 +29,7 @@ const (
 	// appUIDLabelKey carries the App's UID at build time, so a build that
 	// finishes after its App was deleted and a same-named App recreated is not
 	// applied to the new App.
-	appUIDLabelKey      = "kipper.run/app-uid"
-	deployHistoryAnnKey = "kipper.run/deploy-history"
-	maxDeployHistory    = 10
+	appUIDLabelKey = "kipper.run/app-uid"
 	// buildsNamespace is the shared, installer-owned namespace builds run in.
 	buildsNamespace = "kipper-builds"
 )
@@ -170,9 +167,8 @@ func (r *BuildReconciler) applyBuildOutcome(ctx context.Context, req ctrl.Reques
 		}
 		imageRef := builder.ImageRef(sourceNS, appName, commit)
 
+		recordBuild(&app, job.Name, imageRef, commit)
 		app.Spec.Image = imageRef
-
-		r.recordDeployHistory(&app, job.Name, imageRef, commit)
 
 		if err := r.Update(ctx, &app); err != nil {
 			return fmt.Errorf("updating app image: %w", err)
@@ -388,58 +384,18 @@ func setBuildStatus(app *kipperv1.App, job *batchv1.Job, phase, message string) 
 	}
 }
 
-type buildDeployEntry struct {
-	Revision  int    `json:"revision"`
-	Image     string `json:"image"`
-	Commit    string `json:"commit,omitempty"`
-	Trigger   string `json:"trigger"`
-	Timestamp string `json:"timestamp"`
-	// Build is the job the entry was recorded from. handlers.deployEntry and
-	// webhook.DeployEntry in kip mirror this shape and round-trip the
-	// annotation, so a field added here has to be added to both or it is
-	// stripped the first time either of them writes.
-	Build string `json:"build,omitempty"`
-}
-
-func (r *BuildReconciler) recordDeployHistory(app *kipperv1.App, build, image, commit string) {
-	var history []buildDeployEntry
-	if raw, ok := app.Annotations[deployHistoryAnnKey]; ok && raw != "" {
-		_ = json.Unmarshal([]byte(raw), &history)
-	}
-
-	// The succeeded branch re-runs whole: a status write that conflicts
-	// requeues it, and the informer replays a finished job for as long as its
-	// TTL lasts. Appending again each time evicts real rollback targets.
-	for i := range history {
-		if history[i].Build != "" && history[i].Build == build {
+// recordBuild records a build only if its Job is absent from the history.
+func recordBuild(app *kipperv1.App, build, image, commit string) {
+	// A status conflict can retry the entire update, and the informer can
+	// replay a finished Job until its TTL expires. Duplicate entries would
+	// evict rollback targets.
+	for _, entry := range deployhistory.Load(app.Annotations) {
+		if entry.Build != "" && entry.Build == build {
 			return
 		}
 	}
-
-	nextRevision := 1
-	if len(history) > 0 {
-		nextRevision = history[0].Revision + 1
-	}
-
-	entry := buildDeployEntry{
-		Revision:  nextRevision,
-		Image:     image,
-		Commit:    commit,
-		Trigger:   "build",
-		Timestamp: time.Now().Format(time.RFC3339),
-		Build:     build,
-	}
-
-	history = append([]buildDeployEntry{entry}, history...)
-	if len(history) > maxDeployHistory {
-		history = history[:maxDeployHistory]
-	}
-
-	data, _ := json.Marshal(history)
-	if app.Annotations == nil {
-		app.Annotations = make(map[string]string)
-	}
-	app.Annotations[deployHistoryAnnKey] = string(data)
+	app.Annotations, _ = deployhistory.Record(app.Annotations, app.Spec.Image,
+		deployhistory.Entry{Image: image, Commit: commit, Trigger: "build", Build: build})
 }
 
 func extractCommitFromJobName(jobName, appName string) string {

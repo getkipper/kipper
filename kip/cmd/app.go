@@ -37,7 +37,6 @@ import (
 	"github.com/getkipper/kipper/kip/internal/deployer"
 	"github.com/getkipper/kipper/kip/internal/installer"
 	"github.com/getkipper/kipper/kip/internal/manifest"
-	"github.com/getkipper/kipper/kip/internal/webhook"
 )
 
 var appCmd = &cobra.Command{
@@ -712,7 +711,6 @@ func runAppUpdate(cmd *cobra.Command, args []string) error {
 		if err := d.UpdateImage(ctx, ns, appName, image); err != nil {
 			return err
 		}
-		_ = webhook.RecordDeploy(ctx, k8sClient.Dynamic(), ns, appName, image, "", "manual")
 		fmt.Printf("  ✔  Image updated: rollout in progress\n")
 	}
 	fmt.Println()

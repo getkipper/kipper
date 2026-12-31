@@ -14,6 +14,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/kip/internal/deployer"
 )
 
@@ -124,8 +125,8 @@ func TestPromoteApp_RefusesToPromoteOntoAGitApp(t *testing.T) {
 		"and the build's own image is left alone")
 }
 
-// A git app in the source has no image until its first build finishes, and
-// promoting the placeholder would put busybox in front of the next environment.
+// Until the first successful Git build, promotion could deploy BusyBox
+// in the target environment instead of the app.
 func TestPromoteApp_RefusesWhenTheSourceHasNoImage(t *testing.T) {
 	dyn := fakeWorkloadDynamic()
 	seedApp(t, dyn, "hrportal-test", "frontend", map[string]interface{}{
@@ -136,6 +137,19 @@ func TestPromoteApp_RefusesWhenTheSourceHasNoImage(t *testing.T) {
 	err := promoteApp(context.Background(), dyn, "hrportal-test", "hrportal-prod", "frontend", "test", "prod")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no image")
+	assert.Equal(t, "ghcr.io/acme/frontend:2026-06-29", storedImage(t, dyn, "hrportal-prod", "frontend"))
+}
+
+func TestPromoteApp_RefusesAGitAppBeforeItsFirstBuild(t *testing.T) {
+	dyn := fakeWorkloadDynamic()
+	seedApp(t, dyn, "hrportal-test", "frontend", map[string]interface{}{
+		"image": deployhistory.PlaceholderImage,
+		"git":   map[string]interface{}{"url": "https://git.example.com/acme/frontend.git"},
+	})
+	seedApp(t, dyn, "hrportal-prod", "frontend", map[string]interface{}{"image": "ghcr.io/acme/frontend:2026-06-29"})
+
+	err := promoteApp(context.Background(), dyn, "hrportal-test", "hrportal-prod", "frontend", "test", "prod")
+	require.EqualError(t, err, "has no image in test yet. Wait for its first build to finish, then promote it again")
 	assert.Equal(t, "ghcr.io/acme/frontend:2026-06-29", storedImage(t, dyn, "hrportal-prod", "frontend"))
 }
 
@@ -150,6 +164,11 @@ func TestPromoteApp_RecordsWhereTheImageCameFrom(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "test", app.GetAnnotations()["kipper.run/promoted-from"])
 	assert.NotEmpty(t, app.GetAnnotations()["kipper.run/promoted-at"])
+	history := deployhistory.Load(app.GetAnnotations())
+	require.Len(t, history, 2)
+	assert.Equal(t, "ghcr.io/acme/backend:2026-08-02", history[0].Image)
+	assert.Equal(t, "promote:test", history[0].Trigger)
+	assert.Equal(t, "ghcr.io/acme/backend:2026-06-29", history[1].Image)
 }
 
 // An app waiting on its finalizer accepts the write and then goes, so reporting

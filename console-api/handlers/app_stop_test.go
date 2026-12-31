@@ -21,6 +21,7 @@ import (
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/console-api/middleware"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
 
 func stoppableApp(stopped *kipperv1.AppStopped) *kipperv1.App {
@@ -231,7 +232,7 @@ func TestImageChangesOnAStoppedAppApplyWhenStarted(t *testing.T) {
 
 	t.Run("rollback", func(t *testing.T) {
 		app := stoppableApp(&kipperv1.AppStopped{})
-		app.Annotations = map[string]string{historyAnnotation: `[{"revision":2,"image":"web:2"},{"revision":1,"image":"web:1"}]`}
+		app.Annotations = map[string]string{deployhistory.Annotation: `[{"revision":2,"image":"web:2"},{"revision":1,"image":"web:1"}]`}
 		c := testCRClient(app)
 		h := &Webhooks{Client: fake.NewClientset(), CRClient: c}
 		r := chi.NewRouter()
@@ -242,7 +243,7 @@ func TestImageChangesOnAStoppedAppApplyWhenStarted(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		assert.NotNil(t, storedApp(t, c).Spec.Stopped)
-		assert.Contains(t, rec.Body.String(), "applies when the app is started")
+		assert.Contains(t, rec.Body.String(), "will use the restored image when it starts")
 	})
 }
 

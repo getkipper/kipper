@@ -3,9 +3,11 @@ package deployer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/stretchr/testify/assert"
@@ -16,6 +18,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
 
 func testDeployer() (*Deployer, *dynamicfake.FakeDynamicClient) {
@@ -540,6 +544,54 @@ func TestUpdateImageUpdatesAppCR(t *testing.T) {
 	app, _ := dynClient.Resource(AppGVR).Namespace("default").Get(ctx, "api", metav1.GetOptions{})
 	image, _, _ := unstructured.NestedString(app.Object, "spec", "image")
 	assert.Equal(t, "nginx:v2", image)
+}
+
+func deployedReleases(t *testing.T, dyn dynamic.Interface) []string {
+	t.Helper()
+	app, err := dyn.Resource(AppGVR).Namespace("default").Get(context.Background(), "api", metav1.GetOptions{})
+	require.NoError(t, err)
+	var out []string
+	for _, e := range deployhistory.Load(app.GetAnnotations()) {
+		out = append(out, fmt.Sprintf("%d %s %s", e.Revision, e.Image, e.Trigger))
+	}
+	return out
+}
+
+func TestDeployAndUpdateImageRecordEachReleaseOnce(t *testing.T) {
+	d, dyn := testDeployer()
+	ctx := context.Background()
+	deploy := func(image string) {
+		t.Helper()
+		require.NoError(t, d.Deploy(ctx, Options{Name: "api", Namespace: "default", Image: image, Port: 80, Changed: map[string]bool{"image": true}}))
+	}
+
+	deploy("nginx:v1")
+	assert.Equal(t, []string{"1 nginx:v1 manual"}, deployedReleases(t, dyn), "the first release")
+	deploy("nginx:v1")
+	assert.Len(t, deployedReleases(t, dyn), 1, "deploying the running image again adds nothing")
+	deploy("nginx:v2")
+	require.NoError(t, d.UpdateImage(ctx, "default", "api", "nginx:v3"))
+	require.NoError(t, d.UpdateImage(ctx, "default", "api", "nginx:v3"))
+	assert.Equal(t, []string{"3 nginx:v3 manual", "2 nginx:v2 manual", "1 nginx:v1 manual"}, deployedReleases(t, dyn))
+}
+
+func TestUpdateImageKeepsTheImageOfAnAppWithoutHistory(t *testing.T) {
+	d, dyn := testDeployer()
+	seedApp(t, dyn, map[string]interface{}{"image": "ghcr.io/acme/api:v1"})
+
+	require.NoError(t, d.UpdateImage(context.Background(), "default", "api", "ghcr.io/acme/api:v2"))
+
+	assert.Equal(t, []string{"2 ghcr.io/acme/api:v2 manual", "1 ghcr.io/acme/api:v1 manual"}, deployedReleases(t, dyn))
+}
+
+func TestDeployingTheRunningImageStartsAMissingHistory(t *testing.T) {
+	d, dyn := testDeployer()
+	seedApp(t, dyn, map[string]interface{}{"image": "ghcr.io/acme/api:v1"})
+
+	for range 2 {
+		require.NoError(t, d.UpdateImage(context.Background(), "default", "api", "ghcr.io/acme/api:v1"))
+		assert.Equal(t, []string{"1 ghcr.io/acme/api:v1 manual"}, deployedReleases(t, dyn))
+	}
 }
 
 func TestAppStatusFromCRRunning(t *testing.T) {

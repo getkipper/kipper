@@ -19,6 +19,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
 
 func testScheme() *runtime.Scheme {
@@ -655,6 +656,24 @@ func TestCopiedLinksDoNotReachBackIntoTheSourceEnvironment(t *testing.T) {
 		"the project's own dependency follows the copy; the other project's is dropped")
 	assert.Equal(t, map[string]string{"LOG_LEVEL": "debug"}, out.Spec.Env,
 		"what the operator typed is copied verbatim, links being no part of it")
+}
+
+func TestACopiedAppStartsItsOwnDeployHistory(t *testing.T) {
+	src := &kipperv1.App{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "hrportal-backend", Namespace: "hrportal-test",
+			Annotations: map[string]string{deployhistory.Annotation: `[{"revision":7,"image":"hrportal:v7","trigger":"webhook"}]`},
+		},
+		Spec: kipperv1.AppSpec{Image: "hrportal:v7", Port: 8080},
+	}
+
+	out, _ := newAppForTarget(src, Options{Source: "hrportal-test", Target: "hrportal-prod", TargetEnv: "prod"})
+
+	history := deployhistory.Load(out.Annotations)
+	require.Len(t, history, 1)
+	assert.Equal(t, 1, history[0].Revision)
+	assert.Equal(t, "hrportal:v7", history[0].Image)
+	assert.Equal(t, deployhistory.TriggerManual, history[0].Trigger)
 }
 
 // The wizard sends the whole env map whenever the operator edits any single

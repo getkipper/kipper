@@ -10,6 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/kip/internal/deployer"
 	"github.com/getkipper/kipper/kip/internal/manifest"
 )
@@ -100,4 +101,24 @@ func TestApply_WithoutBoundsAnOmittedCountIsStillRefused(t *testing.T) {
 		require.Error(t, err, "without bounds an omitted count takes the stored one away, as before")
 		assert.Equal(t, int64(3), liveReplicasOf(t, dyn))
 	}
+}
+
+func TestApply_RecordsEachReleaseOnce(t *testing.T) {
+	dyn := fakeWorkloadDynamic()
+	apply := func(spec map[string]interface{}) []string {
+		t.Helper()
+		_, err := applyResource(context.Background(), dyn, "default", appResource("api", spec), false, nil, false)
+		require.NoError(t, err)
+		app, err := dyn.Resource(deployer.AppGVR).Namespace("default").Get(context.Background(), "api", metav1.GetOptions{})
+		require.NoError(t, err)
+		var images []string
+		for _, e := range deployhistory.Load(app.GetAnnotations()) {
+			images = append(images, e.Image)
+		}
+		return images
+	}
+
+	assert.Equal(t, []string{"web:v1"}, apply(map[string]interface{}{"image": "web:v1", "port": int64(80)}), "the first release")
+	assert.Equal(t, []string{"web:v1"}, apply(map[string]interface{}{"image": "web:v1", "port": int64(8080)}), "a change that keeps the image")
+	assert.Equal(t, []string{"web:v2", "web:v1"}, apply(map[string]interface{}{"image": "web:v2", "port": int64(8080)}))
 }

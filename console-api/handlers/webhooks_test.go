@@ -4,71 +4,13 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
-
-func TestLoadDeployHistory(t *testing.T) {
-	tests := []struct {
-		name        string
-		annotations map[string]string
-		expectLen   int
-	}{
-		{
-			name:        "nil annotations",
-			annotations: nil,
-			expectLen:   0,
-		},
-		{
-			name:        "no history annotation",
-			annotations: map[string]string{"other": "value"},
-			expectLen:   0,
-		},
-		{
-			name:        "empty history annotation",
-			annotations: map[string]string{historyAnnotation: ""},
-			expectLen:   0,
-		},
-		{
-			name:        "invalid JSON",
-			annotations: map[string]string{historyAnnotation: "not json"},
-			expectLen:   0,
-		},
-		{
-			name: "valid history",
-			annotations: map[string]string{
-				historyAnnotation: `[{"revision":2,"image":"app:v2","trigger":"webhook","timestamp":"2025-01-01T00:00:00Z"},{"revision":1,"image":"app:v1","trigger":"webhook","timestamp":"2024-12-01T00:00:00Z"}]`,
-			},
-			expectLen: 2,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := loadDeployHistory(tt.annotations)
-			if len(result) != tt.expectLen {
-				t.Errorf("expected %d entries, got %d", tt.expectLen, len(result))
-			}
-		})
-	}
-}
-
-func TestLoadDeployHistoryOrder(t *testing.T) {
-	annotations := map[string]string{
-		historyAnnotation: `[{"revision":3,"image":"app:v3"},{"revision":2,"image":"app:v2"},{"revision":1,"image":"app:v1"}]`,
-	}
-
-	history := loadDeployHistory(annotations)
-	if len(history) != 3 {
-		t.Fatalf("expected 3 entries, got %d", len(history))
-	}
-	if history[0].Revision != 3 {
-		t.Errorf("expected first entry revision 3, got %d", history[0].Revision)
-	}
-	if history[2].Revision != 1 {
-		t.Errorf("expected last entry revision 1, got %d", history[2].Revision)
-	}
-}
 
 func TestVerifyHMAC(t *testing.T) {
 	secret := "webhook-secret-token"
@@ -132,60 +74,17 @@ func TestVerifyHMAC(t *testing.T) {
 	}
 }
 
-func TestRecordPromotionHistory(t *testing.T) {
-	t.Run("first entry gets revision 1", func(t *testing.T) {
-		annotations := make(map[string]string)
-		recordPromotionHistory(annotations, "app:v1", "staging")
+func TestPromotionHistoryNamesTheSourceEnvironment(t *testing.T) {
+	history := deployhistory.Load(promotionHistory(nil, "app:v1", "app:v2", "staging"))
 
-		history := loadDeployHistory(annotations)
-		if len(history) != 1 {
-			t.Fatalf("expected 1 entry, got %d", len(history))
-		}
-		if history[0].Revision != 1 {
-			t.Errorf("expected revision 1, got %d", history[0].Revision)
-		}
-		if history[0].Image != "app:v1" {
-			t.Errorf("expected image 'app:v1', got %q", history[0].Image)
-		}
-		if history[0].Trigger != "promote:staging" {
-			t.Errorf("expected trigger 'promote:staging', got %q", history[0].Trigger)
-		}
-	})
+	require.Len(t, history, 2)
+	assert.Equal(t, "app:v2", history[0].Image)
+	assert.Equal(t, "promote:staging", history[0].Trigger)
+	assert.Equal(t, "app:v1", history[1].Image, "the image it replaces stays a rollback target")
+}
 
-	t.Run("increments revision from existing history", func(t *testing.T) {
-		existing := []deployEntry{
-			{Revision: 5, Image: "app:v5", Trigger: "webhook"},
-		}
-		data, _ := json.Marshal(existing)
-		annotations := map[string]string{historyAnnotation: string(data)}
-
-		recordPromotionHistory(annotations, "app:v6", "staging")
-
-		history := loadDeployHistory(annotations)
-		if len(history) != 2 {
-			t.Fatalf("expected 2 entries, got %d", len(history))
-		}
-		if history[0].Revision != 6 {
-			t.Errorf("expected revision 6, got %d", history[0].Revision)
-		}
-	})
-
-	t.Run("caps history at 10 entries", func(t *testing.T) {
-		existing := make([]deployEntry, 10)
-		for i := range existing {
-			existing[i] = deployEntry{Revision: 10 - i, Image: "app:v" + string(rune('0'+10-i))}
-		}
-		data, _ := json.Marshal(existing)
-		annotations := map[string]string{historyAnnotation: string(data)}
-
-		recordPromotionHistory(annotations, "app:v11", "staging")
-
-		history := loadDeployHistory(annotations)
-		if len(history) != 10 {
-			t.Errorf("expected 10 entries (capped), got %d", len(history))
-		}
-		if history[0].Revision != 11 {
-			t.Errorf("expected latest revision 11, got %d", history[0].Revision)
-		}
-	})
+func TestPromotingTheRunningImageAgainAddsNoRelease(t *testing.T) {
+	assert.Len(t, deployhistory.Load(promotionHistory(nil, "app:v1", "app:v1", "staging")), 1, "a missing history starts with the running image")
+	first := promotionHistory(nil, "app:v1", "app:v2", "staging")
+	assert.Equal(t, first, promotionHistory(first, "app:v2", "app:v2", "staging"))
 }
