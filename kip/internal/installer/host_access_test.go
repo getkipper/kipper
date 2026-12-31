@@ -987,6 +987,25 @@ func TestLeftoverAccessWarningNamesATableWithoutARecord(t *testing.T) {
 	assert.Empty(t, LeftoverAccessWarning(&routedRunner{}), "a host without a table")
 }
 
+func TestAccessOpenOnlyWithoutARecordAndATable(t *testing.T) {
+	noTable := accessStateSeparator + "\n" + accessStateSeparator + "\n"
+	st := committedState(t, "203.0.113.0/24")
+	table := st.Table + accessStateSeparator + "\n" + st.Operators + accessStateSeparator + "\nlive\n"
+	host := func(state string, extra ...route) *routedRunner {
+		return &routedRunner{routes: append(extra, route{contains: "cat /etc/kipper/access/table.nft", out: state})}
+	}
+
+	assert.True(t, AccessOpen(host(noTable)), "a fresh cluster")
+	assert.False(t, AccessOpen(host(table)), "a host that restricts access without a record")
+	assert.False(t, AccessOpen(host(accessStateSeparator+"\n"+accessStateSeparator+"\nlive\n")), "a table loaded in the kernel only")
+	assert.False(t, AccessOpen(host(noTable, route{contains: "get configmap kipper-access", out: accessRecordJSON(t, sampleAccessRecord())})),
+		"a cluster with an access list")
+	assert.False(t, AccessOpen(host(noTable, route{contains: "get configmap kipper-access", err: errors.New("connection refused")})),
+		"an unreadable record")
+	assert.False(t, AccessOpen(&routedRunner{routes: []route{{contains: "cat /etc/kipper/access/table.nft", err: errors.New("connection refused")}}}),
+		"an unreadable host")
+}
+
 func TestAccessStateProblems(t *testing.T) {
 	ok := AccessHostState{Table: "# kipper-access generation 3\n", Live: true, UnitActive: "active"}
 	assert.Equal(t, "", ok.Problem())

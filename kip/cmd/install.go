@@ -305,6 +305,15 @@ func printInstallSummary(out io.Writer, result *installer.Result, installErr err
 		_, _ = fmt.Fprintf(out, "  If lost, run: kip auth reset-password\n")
 	}
 	_, _ = fmt.Fprintln(out)
+	if result.AccessOpen {
+		warnAccessOpen(out)
+	}
+}
+
+func warnAccessOpen(out io.Writer) {
+	say(out, "  ⚠  Kipper does not limit who can reach SSH and the Kubernetes API (6443).\n")
+	say(out, "     To restrict both to your IPv4 address or IPv6 /64, run this from your workstation.\n")
+	say(out, "       kip cluster access allow --here\n\n")
 }
 
 // credentialsFilePath validates the local destination before installation.

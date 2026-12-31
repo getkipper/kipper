@@ -90,3 +90,25 @@ func TestInstallSummaryPrintsNothingWithoutAResult(t *testing.T) {
 		t.Errorf("printed a summary for an install that produced no result:\n%s", out.String())
 	}
 }
+
+func TestInstallSummaryWarnsWhileAccessIsOpen(t *testing.T) {
+	result := finishedInstall(generated, true)
+	result.AccessOpen = true
+	var out bytes.Buffer
+	printInstallSummary(&out, result, nil, "")
+
+	for _, want := range []string{"⚠", "Kipper does not limit who can reach SSH and the Kubernetes API (6443)", "kip cluster access allow --here"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("summary omitted %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestInstallSummaryStaysQuietWithAnAccessList(t *testing.T) {
+	var out bytes.Buffer
+	printInstallSummary(&out, finishedInstall(generated, true), nil, "")
+
+	if strings.Contains(out.String(), "does not limit") {
+		t.Errorf("summary warned about a cluster that restricts access:\n%s", out.String())
+	}
+}

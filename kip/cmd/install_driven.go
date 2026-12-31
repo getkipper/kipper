@@ -208,11 +208,16 @@ func runDrivenInstall(cmd *cobra.Command, credentialsFile string) error {
 	}
 	fmt.Println()
 	printAlertDestinationNote(os.Stdout, installer.AlertsHaveNoDestination(client))
+	accessOpen := installer.AccessOpen(client)
 	if noLogin {
 		fmt.Printf("\n  Sign in later with: kip auth login\n\n")
-		return nil
+	} else {
+		err = runAuthLogin(authLoginCmd, nil)
 	}
-	return runAuthLogin(authLoginCmd, nil)
+	if accessOpen {
+		warnAccessOpen(os.Stdout)
+	}
+	return err
 }
 
 func announceCollectedCredentials(out io.Writer, credentialsFile string, res installjob.Result) {
