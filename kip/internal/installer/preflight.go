@@ -14,8 +14,10 @@ const (
 	// minRAMMB is the minimum detected RAM in MiB accepted by preflight.
 	// It allows for host-reserved memory on a 4 GB server. Memory use during
 	// installs and upgrades exceeds the capacity of 2 GB servers.
-	minRAMMB         = 3500
-	recommendedRAMMB = 8192
+	minRAMMB = 3500
+	// recommendedRAMMB is the preflight warning threshold in MiB.
+	// It allows for host-reserved memory on an 8 GB server.
+	recommendedRAMMB = 7500
 )
 
 // Preflight uses Longhorn's default reservation and free-space thresholds.

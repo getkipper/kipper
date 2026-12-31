@@ -59,6 +59,36 @@ func TestRenderDoctor_SaysAllIsWellWithoutFailures(t *testing.T) {
 	}
 }
 
+func TestRenderDoctor_LastLineCountsProblemsAndWarnings(t *testing.T) {
+	pass := doctor.Result{ID: "k3s", Status: doctor.Pass, Message: "k3s is running"}
+	warn := doctor.Result{ID: "backups", Status: doctor.Warn, Message: "the backup storage is read-only"}
+	fail := doctor.Result{ID: "served-cert", Status: doctor.Fail, Message: "port 443 serves the fallback certificate"}
+	skip := doctor.Result{ID: "heartbeat", Status: doctor.Skip, Message: "not checked"}
+	for _, tc := range []struct {
+		name     string
+		results  []doctor.Result
+		want     string
+		failures int
+	}{
+		{"nothing wrong", []doctor.Result{pass}, "No problems found.", 0},
+		{"skipped checks are not counted", []doctor.Result{pass, skip}, "No problems found.", 0},
+		{"one warning", []doctor.Result{pass, warn, skip}, "1 warning found.", 0},
+		{"two warnings", []doctor.Result{warn, warn}, "2 warnings found.", 0},
+		{"one problem", []doctor.Result{fail, skip}, "1 problem found.", 1},
+		{"problems and a warning", []doctor.Result{fail, warn, fail}, "2 problems and 1 warning found.", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			groups := []doctorGroup{{"Host", tc.results}}
+			assert.Equal(t, tc.failures, renderDoctor(&out, "lab", groups))
+			_, summary := countFindings(groups)
+			assert.Equal(t, tc.want, summary+" found.", "the final error repeats the summary")
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			assert.Equal(t, "  "+tc.want, lines[len(lines)-1])
+		})
+	}
+}
+
 func TestDoctorIssueLink_CarriesOnlyCheckIdsAndProgramValues(t *testing.T) {
 	link := doctorIssueLink(rebootedCluster(), issueContext{KipVersion: "v0.32.0", Client: "darwin/arm64", Flags: []string{"--ssh-key"}},
 		installer.HostOS{ID: "ubuntu", VersionID: "26.04"}, "small")

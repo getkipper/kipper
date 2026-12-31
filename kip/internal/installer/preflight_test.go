@@ -172,6 +172,21 @@ func TestRunPreflightChecks(t *testing.T) {
 			wantWarningContains: "the 'small' profile enables monitoring by default, leaving less memory for apps",
 		},
 		{
+			name: "an 8 GB server that reports less than 8192 MiB passes without a RAM warning",
+			system: SystemInfo{
+				OS: "ubuntu", OSVersion: "24.04",
+				RAMMB: 7941, DiskMB: 40960, CPUs: 4,
+			},
+		},
+		{
+			name: "a 6 GB server that reports less than 6144 MiB still warns",
+			system: SystemInfo{
+				OS: "ubuntu", OSVersion: "24.04",
+				RAMMB: 5921, DiskMB: 40960, CPUs: 4,
+			},
+			wantWarningContains: "RAM is below recommended 8GB (5921MB available)",
+		},
+		{
 			name: "accepts debian 13",
 			system: SystemInfo{
 				OS: "debian", OSVersion: "13",

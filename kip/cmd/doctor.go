@@ -110,7 +110,8 @@ func runDoctor(cmd *cobra.Command, _ []string) error {
 	}
 	reportFailure(out, "Think this is a Kipper bug? This link opens a GitHub issue form with the failing checks, versions and OS filled in:",
 		"doctor-report", doctorIssueLink(groups, issue, host, snap.Profile), doctorReport(groups, secrets, names))
-	return fmt.Errorf("kip doctor found %d %s", failures, plural(failures, "problem", "problems"))
+	_, summary := countFindings(groups)
+	return fmt.Errorf("kip doctor found %s", summary)
 }
 
 // nodesUnavailableError directs failed node-list requests to kip doctor,
@@ -279,24 +280,44 @@ var doctorMarks = map[doctor.Status]string{doctor.Pass: "✔", doctor.Warn: "⚠
 
 // renderDoctor prints the checks under their headings and returns how many failed.
 func renderDoctor(out io.Writer, clusterName string, groups []doctorGroup) int {
-	failures := 0
 	say(out, "\n  kip doctor: %s\n\n", clusterName)
 	for _, g := range groups {
 		say(out, "  %s\n", g.Title)
 		for _, r := range g.Results {
 			say(out, "    %s  %s\n", doctorMarks[r.Status], r.Message)
-			if r.Status == doctor.Fail {
-				failures++
-			}
 		}
 		say(out, "\n")
 	}
-	if failures == 0 {
-		say(out, "  No problems found.\n\n")
-	} else {
-		say(out, "  %d %s found.\n\n", failures, plural(failures, "problem", "problems"))
-	}
+	failures, summary := countFindings(groups)
+	say(out, "  %s found.\n\n", summary)
 	return failures
+}
+
+// countFindings returns the failure count and a summary such as
+// "1 problem and 2 warnings". Skipped checks count toward neither total.
+func countFindings(groups []doctorGroup) (failures int, summary string) {
+	warnings := 0
+	for _, g := range groups {
+		for _, r := range g.Results {
+			switch r.Status {
+			case doctor.Fail:
+				failures++
+			case doctor.Warn:
+				warnings++
+			}
+		}
+	}
+	var counts []string
+	if failures > 0 {
+		counts = append(counts, fmt.Sprintf("%d %s", failures, plural(failures, "problem", "problems")))
+	}
+	if warnings > 0 {
+		counts = append(counts, fmt.Sprintf("%d %s", warnings, plural(warnings, "warning", "warnings")))
+	}
+	if len(counts) == 0 {
+		return 0, "No problems"
+	}
+	return failures, strings.Join(counts, " and ")
 }
 
 var doctorStatusWords = map[doctor.Status]string{doctor.Pass: "pass", doctor.Warn: "warn", doctor.Fail: "fail", doctor.Skip: "not checked"}

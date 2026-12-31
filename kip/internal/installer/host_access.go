@@ -605,6 +605,19 @@ func LeftoverAccessWarning(client CommandRunner) string {
 	return fmt.Sprintf("this host still restricts SSH and 6443 to %s from an earlier operator access list. Run 'kip cluster access reset --yes' to open them", plural(st.Sources(), "one source", fmt.Sprintf("%d sources", st.Sources())))
 }
 
+// AccessOpen reports whether Kipper leaves SSH and the Kubernetes API open
+// to all addresses. It returns true only after confirming that the cluster
+// has no access record and the host has no guard table on disk or in the
+// kernel. Other firewalls may still restrict access.
+func AccessOpen(client CommandRunner) bool {
+	st, err := ReadAccessGuardState(client)
+	if err != nil || st.HasTable() || st.Live {
+		return false
+	}
+	_, present, err := ReadAccessRecord(client)
+	return err == nil && !present
+}
+
 // AccessHostState is what one host reports about its access guard.
 type AccessHostState struct {
 	Table, Operators string
