@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,13 +43,11 @@ type createJobRequest struct {
 	MemoryLimit   string `json:"memory_limit"`
 }
 
+// jobResponse identifies a job by namespace and name. Clients use the
+// namespace to determine which project permissions apply to the job.
 type jobResponse struct {
-	Name string `json:"name"`
-	Type string `json:"type"`
-	// The namespace the job runs in, which is half of its identity: a name is
-	// unique inside one and nowhere wider. Every client addresses a job through
-	// this, and it also names the project whose capabilities decide what may be
-	// offered for the row.
+	Name      string `json:"name"`
+	Type      string `json:"type"`
 	Namespace string `json:"namespace"`
 	Schedule  string `json:"schedule"`
 	Last      string `json:"last"`
@@ -237,13 +236,13 @@ func (j *Jobs) Create(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// List returns all Kipper-managed jobs.
+// List returns Kipper jobs in namespaces the caller can access. A restored
+// one-off job skipped because its outcome is unknown appears as "not started".
 // GET /api/v1/jobs
 func (j *Jobs) List(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	// Read from Job CRs
 	var jobList kipperv1.JobList
 	if err := j.CRClient.List(ctx, &jobList); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to list jobs")
@@ -252,7 +251,6 @@ func (j *Jobs) List(w http.ResponseWriter, r *http.Request) {
 
 	result := make([]jobResponse, 0, len(jobList.Items))
 	for _, job := range jobList.Items {
-		// Only surface jobs in projects the caller belongs to.
 		if !canAccessNamespace(r, job.Namespace) {
 			continue
 		}
@@ -262,9 +260,12 @@ func (j *Jobs) List(w http.ResponseWriter, r *http.Request) {
 			jobType = "cronjob"
 		}
 
-		status := job.Status.Phase
+		status := strings.ToLower(job.Status.Phase)
 		if status == "" {
 			status = "pending"
+		}
+		if apimeta.IsStatusConditionTrue(job.Status.Conditions, controllers.ConditionJobRunSkipped) {
+			status = "not started"
 		}
 
 		last := "never"

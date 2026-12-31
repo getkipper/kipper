@@ -9,6 +9,8 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -131,4 +133,66 @@ func TestJobReconcile_ClearsTheSecretWhenEnvEmptied(t *testing.T) {
 
 	secret := renderedEnvSecret(t, context.Background(), r.Client, secretname.KindJob, "migrate", "shop-test")
 	assert.Empty(t, secret.Data, "emptying spec.env must clear the Secret, not leave stale keys")
+}
+
+// restoredJob models a one-off Job restored on a new cluster with Velero's
+// restore label and no recorded outcome.
+func restoredJob() *kipperv1.Job {
+	job := newTestJob("")
+	job.Labels = map[string]string{veleroRestoreNameLabel: "restore-1"}
+	return job
+}
+
+func startedRun(t *testing.T, r *JobReconciler) bool {
+	t.Helper()
+	var nj batchv1.Job
+	err := r.Get(context.Background(), types.NamespacedName{Name: "migrate", Namespace: "shop-test"}, &nj)
+	if apierrors.IsNotFound(err) {
+		return false
+	}
+	require.NoError(t, err)
+	return true
+}
+
+func TestARestoredOneOffJobIsNotStarted(t *testing.T) {
+	r := reconcileJob(t, restoredJob())
+
+	started := startedRun(t, r)
+	assert.False(t, started, "a restore must not repeat a migration or a mailing")
+
+	var job kipperv1.Job
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "migrate", Namespace: "shop-test"}, &job))
+	cond := apimeta.FindStatusCondition(job.Status.Conditions, ConditionJobRunSkipped)
+	require.NotNil(t, cond)
+	assert.Equal(t, metav1.ConditionTrue, cond.Status)
+	assert.Equal(t, "Restored", cond.Reason)
+	assert.Contains(t, cond.Message, "backup")
+}
+
+func TestARestoredOneOffJobKeepsItsRecordedOutcome(t *testing.T) {
+	job := restoredJob()
+	job.Status = kipperv1.JobStatus{Phase: "Completed", LastResult: "Succeeded"}
+	r := reconcileJob(t, job)
+
+	started := startedRun(t, r)
+	assert.False(t, started)
+	var got kipperv1.Job
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "migrate", Namespace: "shop-test"}, &got))
+	assert.Equal(t, "Succeeded", got.Status.LastResult)
+	assert.Equal(t, "Completed", got.Status.Phase)
+	assert.Nil(t, apimeta.FindStatusCondition(got.Status.Conditions, ConditionJobRunSkipped))
+}
+
+func TestARestoredScheduledJobKeepsItsSchedule(t *testing.T) {
+	job := newTestJob("0 3 * * *")
+	job.Labels = map[string]string{veleroRestoreNameLabel: "restore-1"}
+	job.Status.Conditions = []metav1.Condition{{Type: ConditionJobRunSkipped, Status: metav1.ConditionTrue, Reason: "Restored"}}
+	r := reconcileJob(t, job)
+	var got kipperv1.Job
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "migrate", Namespace: "shop-test"}, &got))
+	assert.Nil(t, apimeta.FindStatusCondition(got.Status.Conditions, ConditionJobRunSkipped), "a job that got a schedule runs again")
+
+	var cj batchv1.CronJob
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "migrate", Namespace: "shop-test"}, &cj))
+	assert.Equal(t, "0 3 * * *", cj.Spec.Schedule)
 }

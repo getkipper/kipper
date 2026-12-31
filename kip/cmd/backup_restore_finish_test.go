@@ -9,8 +9,16 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/getkipper/kipper/controller/pkg/backupscope"
+	"github.com/getkipper/kipper/kip/internal/deployer"
 	"github.com/getkipper/kipper/kip/internal/service"
 )
 
@@ -144,6 +152,17 @@ func TestFinishRestoreReportsAFailedRestore(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "error getting backup: not found")
 	assert.Empty(t, f.repaired, "nothing is re-attached after a failed restore")
+}
+
+func TestFinishRestoreWarnsAboutPartialDataOnlyOnceTheRestoreRan(t *testing.T) {
+	for phase, warns := range map[string]bool{"Failed": true, "FailedValidation": false} {
+		f := shopRestore()
+		f.phases = []string{phase}
+		err := finishRestore(context.Background(), f.steps(true), &bytes.Buffer{}, true, "")
+		require.ErrorContains(t, err, phase)
+		assert.Equal(t, warns, strings.Contains(err.Error(), "incomplete data"), phase)
+		assert.NotContains(t, err.Error(), "delete", "the projects may be older than the restore")
+	}
 }
 
 func TestFinishRestoreStopsWaitingWhenTheContextEnds(t *testing.T) {
@@ -312,4 +331,221 @@ func TestFinishRestoreNamesRestoredCredentialsWithoutAService(t *testing.T) {
 	assert.Contains(t, out.String(), "have no matching service: shop/db-credentials")
 	assert.NotContains(t, out.String(), "belong to their services")
 	assert.Empty(t, f.repaired)
+}
+
+func registryVolume() replacedVolume {
+	return replacedVolume{Namespace: "kipper-system", Pod: "zot-669774c5df-bbbk2", Volume: "data"}
+}
+
+func TestARestoreThatOnlySkippedPlatformVolumesSucceeds(t *testing.T) {
+	f := shopRestore()
+	f.phases = []string{"InProgress", "PartiallyFailed"}
+	steps := f.steps(true)
+	steps.phase = withErrors(steps.phase, 1)
+	steps.replaced = func(context.Context) ([]replacedVolume, error) { return []replacedVolume{registryVolume()}, nil }
+
+	var out bytes.Buffer
+	require.NoError(t, finishRestore(context.Background(), steps, &out, true, ""))
+	assert.Contains(t, out.String(), "zot-669774c5df-bbbk2")
+	assert.Contains(t, out.String(), "this cluster's own")
+}
+
+func TestARestoreThatSkippedAnAppsVolumeFails(t *testing.T) {
+	f := shopRestore()
+	f.phases = []string{"PartiallyFailed"}
+	steps := f.steps(true)
+	steps.phase = withErrors(steps.phase, 2)
+	steps.replaced = func(context.Context) ([]replacedVolume, error) {
+		return []replacedVolume{registryVolume(), {Namespace: "shop", Pod: "web-abc", Volume: "uploads"}}, nil
+	}
+
+	var out bytes.Buffer
+	err := finishRestore(context.Background(), steps, &out, true, "")
+	require.ErrorContains(t, err, "PartiallyFailed")
+	assert.Contains(t, out.String(), "uploads of shop/web-abc")
+	assert.Contains(t, out.String(), "--namespace-mapping")
+}
+
+func TestOtherRestoreErrorsStillFailBesideASkippedPlatformVolume(t *testing.T) {
+	for name, readErr := range map[string]error{
+		"more errors than skipped volumes": nil,
+		"skipped volumes unreadable":       errors.New("no access"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := shopRestore()
+			f.phases = []string{"PartiallyFailed"}
+			steps := f.steps(true)
+			steps.phase = withErrors(steps.phase, 2)
+			steps.replaced = func(context.Context) ([]replacedVolume, error) { return []replacedVolume{registryVolume()}, readErr }
+			require.ErrorContains(t, finishRestore(context.Background(), steps, &bytes.Buffer{}, true, ""), "PartiallyFailed")
+		})
+	}
+}
+
+func withErrors(phase func(context.Context) (restoreState, error), count int64) func(context.Context) (restoreState, error) {
+	return func(ctx context.Context) (restoreState, error) {
+		s, err := phase(ctx)
+		s.Errors = count
+		return s, err
+	}
+}
+
+func TestARestoreRebuildsAppsWhoseImageIsMissing(t *testing.T) {
+	f := shopRestore()
+	steps := f.steps(true)
+	steps.missingImages = func(_ context.Context, scope []string) ([]builtApp, []builtApp, error) {
+		assert.Equal(t, []string{"shop"}, scope)
+		return []builtApp{{"shop", "api", "", true}, {"shop", "web", "", true}, {"shop", "pinned", "", true}, {"shop", "promoted", "", false}},
+			[]builtApp{{"shop", "idle", "", true}}, nil
+	}
+	var rebuilt []string
+	steps.rebuild = func(_ context.Context, a builtApp) error {
+		rebuilt = append(rebuilt, a.Name)
+		switch a.Name {
+		case "web":
+			return errors.New("not signed in")
+		case "pinned":
+			return errAppChanged
+		}
+		return nil
+	}
+
+	var out bytes.Buffer
+	err := finishRestore(context.Background(), steps, &out, true, "")
+	require.ErrorContains(t, err, "shop/web, shop/promoted")
+	assert.Equal(t, []string{"api", "web", "pinned"}, rebuilt)
+	assert.Contains(t, out.String(), "kip app promote")
+	assert.NotContains(t, err.Error(), "pinned")
+	assert.Contains(t, out.String(), "current state of its branch")
+	assert.Contains(t, out.String(), "kip app rebuild web --project shop")
+	assert.NotContains(t, out.String(), "kip app rebuild api")
+	assert.Contains(t, out.String(), "kip app rebuild idle --project shop")
+}
+
+func TestIncompleteDataLeavesRebuildsToTheOperator(t *testing.T) {
+	for name, tc := range map[string]struct {
+		phase         string
+		partialBackup bool
+	}{
+		"partially failed restore": {phase: "PartiallyFailed"},
+		"partially failed backup":  {phase: "Completed", partialBackup: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := shopRestore()
+			f.phases = []string{tc.phase}
+			steps := f.steps(true)
+			steps.partialBackup = tc.partialBackup
+			steps.missingImages = func(context.Context, []string) ([]builtApp, []builtApp, error) {
+				return []builtApp{{"shop", "api", "", true}}, nil, nil
+			}
+			steps.rebuild = func(_ context.Context, a builtApp) error {
+				t.Errorf("rebuilt %s on data that may be incomplete", a.Name)
+				return nil
+			}
+
+			var out bytes.Buffer
+			err := finishRestore(context.Background(), steps, &out, true, "")
+			if tc.partialBackup {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "PartiallyFailed")
+			}
+			assert.Contains(t, out.String(), "kip app rebuild api --project shop")
+		})
+	}
+}
+
+func TestMissingImage(t *testing.T) {
+	web := builtApp{Namespace: "shop", Name: "web", Image: "zot:5000/shop/web:2"}
+	pod := func(container, image, reason, message string) corev1.Pod {
+		return corev1.Pod{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: image}, {Name: "proxy", Image: "proxy:1"}}},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+				Name: container, State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason, Message: message}},
+			}}},
+		}
+	}
+	notFound := "rpc error: code = NotFound desc = failed to resolve reference: not found"
+	assert.True(t, imageMissing([]corev1.Pod{pod("web", web.Image, "ContainerCreating", ""), pod("web", web.Image, "ImagePullBackOff", notFound)}, web))
+	assert.True(t, imageMissing([]corev1.Pod{pod("web", web.Image, "ErrImagePull", notFound)}, web))
+	assert.False(t, imageMissing([]corev1.Pod{pod("web", web.Image, "ErrImagePull", "failed to authorize: 401 Unauthorized")}, web))
+	assert.False(t, imageMissing([]corev1.Pod{pod("proxy", web.Image, "ErrImagePull", notFound)}, web), "a sidecar has another image")
+	assert.False(t, imageMissing([]corev1.Pod{pod("web", "zot:5000/shop/web:1", "ErrImagePull", notFound)}, web), "an older revision is not the app's image")
+	assert.False(t, imageMissing([]corev1.Pod{pod("web", web.Image, "CrashLoopBackOff", "")}, web))
+	assert.False(t, imageMissing(nil, web))
+}
+
+func TestReadMissingImagesLeavesStoppedAppsUnknown(t *testing.T) {
+	registry := "zot.kipper-system.svc.cluster.local:5000/shop/"
+	source := map[string]interface{}{"url": "https://git.example.com/shop.git"}
+	restored := func(name string, spec map[string]interface{}) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "kipper.run/v1alpha1", "kind": "App",
+			"metadata": map[string]interface{}{"name": name, "namespace": "shop", "labels": map[string]interface{}{"velero.io/restore-name": "restore-1"}},
+			"spec":     spec,
+		}}
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{deployer.AppGVR: "AppList"},
+		restored("web", map[string]interface{}{"image": registry + "web:1", "git": source}),
+		restored("idle", map[string]interface{}{"image": registry + "idle:1", "git": source, "stopped": map[string]interface{}{"by": "someone"}}),
+		restored("promoted", map[string]interface{}{"image": registry + "promoted:1", "stopped": map[string]interface{}{"by": "someone"}}),
+		restored("public", map[string]interface{}{"image": "ghcr.io/example/web:1"}))
+	clientset := fake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-1", Namespace: "shop", Labels: map[string]string{"app": "web"}},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "zot.kipper-system.svc.cluster.local:5000/shop/web:1"}}},
+		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: "web", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ErrImagePull", Message: "web:1: not found"}},
+		}}},
+	})
+
+	missing, unknown, err := readMissingImages(context.Background(), clientset, dyn, "restore-1", nil)
+	require.NoError(t, err)
+	assert.Equal(t, []builtApp{{"shop", "web", registry + "web:1", true}}, missing)
+	assert.ElementsMatch(t, []builtApp{{"shop", "idle", registry + "idle:1", true}, {"shop", "promoted", registry + "promoted:1", false}}, unknown)
+
+	require.NoError(t, requireUnchanged(context.Background(), dyn, missing[0]))
+	changed := missing[0]
+	changed.Image = "ghcr.io/example/web:9"
+	require.ErrorIs(t, requireUnchanged(context.Background(), dyn, changed), errAppChanged)
+	for _, stopped := range unknown {
+		require.ErrorIs(t, requireUnchanged(context.Background(), dyn, stopped), errAppChanged, "a stopped app is not rebuilt")
+	}
+
+	live, err := dyn.Resource(deployer.AppGVR).Namespace("shop").Get(context.Background(), "web", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NoError(t, unstructured.SetNestedField(live.Object, "Pending", "status", "build", "phase"))
+	_, err = dyn.Resource(deployer.AppGVR).Namespace("shop").Update(context.Background(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	require.ErrorIs(t, requireUnchanged(context.Background(), dyn, missing[0]), errAppChanged, "a build is already in progress")
+}
+
+func TestReadReplacedVolumesCountsOnlyCanceledOnes(t *testing.T) {
+	volume := func(name, phase, replaced, restoreUID string) *unstructured.Unstructured {
+		v := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "velero.io/v1", "kind": "PodVolumeRestore",
+			"metadata": map[string]interface{}{"name": name, "namespace": "velero", "labels": map[string]interface{}{"velero.io/restore-uid": restoreUID}},
+			"spec":     map[string]interface{}{"volume": "data", "pod": map[string]interface{}{"namespace": "kipper-system", "name": name}},
+			"status":   map[string]interface{}{"phase": phase},
+		}}
+		if replaced != "" {
+			v.SetAnnotations(map[string]string{backupscope.PodReplacedAnnotation: replaced})
+		}
+		return v
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{podVolumeRestoreGVR: "PodVolumeRestoreList", restoreGVR: "RestoreList"},
+		&unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "velero.io/v1", "kind": "Restore",
+			"metadata": map[string]interface{}{"name": "restore-1", "namespace": "velero", "uid": "now"},
+		}},
+		volume("zot", "Canceled", "true", "now"), volume("failed", "Failed", "true", "now"), volume("stopped", "Canceled", "", "now"),
+		volume("zot-before", "Canceled", "true", "earlier restore of the same name"))
+	got, err := readReplacedVolumes(context.Background(), dyn, "restore-1")
+	require.NoError(t, err)
+	assert.Equal(t, []replacedVolume{{Namespace: "kipper-system", Pod: "zot", Volume: "data"}}, got)
+}
+
+func TestReplaceImageHintNamesTheClusterAndRefusesUnreachableNamespaces(t *testing.T) {
+	t.Setenv("KIP_CLUSTER", "recovery")
+	assert.Equal(t, "kip app rebuild web --project acme-shop-prod --cluster=recovery", replaceImageHint(builtApp{Namespace: "acme-shop-prod", Name: "web", Git: true}, "acme"))
+	assert.NotContains(t, replaceImageHint(builtApp{Namespace: "review", Name: "web", Git: true}, "acme"), "--project")
 }

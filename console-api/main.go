@@ -45,6 +45,7 @@ import (
 	"github.com/getkipper/kipper/console-api/internal/leader"
 	"github.com/getkipper/kipper/console-api/internal/logicalns"
 	"github.com/getkipper/kipper/console-api/internal/resourcebounds"
+	"github.com/getkipper/kipper/console-api/internal/restorewatch"
 	"github.com/getkipper/kipper/console-api/middleware"
 	"github.com/getkipper/kipper/console-api/security"
 	"github.com/getkipper/kipper/console-api/share"
@@ -165,6 +166,13 @@ func main() {
 				log.Printf("moving SSO client secrets out of the Dex config: %v", err)
 			}
 			handlers.RetireConnectorSecrets(ctx, clientset, 10*time.Minute, time.Now)
+		})
+
+	// Velero can wait hours for a missing pod, delaying subsequent restores.
+	var restoreWatch leader.Worker
+	go leader.Run(context.Background(), clientset, resourcebounds.ModeConfigMapNamespace, "kipper-restore-watch", podName,
+		leader.DefaultTiming, &restoreWatch, func(ctx context.Context) {
+			restorewatch.Run(ctx, clientset, dynClient, 30*time.Second)
 		})
 
 	// Supplement Job TTL cleanup in kipper-builds with a sweep every 30 minutes

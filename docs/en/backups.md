@@ -12,6 +12,8 @@ There are two storage modes:
 - **In-cluster MinIO (the default on Longhorn clusters).** Zero configuration, no external account required. Backups live on Longhorn-backed storage on the same host as the cluster.
 - **External S3-compatible storage** (AWS S3, Cloudflare R2, self-hosted MinIO, B2, Wasabi, Spaces). Backups live off-cluster and survive a `kip cluster uninstall` or a host failure.
 
+To rebuild a cluster after losing its server, follow [Recover a lost server](/en/recovery).
+
 For any cluster that holds data you cannot afford to lose, configure external storage at install time. See [External backup storage](/en/installation#external-backup-storage) on the installation page for the flags.
 
 A cluster with [local storage](/en/nano) runs Velero only after you configure external storage, because a backup on the same disk would be lost if the disk failed. Until then, `kip backup` and the console's Backups page explain that backups are not configured, and `kip node reboot` reboots without its usual backup. To add external storage later, run `kip install` again with `--backup-storage-bucket` and its related flags. Read [Re-running install](/en/installation#re-running-install) first, because a re-run resets users created in the console.
@@ -276,15 +278,31 @@ A restored volume keeps the storage class it was backed up with, and so the numb
 
 ### Restore progress and credentials
 
-`kip backup restore` waits up to four hours for Velero to finish and reports phase changes as it polls. Press Ctrl-C to stop waiting; the restore continues in the cluster.
+`kip backup restore` waits up to four hours for Velero to finish and reports phase changes as it polls. Press Ctrl-C to stop waiting. The restore continues in the cluster.
 
 After a `Completed` or `PartiallyFailed` restore, kip checks restored service credentials Secrets. Those with no live owner need to be re-attached to their matching service. On a terminal, kip lists the affected services and asks for confirmation. Confirm only if nobody else could write Secrets in those projects during the restore, since repair relies on labels that those writers could also set.
 
 The published environment of an app, function or job and a MongoDB service's shell configuration can also be restored without an owner. Kipper re-attaches these automatically, without prompting, when their identity labels match the workload or service and their contents match exactly what it would write.
 
-After the credentials check, a `PartiallyFailed` restore returns an error, even if credential repair succeeds.
+For an unattended restore, pass `--repair-credentials` only if nobody else could write Secrets in those projects during the restore. If you decline or run without a terminal and omit the flag, kip shows how to repair the credentials later with `kip service credentials --repair`.
 
-For an unattended restore, pass `--repair-credentials` under the same condition. If you decline, or run without a terminal and omit the flag, kip shows how to repair the credentials later with `kip service credentials --repair`.
+After checking credentials, kip returns an error for a `PartiallyFailed` restore even if credential repair succeeds. The exception is when skipped volumes in `kipper-system` account for all restore errors. For example, a new cluster already runs its own registry, so skipping only its volume counts as success.
+
+### Volume data and app images after a restore
+
+Velero writes files to a volume through a restored pod. If the app is already running, Kubernetes may remove the extra pod before Velero can start writing. Kipper requests cancellation after about a minute if the pod is gone. For an app volume, kip names the skipped volume and reports an error. The existing data stays in place. To recover the backed-up files, restore a copy with `--namespace-mapping`.
+
+Apps built from Git use images from the cluster's own registry. On a new cluster, those images may be missing. After a successful restore, kip starts a build from the current state of the app's branch when a pod reports that the image is missing. If the restore is incomplete, the app is stopped, or kip can't determine whether the image is available within 90 seconds, kip shows how to rebuild it manually.
+
+### Jobs after a restore
+
+Kipper preserves the recorded outcome of a restored one-off job and skips rerunning it. If the backup has no recorded outcome, Kipper shows `not started` because the job may have run after the backup. To run it, delete and recreate it.
+
+If the destination cluster runs Kipper v0.48.0 or earlier, run `kip upgrade` before restoring. Those versions rerun one-off jobs when the backup has no recorded outcome.
+
+Scheduled jobs resume at their next scheduled time.
+
+By default, restores exclude Kubernetes batch Jobs and their pods, including pods of running jobs. When the restore includes pods, Kipper filters out every object with the `batch.kubernetes.io/job-name` label, regardless of resource type. Explicitly listing `jobs` or `jobs.batch` in `--resources` disables both exclusions, so failed or unfinished batch Jobs may run again.
 
 ### Operator access list after a restore
 

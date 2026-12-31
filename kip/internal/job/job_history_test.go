@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	batchv1 "k8s.io/api/batch/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 )
@@ -85,4 +86,15 @@ func TestHistoryListsAConsoleRunOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, history, 1)
 	assert.Equal(t, "running", history[0].Status, "a retried attempt is not the run's outcome")
+}
+
+func TestAJobSkippedAfterARestoreIsShownAsNotStarted(t *testing.T) {
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{"status": map[string]interface{}{
+		"phase":      "Running",
+		"conditions": []interface{}{map[string]interface{}{"type": "RunSkipped", "status": "True"}},
+	}}}
+	assert.Equal(t, "not started", jobStatusFromCR(cr).Status)
+
+	require.NoError(t, unstructured.SetNestedSlice(cr.Object, nil, "status", "conditions"))
+	assert.Equal(t, "running", jobStatusFromCR(cr).Status)
 }

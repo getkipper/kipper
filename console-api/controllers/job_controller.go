@@ -32,6 +32,10 @@ const jobFinalizer = "kipper.run/job-cleanup"
 // on the CR, preventing another run after cleanup.
 const runOutcomeFinalizer = "kipper.run/run-outcome"
 
+// ConditionJobRunSkipped marks a restored one-off Job that Kipper skipped
+// because it had no recorded outcome.
+const ConditionJobRunSkipped = "RunSkipped"
+
 // JobReconciler reconciles a Job CR.
 type JobReconciler struct {
 	client.Client
@@ -122,6 +126,7 @@ func (r *JobReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl
 	}
 
 	if job.Spec.Schedule != "" {
+		apimeta.RemoveStatusCondition(&job.Status.Conditions, ConditionJobRunSkipped)
 		if err := r.releaseRun(ctx, &job); err != nil {
 			return ctrl.Result{}, fmt.Errorf("releasing the one-off run: %w", err)
 		}
@@ -345,6 +350,7 @@ func (r *JobReconciler) reconcileOneOffJob(ctx context.Context, job *kipperv1.Jo
 	if errors.IsNotFound(err) {
 		// LastResult preserves the one-off run's outcome after the native Job is deleted.
 		if job.Status.LastResult != "" {
+			apimeta.RemoveStatusCondition(&job.Status.Conditions, ConditionJobRunSkipped)
 			return nil
 		}
 		// Check the server for a recorded outcome to avoid rerunning from stale cache data.
@@ -354,6 +360,19 @@ func (r *JobReconciler) reconcileOneOffJob(ctx context.Context, job *kipperv1.Jo
 		}
 		if current.Status.LastResult != "" {
 			job.Status = current.Status
+			apimeta.RemoveStatusCondition(&job.Status.Conditions, ConditionJobRunSkipped)
+			return nil
+		}
+		// Without a recorded outcome, starting the job could repeat a migration
+		// or send the same email twice.
+		if current.Labels[veleroRestoreNameLabel] != "" {
+			apimeta.SetStatusCondition(&job.Status.Conditions, metav1.Condition{
+				Type:               ConditionJobRunSkipped,
+				Status:             metav1.ConditionTrue,
+				Reason:             "Restored",
+				Message:            "Kipper skipped this job from the backup because it may have already run. To run it, delete and recreate it.",
+				ObservedGeneration: job.Generation,
+			})
 			return nil
 		}
 		return r.Create(ctx, desired)

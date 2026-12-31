@@ -156,6 +156,10 @@ rules:
   - apiGroups: ["velero.io"]
     resources: ["schedules"]
     verbs: ["get", "list", "update"]
+  # Cancel volume restores whose pod no longer exists.
+  - apiGroups: ["velero.io"]
+    resources: ["podvolumerestores"]
+    verbs: ["list", "patch"]
   # Velero processes deletion requests to remove backups and their stored data.
   - apiGroups: ["velero.io"]
     resources: ["deletebackuprequests"]

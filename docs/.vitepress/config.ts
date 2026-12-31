@@ -140,6 +140,7 @@ export default withMermaid(
               { text: 'Alerts', link: '/en/alerts' },
               { text: 'Observability', link: '/en/observability' },
               { text: 'Backup & Restore', link: '/en/backups' },
+              { text: 'Recover a Lost Server', link: '/en/recovery' },
               { text: 'Cluster Migration', link: '/en/migration' },
               { text: 'Browsing Files', link: '/en/files' },
               { text: 'Web Terminal', link: '/en/web-terminal' },

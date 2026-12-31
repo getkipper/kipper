@@ -272,3 +272,37 @@ func TestLacksShareManagerExclusionFollowsTheAdmissionPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestRestoreJobsWithoutRunning(t *testing.T) {
+	spec := map[string]interface{}{}
+	Restore(spec, false)
+	RestoreJobsWithoutRunning(spec, nil)
+
+	assert.Contains(t, spec["excludedResources"], "jobs.batch")
+	assert.Contains(t, spec["excludedResources"], "signingkeies.dex.coreos.com", "earlier exclusions stay")
+	assert.NotContains(t, spec["excludedResources"], "cronjobs.batch")
+	assert.Equal(t, map[string]interface{}{"includedResources": []interface{}{"jobs.kipper.run"}}, spec["restoreStatus"])
+	assert.Equal(t, map[string]interface{}{"matchExpressions": []interface{}{
+		map[string]interface{}{"key": "batch.kubernetes.io/job-name", "operator": "DoesNotExist"},
+	}}, spec["labelSelector"])
+}
+
+func TestRestoreJobsWithoutRunningKeepsBatchJobsThatWereAskedFor(t *testing.T) {
+	for _, requested := range [][]string{{"jobs"}, {"secrets", " jobs.batch"}} {
+		spec := map[string]interface{}{}
+		Restore(spec, false)
+		RestoreJobsWithoutRunning(spec, requested)
+		assert.NotContains(t, spec["excludedResources"], "jobs.batch")
+		assert.NotContains(t, spec, "labelSelector")
+	}
+}
+
+func TestRestoreJobsWithoutRunningLeavesOtherKindsUnfiltered(t *testing.T) {
+	for requested, filtered := range map[string]bool{"secrets": false, "pods": true} {
+		spec := map[string]interface{}{}
+		RestoreJobsWithoutRunning(spec, []string{requested})
+		_, ok := spec["labelSelector"]
+		assert.Equal(t, filtered, ok, requested)
+		assert.Contains(t, spec["excludedResources"], "jobs.batch")
+	}
+}
