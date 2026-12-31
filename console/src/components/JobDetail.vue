@@ -216,7 +216,7 @@ function statusColor(status: string): string {
       :tabs="jobTabs"
       :model-value="activeTab"
       aria-label="Job detail sections"
-      @update:model-value="(k) => (activeTab = k as typeof activeTab.value)"
+      @update:model-value="(k) => (activeTab = k as typeof activeTab)"
     />
 
     <!-- Content -->
