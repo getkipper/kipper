@@ -755,7 +755,7 @@ function typeIcon(type: string): string {
         :tabs="svcTabs"
         :model-value="svcDetailTab"
         aria-label="Service detail sections"
-        @update:model-value="(k) => switchSvcTab(k as typeof svcDetailTab.value)"
+        @update:model-value="(k) => switchSvcTab(k as typeof svcDetailTab)"
       />
 
       <!-- Connection tab -->
