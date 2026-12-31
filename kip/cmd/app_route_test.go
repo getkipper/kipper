@@ -67,10 +67,12 @@ func TestWaitForRouteWithdrawn(t *testing.T) {
 }
 
 func TestWaitForRouteWithdrawnChecksTheRedirectHosts(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	stays := func(_ context.Context, name string) bool { return name != "api.redirect-hosts" }
-	assert.False(t, waitForRouteWithdrawn(ctx, stays, "api", time.Millisecond))
+	for _, held := range []string{"api.redirect-hosts", "api.redirect-cluster-hosts"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		stays := func(_ context.Context, name string) bool { return name != held }
+		assert.False(t, waitForRouteWithdrawn(ctx, stays, "api", time.Millisecond), held)
+		cancel()
+	}
 }
 
 func TestWaitForRouteWithdrawnEndsAStalledRead(t *testing.T) {

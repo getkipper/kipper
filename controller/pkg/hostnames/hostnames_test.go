@@ -165,3 +165,27 @@ func TestLabelForIPIsAlwaysIPShaped(t *testing.T) {
 		}
 	}
 }
+
+func TestUnderDomain(t *testing.T) {
+	for _, tc := range []struct {
+		host, domain string
+		want         bool
+	}{
+		{"example.com", "example.com", true},
+		{"shop.example.com", "example.com", true},
+		{"a.b.example.com", "example.com", true},
+		{"Shop.Example.com.", "example.com", true},
+		{"shop--acme.kipper.run", "acme.kipper.run", true},
+		{"shop--acme.kipper.run", "example.com", true},
+		{"evilexample.com", "example.com", false},
+		{"example.com", "apps.example.com", false},
+		{"example.org", "example.com", false},
+		{"example.com.example.org", "example.com", false},
+		{"shop.example.com", "", false},
+		{"", "example.com", false},
+	} {
+		if got := UnderDomain(tc.host, tc.domain); got != tc.want {
+			t.Errorf("UnderDomain(%q, %q) = %v, want %v", tc.host, tc.domain, got, tc.want)
+		}
+	}
+}

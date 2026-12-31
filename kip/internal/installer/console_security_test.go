@@ -140,6 +140,28 @@ func TestPlatformHostsGetSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestPlatformHostsOutsideTheClusterDomainSendMaxAgeOnly(t *testing.T) {
+	manifest := renderConsoleManifest("login.example.com", "portal.example.com", "console-api.apps.example.io", "apps.example.io", "", "203.0.113.10")
+	for name, want := range map[string]string{
+		"console":     "kipper-system-security-headers-max-age@kubernetescrd",
+		"console-api": "kipper-system-security-headers@kubernetescrd",
+	} {
+		ing := findManifestDoc(t, manifest, "Ingress", name, "kipper-system")
+		assert.Equal(t, want, dig(t, ing, "metadata", "annotations").(map[string]any)["traefik.ingress.kubernetes.io/router.middlewares"], name)
+	}
+	mw := findManifestDoc(t, manifest, "Middleware", "security-headers-max-age", "kipper-system")
+	headers := dig(t, mw, "spec", "headers").(map[string]any)
+	assert.EqualValues(t, 31536000, headers["stsSeconds"])
+	assert.NotContains(t, headers, "stsIncludeSubdomains")
+	assert.NotContains(t, headers, "stsPreload")
+
+	dex := renderDexManifest("login.example.com", "portal.example.com", "apps.example.io", "fakehash")
+	ing := findManifestDoc(t, dex, "Ingress", "dex", "dex")
+	assert.Equal(t, "dex-security-headers-max-age@kubernetescrd",
+		dig(t, ing, "metadata", "annotations").(map[string]any)["traefik.ingress.kubernetes.io/router.middlewares"])
+	findManifestDoc(t, dex, "Middleware", "security-headers-max-age", "dex")
+}
+
 // findManifestDoc returns the YAML document in a multi-doc manifest matching a
 // kind, metadata.name, and namespace.
 func findManifestDoc(t *testing.T, manifest, kind, name, namespace string) map[string]any {

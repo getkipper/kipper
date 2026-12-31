@@ -173,8 +173,8 @@ const dexOIDCClientSecretName = "dex-oidc-client" //nolint:gosec // G101: a Secr
 // installer applies.
 func renderDexManifest(dexHost, consoleHost, adminEmailDomain, adminPasswordHash string) string {
 	manifest := fmt.Sprintf(dexManifestTemplate, dexHost, consoleHost, adminEmailDomain, adminPasswordHash, consoleHost)
-	manifest += securityHeadersMiddleware("dex")
-	manifest += platformIngress("dex", "dex", dexHost, "dex-tls",
+	manifest += securityHeadersMiddlewares("dex")
+	manifest += platformIngress("dex", "dex", dexHost, adminEmailDomain, "dex-tls",
 		ingressBackendPath("/", "dex", 5556))
 	return manifest
 }

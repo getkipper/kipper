@@ -1,6 +1,7 @@
 package serving
 
 import (
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -652,5 +653,80 @@ func TestPlatformIngressesCarrySecurityHeadersMiddleware(t *testing.T) {
 		if got := ing.Annotations["traefik.ingress.kubernetes.io/router.middlewares"]; got != want {
 			t.Errorf("ingress %s: middleware annotation = %q, want %q", tc.name, got, want)
 		}
+	}
+}
+
+func TestPlatformHostsOutsideTheClusterDomainSendMaxAgeOnly(t *testing.T) {
+	const full, maxAge = "security-headers", "security-headers-max-age"
+	own := HostSet{Console: "console.apps.example.io", ConsoleAPI: "console-api.apps.example.io", Dex: "dex.apps.example.io"}
+	pinned := HostSet{Console: "portal.example.com", ConsoleAPI: own.ConsoleAPI, Dex: own.Dex}
+	for _, tc := range []struct {
+		name string
+		spec Spec
+		want map[string]string
+	}{
+		{
+			"derived hosts",
+			Spec{Domain: "apps.example.io"},
+			map[string]string{"console": full, "console-api": full, "dex": full},
+		},
+		{
+			"a pinned console host",
+			Spec{Domain: "apps.example.io", Overrides: Overrides{Console: "portal.example.com"}},
+			map[string]string{"console": maxAge, "console-api": full, "dex": full},
+		},
+		{
+			"a pinned host inside the domain",
+			Spec{Domain: "apps.example.io", Overrides: Overrides{Dex: "login.apps.example.io"}},
+			map[string]string{"console": full, "console-api": full, "dex": full},
+		},
+		{
+			"both hosts while the console moves",
+			Spec{Domain: "apps.example.io", Transition: &Transition{Phase: PhaseDualServe, From: own, To: pinned, FromDomain: "apps.example.io", ToDomain: "apps.example.io"}},
+			map[string]string{"console": maxAge, "console-api": full, "dex": full},
+		},
+		{
+			"both cluster domains while the domain moves",
+			Spec{Domain: "new.example.org", Transition: &Transition{Phase: PhaseDualServe, From: own,
+				To:         HostSet{Console: "console.new.example.org", ConsoleAPI: "console-api.new.example.org", Dex: "dex.new.example.org"},
+				FromDomain: "apps.example.io", ToDomain: "new.example.org"}},
+			map[string]string{"console": full, "console-api": full, "dex": full},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs, err := Render(tc.spec, Carry{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, middleware := range tc.want {
+				ing := ingressByName(objs, name)
+				want := ing.Namespace + "-" + middleware + "@kubernetescrd"
+				if got := ing.Annotations["traefik.ingress.kubernetes.io/router.middlewares"]; got != want {
+					t.Errorf("%s: middleware = %q, want %q", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestPlatformMiddlewaresDifferOnlyInHSTS(t *testing.T) {
+	mws := PlatformMiddlewares("dex")
+	if len(mws) != 2 {
+		t.Fatalf("got %d middlewares, want 2", len(mws))
+	}
+	headers := func(i int) map[string]interface{} {
+		return mws[i].Object["spec"].(map[string]interface{})["headers"].(map[string]interface{})
+	}
+	full, maxAge := headers(0), headers(1)
+	if full["stsIncludeSubdomains"] != true || full["stsPreload"] != true {
+		t.Errorf("%s must cover the whole domain: %v", mws[0].GetName(), full)
+	}
+	delete(full, "stsIncludeSubdomains")
+	delete(full, "stsPreload")
+	if !reflect.DeepEqual(full, maxAge) {
+		t.Errorf("the headers differ beyond HSTS\n full: %v\n max-age: %v", full, maxAge)
+	}
+	if maxAge["stsSeconds"] != int64(31536000) {
+		t.Errorf("max-age = %v", maxAge["stsSeconds"])
 	}
 }

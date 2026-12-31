@@ -251,7 +251,7 @@ func TestReconcileIngress_RedirectFromServesAliasHost(t *testing.T) {
 	assert.NotContains(t, redirects.Annotations, routerPriorityAnnotation, "a certificate challenge wins with its longer rule")
 	chain := strings.Split(redirects.Annotations[routerMiddlewaresAnnotation], ",")
 	require.Len(t, chain, 3)
-	assert.Equal(t, "project-test-my-app-security@kubernetescrd", chain[0])
+	assert.Equal(t, "project-test-my-app-security-max-age@kubernetescrd", chain[0])
 	assert.Equal(t, "traefik-rate-limit@kubernetescrd", chain[1], "redirect traffic is metered")
 
 	mw := getMiddleware(t, fakeClient, strings.TrimSuffix(strings.TrimPrefix(chain[2], "project-test-"), "@kubernetescrd"))

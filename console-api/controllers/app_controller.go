@@ -1378,6 +1378,9 @@ func (r *AppReconciler) deleteOwnedRouteIngresses(ctx context.Context, app *kipp
 	if err := r.deleteOwnedIngressNamed(ctx, app, RedirectHostsIngressName(app.Name)); err != nil {
 		return err
 	}
+	if err := r.deleteOwnedIngressNamed(ctx, app, RedirectClusterHostsIngressName(app.Name)); err != nil {
+		return err
+	}
 	return r.reconcileInternalPathsMiddleware(ctx, app, false)
 }
 
@@ -1617,8 +1620,9 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 		return err
 	}
 
-	// The canonical route and its guard do not wait for the redirect hosts.
-	redirectHostsErr := r.reconcileRedirectHostsIngress(ctx, app, host, tls[1:], backend, rateLimitRef)
+	// Defer redirect errors so the canonical route and its guard can still
+	// update.
+	redirectHostsErr := r.reconcileRedirectHostsIngresses(ctx, app, host, tls[1:], backend, rateLimitRef)
 
 	if route.Closed {
 		// Keep the existing guard until the main Ingress uses exact public paths.
@@ -1695,41 +1699,11 @@ func (r *AppReconciler) reconcileSecurityMiddleware(ctx context.Context, app *ki
 		return r.deleteOwnedMiddleware(ctx, app, mwName)
 	}
 
-	csp := r.buildCSP(route.CSPAllowlist)
-
-	desired := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "traefik.io/v1alpha1",
-			"kind":       "Middleware",
-			"metadata": map[string]interface{}{
-				"name":      mwName,
-				"namespace": app.Namespace,
-				"labels": map[string]interface{}{
-					"app":       app.Name,
-					kipperLabel: kipperValue,
-				},
-			},
-			"spec": map[string]interface{}{
-				"headers": map[string]interface{}{
-					"stsSeconds":              int64(31536000),
-					"stsIncludeSubdomains":    true,
-					"stsPreload":              true,
-					"frameDeny":               true,
-					"contentTypeNosniff":      true,
-					"browserXssFilter":        true,
-					"referrerPolicy":          "strict-origin-when-cross-origin",
-					"contentSecurityPolicy":   csp,
-					"customFrameOptionsValue": "SAMEORIGIN",
-					"customResponseHeaders": map[string]interface{}{
-						"X-Powered-By": "",
-						"Server":       "",
-					},
-				},
-			},
-		},
+	wholeDomain, err := r.canonicalHSTSCoversDomain(ctx, app)
+	if err != nil {
+		return err
 	}
-
-	return r.applyOwnedMiddleware(ctx, app, desired)
+	return r.applyOwnedMiddleware(ctx, app, r.securityHeaders(app, mwName, wholeDomain))
 }
 
 // reconcileRateLimitMiddleware manages the per-app rateLimit Middleware that

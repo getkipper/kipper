@@ -408,6 +408,32 @@ func TestSteadyReconcileClearsGatewayEnvWhenRegistrationRefused(t *testing.T) {
 	}
 }
 
+func TestSteadyReconcileAppliesEveryPlatformMiddleware(t *testing.T) {
+	ci := newCI(kipperv1.ClusterIdentitySpec{
+		Domain: "apps.example.io", Hosts: &kipperv1.IdentityHosts{Console: "portal.example.com"},
+	}, kipperv1.ClusterIdentityStatus{})
+	r, c := reconcilerFor(ci)
+
+	reconcileOnce(t, r)
+
+	var ing networkingv1.Ingress
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "kipper-system", Name: "console"}, &ing); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := ing.Annotations["traefik.ingress.kubernetes.io/router.middlewares"], "kipper-system-security-headers-max-age@kubernetescrd"; got != want {
+		t.Errorf("console middleware = %q, want %q", got, want)
+	}
+	for _, ns := range []string{"kipper-system", "dex"} {
+		for _, mw := range serving.PlatformMiddlewares(ns) {
+			live := &unstructured.Unstructured{}
+			live.SetGroupVersionKind(mw.GroupVersionKind())
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: mw.GetName()}, live); err != nil {
+				t.Errorf("middleware %s/%s not applied: %v", ns, mw.GetName(), err)
+			}
+		}
+	}
+}
+
 // Every applied Ingress references the security-headers Middleware in its own
 // namespace, and Traefik drops a router whose middleware is missing. A cluster
 // installed before that Middleware existed therefore goes to a 404 on console,

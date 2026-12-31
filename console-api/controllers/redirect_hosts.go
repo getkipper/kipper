@@ -16,36 +16,43 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/controller/pkg/hostnames"
 )
 
-// redirectFromType labels the redirect middlewares of redirectFrom hosts.
+// redirectFromType marks redirect and security middleware for cleanup when
+// redirect hosts change.
 const redirectFromType = "redirect-from"
 
-// RedirectHostsIngressName returns the name of the Ingress that serves a
-// route's redirectFrom hosts. No app's own Ingress can have this name, because
-// the Service of an app cannot have a dot in its name.
+// RedirectHostsIngressName returns the Ingress name for redirectFrom hosts
+// outside the cluster domain. The dot keeps it distinct from app Ingress
+// names, which must also be valid Service names.
 func RedirectHostsIngressName(app string) string { return app + ".redirect-hosts" }
 
-// redirectToMiddlewareName names a redirect middleware by its target. The
-// middleware never changes, so an Ingress that still refers to it after a host
-// change does not start to redirect a host to itself, which would serve the app.
+// RedirectClusterHostsIngressName returns the Ingress name for redirectFrom
+// hosts in the cluster domain. When enabled, HSTS also covers their
+// subdomains.
+func RedirectClusterHostsIngressName(app string) string { return app + ".redirect-cluster-hosts" }
+
+// redirectToMiddlewareName includes a hash of the target so existing Ingresses
+// keep their original destination during a host swap. Redirecting a host to
+// itself would let requests reach the app.
 func redirectToMiddlewareName(app, host string) string {
 	sum := sha256.Sum256([]byte(host))
 	return app + "-redirect-to-" + hex.EncodeToString(sum[:])[:12]
 }
 
-// stripPrefixMiddlewareName names a strip-prefix middleware by its prefix, so
-// that an Ingress changes its paths and the prefix in one write. A shared one
-// would let refused paths through while the two differ.
+// stripPrefixMiddlewareName includes a hash of the prefix so one Ingress
+// update switches both the path rules and the prefix. Changing them separately
+// could expose blocked paths.
 func stripPrefixMiddlewareName(app, path string) string {
 	sum := sha256.Sum256([]byte(path))
 	return app + "-strip-prefix-" + hex.EncodeToString(sum[:])[:12]
 }
 
-// stripPrefixMiddlewareFor returns the name of the app's strip-prefix middleware
-// for path. Releases up to v0.48.0 had one per app, which stays in use while its
-// prefix fits. Traefik can load an Ingress before a middleware that is new to
-// it, and an app at the root would get the requests until then.
+// stripPrefixMiddlewareFor reuses the app's shared middleware from v0.48.0 and
+// earlier while its prefix still matches. Otherwise, it returns a name
+// specific to the path. Reusing the middleware avoids sending traffic to an
+// app at the root if Traefik loads the Ingress before the new middleware.
 func (r *AppReconciler) stripPrefixMiddlewareFor(ctx context.Context, app *kipperv1.App, path string) (string, error) {
 	var shared unstructured.Unstructured
 	shared.SetGroupVersionKind(middlewareGVK)
@@ -75,11 +82,6 @@ func redirectToMiddleware(app *kipperv1.App, host string) *unstructured.Unstruct
 			"metadata": map[string]interface{}{
 				"name":      redirectToMiddlewareName(app.Name, host),
 				"namespace": app.Namespace,
-				"labels": map[string]interface{}{
-					"app":                        app.Name,
-					kipperLabel:                  kipperValue,
-					"kipper.run/middleware-type": redirectFromType,
-				},
 			},
 			"spec": map[string]interface{}{
 				"redirectRegex": map[string]interface{}{
@@ -92,11 +94,11 @@ func redirectToMiddleware(app *kipperv1.App, host string) *unstructured.Unstruct
 	}
 }
 
-// routeMiddlewaresInUse returns the references to middlewares in the app's live
-// Ingresses.
+// routeMiddlewaresInUse collects middleware references from the main,
+// redirect, and public path Ingresses.
 func (r *AppReconciler) routeMiddlewaresInUse(ctx context.Context, app *kipperv1.App) ([]string, error) {
 	var used []string
-	for _, name := range []string{app.Name, RedirectHostsIngressName(app.Name), PublicPathsIngressName(app.Name)} {
+	for _, name := range []string{app.Name, RedirectHostsIngressName(app.Name), RedirectClusterHostsIngressName(app.Name), PublicPathsIngressName(app.Name)} {
 		live, err := r.liveIngress(ctx, app, name)
 		if err != nil {
 			return nil, err
@@ -147,28 +149,62 @@ func (r *AppReconciler) deleteUnusedRouteMiddlewares(ctx context.Context, app *k
 	return nil
 }
 
-// reconcileRedirectHostsIngress serves the redirectFrom hosts in tls from an
-// Ingress of their own, whose last middleware redirects every request to host.
-// Without hosts, the Ingress is deleted.
+// reconcileRedirectHostsIngresses groups redirectFrom hosts by HSTS policy and
+// removes each group's Ingress when it has no hosts. The last middleware in
+// each group redirects all requests to the canonical host.
 //
-// The app's Ingress has no rule for these hosts, so no spelling of one can get
-// past the redirect to the app. It does request their certificates.
-func (r *AppReconciler) reconcileRedirectHostsIngress(ctx context.Context, app *kipperv1.App, host string,
+// The main Ingress requests certificates for redirect hosts but routes only
+// the canonical host. This keeps alternate spellings of a redirect host from
+// bypassing the redirect and reaching the app.
+func (r *AppReconciler) reconcileRedirectHostsIngresses(ctx context.Context, app *kipperv1.App, host string,
 	tls []networkingv1.IngressTLS, backend networkingv1.IngressBackend, rateLimitRef string) error {
 
-	name := RedirectHostsIngressName(app.Name)
-	// The API server refuses the app's Ingress for an invalid host. With a port,
-	// the redirect could lead back to the redirect host and serve the app there.
+	// Update the new canonical host's group first to avoid a redirect loop
+	// when two hosts swap roles.
+	ownKind := hostnames.UnderDomain(host, r.Domain)
+	for _, wholeDomain := range []bool{ownKind, !ownKind} {
+		name := RedirectHostsIngressName(app.Name)
+		if wholeDomain {
+			name = RedirectClusterHostsIngressName(app.Name)
+		}
+		var entries []networkingv1.IngressTLS
+		for _, entry := range tls {
+			if hostnames.UnderDomain(entry.Hosts[0], r.Domain) == wholeDomain {
+				entries = append(entries, entry)
+			}
+		}
+		if err := r.reconcileRedirectHostsIngress(ctx, app, name, host, entries, backend, wholeDomain, rateLimitRef); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *AppReconciler) reconcileRedirectHostsIngress(ctx context.Context, app *kipperv1.App, name, host string,
+	tls []networkingv1.IngressTLS, backend networkingv1.IngressBackend, wholeDomain bool, rateLimitRef string) error {
+
+	// The API server rejects invalid Ingress hosts. A target with a port
+	// could redirect a request to itself and let it reach the app.
 	if len(tls) == 0 || len(validation.IsDNS1123Subdomain(host)) > 0 {
 		return r.deleteOwnedIngressNamed(ctx, app, name)
 	}
 	redirect := redirectToMiddleware(app, host)
-	if err := r.applyOwnedMiddleware(ctx, app, redirect); err != nil {
-		return fmt.Errorf("reconciling the redirect to %q: %w", host, err)
+	middlewares := []*unstructured.Unstructured{redirect}
+	chain := []string{rateLimitRef, middlewareRef(app, redirect.GetName())}
+	if !app.Spec.Route.NoSecurityHeaders {
+		security := r.securityHeaders(app, redirectHostsMiddlewareName(app.Name, wholeDomain), wholeDomain)
+		middlewares = append(middlewares, security)
+		chain = append([]string{middlewareRef(app, security.GetName())}, chain...)
+	}
+	for _, mw := range middlewares {
+		mw.SetLabels(map[string]string{"app": app.Name, kipperLabel: kipperValue, "kipper.run/middleware-type": redirectFromType})
+		if err := r.applyOwnedMiddleware(ctx, app, mw); err != nil {
+			return fmt.Errorf("reconciling the redirect to %q: %w", host, err)
+		}
 	}
 
-	// The app's own Ingress already publishes this backend, so the redirects add
-	// no route name that has to be checked first.
+	// An existing app Ingress already publishes this backend, so adding
+	// redirects requires no new route name check.
 	if routeUpdateOnly(ctx) {
 		main, err := r.liveIngress(ctx, app, app.Name)
 		if err != nil {
@@ -191,13 +227,8 @@ func (r *AppReconciler) reconcileRedirectHostsIngress(ctx context.Context, app *
 			},
 		})
 	}
-	var chain []string
-	if !app.Spec.Route.NoSecurityHeaders {
-		chain = append(chain, middlewareRef(app, app.Name+"-security"))
-	}
-	chain = append(chain, rateLimitRef, middlewareRef(app, redirect.GetName()))
-	// Without a priority annotation, a certificate challenge for one of these
-	// hosts wins with its longer rule.
+	// Use Traefik's default priority so the longer certificate challenge rule
+	// takes precedence.
 	return r.applyOwnedIngress(ctx, app, &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
