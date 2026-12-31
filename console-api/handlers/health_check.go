@@ -16,7 +16,8 @@ import (
 	"github.com/getkipper/kipper/controller/pkg/healthcheck"
 )
 
-// HealthCheck reads and updates spec.health independently of route settings.
+// HealthCheck reads and updates spec.health and spec.liveness independently of
+// route settings.
 type HealthCheck struct {
 	CRClient crclient.Client
 }
@@ -27,10 +28,15 @@ type healthCheckBody struct {
 	Port                  *int32 `json:"port,omitempty"`
 	StartupTimeoutSeconds *int32 `json:"startup_timeout_seconds,omitempty"`
 	TimeoutSeconds        *int32 `json:"timeout_seconds,omitempty"`
+
+	LivenessPath *string `json:"liveness_path,omitempty"`
 }
 
 // errHealthDropped reports that the API server discarded spec.health.
-var errHealthDropped = stderrors.New("the cluster did not keep the health check: its App schema predates health checks. Upgrade the cluster with kip upgrade, then save again")
+var errHealthDropped = stderrors.New("the cluster discarded the health check because its App schema predates health checks. Run kip upgrade, then save again")
+
+// errLivenessDropped reports that the API server discarded spec.liveness.
+var errLivenessDropped = stderrors.New("the cluster discarded the liveness check because its App schema predates liveness checks. Run kip upgrade, then save again")
 
 type invalidHealthCheck struct{ error }
 
@@ -39,7 +45,8 @@ type healthCheckResponse struct {
 	Status *kipperv1.AppHealthCheckStatus `json:"status"`
 }
 
-// Get returns the declared check (auto if omitted) and its observed status.
+// Get returns the readiness settings (auto by default), the optional liveness
+// path, and the observed readiness status, which is null until reported.
 // GET /api/v1/projects/{name}/apps/{app}/health-check
 func (h *HealthCheck) Get(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -58,11 +65,16 @@ func (h *HealthCheck) Get(w http.ResponseWriter, r *http.Request) {
 	if hc := app.Spec.Health; hc != nil {
 		resp.Health = healthCheckBody{Type: hc.Type, Path: hc.Path, Port: hc.Port, StartupTimeoutSeconds: hc.StartupTimeoutSeconds, TimeoutSeconds: hc.TimeoutSeconds}
 	}
+	if app.Spec.Liveness != nil {
+		resp.Health.LivenessPath = &app.Spec.Liveness.Path
+	}
 	respondJSON(w, http.StatusOK, resp)
 }
 
-// Update replaces the declared check, or clears it with type auto. Changes
-// to the rendered probe trigger a rollout; startup timeout changes do not.
+// Update replaces the readiness settings. Type auto restores automatic readiness.
+// Omit liveness_path to keep the current check or send an empty string to remove it.
+// Probe changes trigger a rollout. The startup timeout affects the pod template
+// only when it changes the startup probe's failure threshold.
 // PUT /api/v1/projects/{name}/apps/{app}/health-check
 func (h *HealthCheck) Update(w http.ResponseWriter, r *http.Request) {
 	var body healthCheckBody
@@ -75,6 +87,7 @@ func (h *HealthCheck) Update(w http.ResponseWriter, r *http.Request) {
 		StartupTimeoutSeconds: body.StartupTimeoutSeconds, TimeoutSeconds: body.TimeoutSeconds,
 	}
 	check.Normalize()
+	setsLiveness := body.LivenessPath != nil && *body.LivenessPath != ""
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -96,20 +109,26 @@ func (h *HealthCheck) Update(w http.ResponseWriter, r *http.Request) {
 				StartupTimeoutSeconds: check.StartupTimeoutSeconds, TimeoutSeconds: check.TimeoutSeconds,
 			}
 		}
+		if err := setLiveness(&app, body.LivenessPath); err != nil {
+			return invalidHealthCheck{err}
+		}
 		if err := crclient.WithFieldOwner(h.CRClient, resourcebounds.ConsoleManager).Update(ctx, &app); err != nil {
 			return err
 		}
-		if check.Type == healthcheck.Auto {
+		if check.Type == healthcheck.Auto && !setsLiveness {
 			return nil
 		}
-		// Read into a fresh object: decoding an update response into app can
+		// Read into a fresh object because decoding the response into app can
 		// retain fields that the server omitted.
 		var stored kipperv1.App
 		if err := h.CRClient.Get(ctx, key, &stored); err != nil {
 			return err
 		}
-		if stored.Spec.Health == nil {
+		if check.Type != healthcheck.Auto && stored.Spec.Health == nil {
 			return errHealthDropped
+		}
+		if setsLiveness && stored.Spec.Liveness == nil {
+			return errLivenessDropped
 		}
 		return nil
 	})
@@ -117,7 +136,7 @@ func (h *HealthCheck) Update(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case stderrors.As(err, &invalid):
 		respondError(w, http.StatusUnprocessableEntity, invalid.Error())
-	case stderrors.Is(err, errHealthDropped):
+	case stderrors.Is(err, errHealthDropped), stderrors.Is(err, errLivenessDropped):
 		respondError(w, http.StatusConflict, err.Error())
 	case errors.IsNotFound(err):
 		respondError(w, http.StatusNotFound, "app not found")
@@ -128,4 +147,20 @@ func (h *HealthCheck) Update(w http.ResponseWriter, r *http.Request) {
 	default:
 		respondJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 	}
+}
+
+// setLiveness preserves the stored check for a nil path and removes it for an empty path.
+func setLiveness(app *kipperv1.App, path *string) error {
+	if path == nil {
+		return nil
+	}
+	if *path == "" {
+		app.Spec.Liveness = nil
+		return nil
+	}
+	if err := healthcheck.ValidateLivenessPath(*path); err != nil {
+		return err
+	}
+	app.Spec.Liveness = &kipperv1.AppLiveness{Path: *path}
+	return nil
 }

@@ -13,9 +13,11 @@ const path = ref('')
 const port = ref('')
 const startup = ref('')
 const timeout = ref('')
+const livenessPath = ref('')
+const savedLivenessPath = ref('')
+const savedStartup = ref(0)
 const status = ref<api.HealthCheckStatus | null>(null)
 const saving = ref(false)
-// Load the current check before allowing a save, which replaces all settings.
 const loaded = ref(false)
 const readError = ref('')
 
@@ -41,7 +43,10 @@ const current = computed(() => {
   }
 })
 
+const dropsLongerStartup = computed(() => type.value === 'auto' && savedStartup.value > 300 && !!livenessPath.value.trim())
+
 async function load() {
+  // Saving replaces all readiness settings, so the form needs the current values first.
   try {
     const data = await api.fetchHealthCheck(props.project, props.appName)
     type.value = data.health.type
@@ -49,6 +54,9 @@ async function load() {
     port.value = data.health.port ? String(data.health.port) : ''
     startup.value = data.health.startup_timeout_seconds ? String(data.health.startup_timeout_seconds) : ''
     timeout.value = data.health.timeout_seconds ? String(data.health.timeout_seconds) : ''
+    livenessPath.value = data.health.liveness_path ?? ''
+    savedLivenessPath.value = livenessPath.value
+    savedStartup.value = data.health.startup_timeout_seconds ?? 0
     status.value = data.status
     loaded.value = true
     readError.value = ''
@@ -59,9 +67,10 @@ async function load() {
   }
 }
 
-// Send only fields supported by the selected type.
 function body(): api.HealthCheck {
   const out: api.HealthCheck = { type: type.value }
+  // Omit an unchanged path so a readiness edit preserves concurrent liveness changes.
+  if (livenessPath.value.trim() !== savedLivenessPath.value) out.liveness_path = livenessPath.value.trim()
   if (type.value === 'auto') return out
   if (type.value === 'http') out.path = path.value.trim()
   if (type.value !== 'none' && port.value) out.port = Number(port.value)
@@ -93,7 +102,7 @@ onMounted(load)
       <HeartPulse class="h-5 w-5 text-kipper-500" :stroke-width="1.75" />
       <div>
         <p class="text-sm font-medium text-slate-900 dark:text-slate-50">Health check</p>
-        <p class="text-xs text-slate-500 dark:text-slate-400">The check a pod must pass before it receives traffic</p>
+        <p class="text-xs text-slate-500 dark:text-slate-400">Readiness controls when a pod receives traffic. Liveness controls when to restart the app container.</p>
       </div>
     </div>
     <div class="space-y-3">
@@ -103,7 +112,7 @@ onMounted(load)
           <option value="auto">Automatic</option>
           <option value="tcp">Port check (TCP)</option>
           <option value="http">HTTP check</option>
-          <option value="none">None (disable the app check)</option>
+          <option value="none">None (disable readiness checks)</option>
         </select>
       </div>
       <div v-if="type === 'http'">
@@ -124,10 +133,17 @@ onMounted(load)
         <input v-model="startup" data-testid="health-startup" type="number" placeholder="300" :disabled="!canWrite" :class="inputClass" />
         <p class="mt-1 text-[10px] text-slate-400 dark:text-slate-500">Time allowed for a new pod to become ready, including image downloads. After this, it is reported as stuck.</p>
       </div>
+      <div>
+        <label class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">Liveness path (optional)</label>
+        <input v-model="livenessPath" data-testid="health-liveness-path" type="text" placeholder="/livez" :disabled="!canWrite" :class="inputClass" />
+        <p class="mt-1 text-[10px] text-slate-400 dark:text-slate-500">Kipper checks this path on the app port. Each container has at least 300 seconds to return HTTP 200-399 for the first time, or longer if you set a higher startup timeout. After that, about a minute of failed checks triggers a restart. Leave the path empty to turn off the check.</p>
+        <p class="mt-1 text-[10px] text-amber-700 dark:text-amber-400">The path must check only the process itself, never a database or another service. Otherwise, a dependency outage can restart a healthy app.</p>
+        <p v-if="dropsLongerStartup" data-testid="health-startup-dropped" class="mt-1 text-[10px] text-amber-700 dark:text-amber-400">Switching to Automatic removes your startup timeout of {{ savedStartup }} seconds. Each container then has 300 seconds to pass the liveness check before Kipper restarts it.</p>
+      </div>
       <p v-if="readError" class="text-xs text-amber-700 dark:text-amber-400">{{ readError }}</p>
       <p v-if="current" data-testid="health-current" class="text-xs text-slate-600 dark:text-slate-400">{{ current }}</p>
       <div v-if="canWrite && loaded" class="flex items-center justify-end gap-3">
-        <span class="text-[10px] text-slate-400 dark:text-slate-500">Changing the check triggers a rolling restart. Changing only the startup timeout leaves pods running.</span>
+        <span class="text-[10px] text-slate-400 dark:text-slate-500">Changing the check triggers a rolling restart.<template v-if="!livenessPath.trim()"> Changing only the startup timeout leaves pods running.</template></span>
         <SaveButton data-testid="health-save" :saving="saving" label="Save health check" @click="save" />
       </div>
     </div>

@@ -35,6 +35,7 @@ type AppSpec struct {
 	Autoscale       *AutoscaleSpec    `yaml:"autoscale,omitempty"`
 	Git             *GitSpec          `yaml:"git,omitempty"`
 	Health          *HealthSpec       `yaml:"health,omitempty"`
+	Liveness        *LivenessSpec     `yaml:"liveness,omitempty"`
 	Stopped         *StoppedSpec      `yaml:"stopped,omitempty"`
 }
 
@@ -74,6 +75,12 @@ func (h *HealthSpec) check() healthcheck.Check {
 		Type: h.Type, Path: h.Path, Port: set(h.Port),
 		StartupTimeoutSeconds: set(h.StartupTimeoutSeconds), TimeoutSeconds: set(h.TimeoutSeconds),
 	}
+}
+
+// LivenessSpec sets the HTTP path on the app port used to detect a hung
+// process. Repeated failures restart the app container.
+type LivenessSpec struct {
+	Path string `yaml:"path"`
 }
 
 // RouteSpec configures ingress routing.

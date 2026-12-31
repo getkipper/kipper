@@ -954,18 +954,19 @@ kip app update backend --health-path /actuator/health/readiness --health-startup
 | `--health` | No* | Health check type: `http`, `tcp`, `none` (disable the app readiness check), or `auto` to remove a declared check |
 | `--health-path` | No* | Path for an `http` check, e.g. `/ready`. Selects `http` when `--health` is not given |
 | `--health-port` | No* | Port to check, when it is not the app port |
-| `--health-startup-timeout` | No* | Seconds from pod creation to readiness before the pod is reported as stuck, including image pulls (default 300) |
-| `--health-timeout` | No* | Timeout for each check in seconds (default 2) |
+| `--health-startup-timeout` | No* | Seconds from pod creation before Kipper reports an unready pod as stuck, including image pulls (default 300). Each container gets this long from startup to pass its first liveness check, with a minimum of 300 seconds |
+| `--health-timeout` | No* | Timeout for each readiness check in seconds (default 2) |
+| `--liveness-path` | No* | Restart the app container after repeated HTTP check failures on the app port at a path such as `/livez`. The check is off by default. Pass an empty string to disable it. The path must check only the process itself, never a database or another service. See [Restarting an app that hangs](/en/deploying-apps#restarting-an-app-that-hangs) |
 | `--closed` | No* | Publish only the route's public paths; use `--closed=false` to reopen. See [closing a route](/en/routing#closing-a-route-except-for-one-path) |
 | `--project` | No | Project name |
 | `--environment` | No | Target environment |
 | `--namespace` | No | Use the app's namespace exactly as given, bypassing namespace resolution from `--project`, `--environment`, and the cluster's organization prefix. This flag cannot be combined with `--project` or `--environment`. |
 
-\* Supply at least one update flag: `--image`, `--profile`, a CPU or memory flag, `--tuning auto`, `--redirect-from`, `--internal-path`, `--public-path`, `--closed`, `--health` or a `--health-*` flag.
+\* Supply at least one update flag: `--image`, `--profile`, a CPU or memory flag, `--tuning auto`, `--redirect-from`, `--internal-path`, `--public-path`, `--closed`, `--health`, a `--health-*` flag or `--liveness-path`.
 
 A request below its limit defines a range for automatic tuning. A request or limit supplied alone sets a fixed size; a request above its limit is rejected. Use either `--memory` or the separate memory request/limit flags. The same rule applies to CPU. `--tuning auto` cannot be combined with CPU or memory values. Changing the profile preserves explicit resource values. See [Your own CPU and memory values](/en/resource-management#your-own-values).
 
-The health flags also work with `kip app deploy`. Updates merge into the existing check; switching types clears unsupported settings. Changing the readiness probe triggers a rollout, while changing only the startup timeout leaves pods running. See [Health checks and rollouts](/en/deploying-apps#health-checks-and-rollouts).
+The health and liveness flags also work with `kip app deploy`. Updates merge into the existing check. Switching types clears unsupported settings. Changing the readiness probe triggers a rollout. Changing only the startup timeout leaves pods running unless it changes how long a container has to pass its first liveness check. See [Health checks and rollouts](/en/deploying-apps#health-checks-and-rollouts).
 
 ## kip app route {#kip-app-route}
 

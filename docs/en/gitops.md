@@ -169,10 +169,10 @@ automatic inference; see [Health checks and rollouts](/en/deploying-apps#health-
 | Field | What it does |
 |---|---|
 | `type` | `http`, `tcp` or `none`. Required when the block is present. `none` disables the app readiness check |
-| `path` | The path an `http` check requests. Required for `http` and rejected for other types. Must start with `/`, contain no spaces, tabs, or line breaks, and be at most 1024 characters long. |
+| `path` | The path an `http` check requests. Required for `http` and rejected for other types. Must start with `/`, contain no spaces, tabs, or line breaks, and be at most 1024 bytes long. |
 | `port` | The port to check. Defaults to the app port, and cannot be the instance proxy's port (app port + 10000) |
 | `startupTimeoutSeconds` | Time from pod creation to readiness before the pod is reported as stuck, including image pulls: 10-3600 seconds, default 300 |
-| `timeoutSeconds` | Timeout for each check: 1-60 seconds, default 2 |
+| `timeoutSeconds` | Timeout for each readiness check, in seconds (1-60, default 2) |
 
 `none` accepts `startupTimeoutSeconds` but no path, port, or check timeout.
 
@@ -189,6 +189,32 @@ apps:
 
 `kip export` includes this block only for declared checks. To use automatic inference, omit
 the block; `type: auto` is not valid in a manifest.
+
+### The liveness block
+
+`liveness` restarts the app container after repeated HTTP check failures, for example
+when the process hangs. Omit the block to leave the check off. See
+[Restarting an app that hangs](/en/deploying-apps#restarting-an-app-that-hangs).
+
+| Field | What it does |
+|---|---|
+| `path` | The path to request on the app port. Required when the block is present. It follows the same rules as `health.path` |
+
+Check only the app process. Checking a database or another service here can restart a
+healthy app during a dependency outage. Each container has 300 seconds from startup to
+pass its first check, or longer if you set `health.startupTimeoutSeconds` above 300.
+
+```yaml
+apps:
+  backend:
+    image: registry.git.example.com/api:latest
+    port: 8080
+    health:
+      type: http
+      path: /actuator/health/readiness
+    liveness:
+      path: /actuator/health/liveness
+```
 
 ### The stopped block
 

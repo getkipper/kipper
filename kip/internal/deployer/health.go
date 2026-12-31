@@ -12,23 +12,33 @@ import (
 	"github.com/getkipper/kipper/controller/pkg/healthcheck"
 )
 
-// HealthEdit is a change to an App's declared health check. Only the fields
-// that are set change; Type auto removes the check so Kipper decides.
+// HealthEdit merges supplied settings into an App's readiness and liveness checks.
+// Setting Path alone selects HTTP readiness. Changing types clears unsupported
+// settings, and auto restores automatic readiness. A nil LivenessPath preserves
+// the liveness check. An empty string removes it.
 type HealthEdit struct {
 	Type                  string
 	Path                  *string
 	Port                  *int32
 	StartupTimeoutSeconds *int32
 	TimeoutSeconds        *int32
+	LivenessPath          *string
 }
 
 // Any reports whether the edit includes any settings.
 func (e HealthEdit) Any() bool {
+	return e.LivenessPath != nil || e.ChangesReadiness()
+}
+
+// ChangesReadiness reports whether the edit sets any readiness option,
+// including the startup timeout.
+func (e HealthEdit) ChangesReadiness() bool {
 	return e.Type != "" || e.Path != nil || e.Port != nil || e.StartupTimeoutSeconds != nil || e.TimeoutSeconds != nil
 }
 
-// UpdateHealth merges the supplied settings into the declared check.
-// Changes to the rendered probe trigger a rollout.
+// UpdateHealth merges the supplied settings into the declared checks.
+// Changes to a rendered probe trigger a rollout. The update can succeed
+// but still return an error if the cluster discards a declared check.
 func (d *Deployer) UpdateHealth(ctx context.Context, namespace, name string, edit HealthEdit) error {
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		app, err := d.Dynamic.Resource(AppGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
@@ -47,26 +57,63 @@ func (d *Deployer) UpdateHealth(ctx context.Context, namespace, name string, edi
 		if err != nil {
 			return fmt.Errorf("updating app: %w", err)
 		}
-		_, sent := spec["health"]
-		return RequireHealthStored(written, sent)
+		return RequireHealthStored(written, spec)
 	})
 }
 
-// RequireHealthStored detects older CRD schemas that silently discard
-// spec.health even when the write succeeds.
-func RequireHealthStored(written *unstructured.Unstructured, sent bool) error {
-	if !sent || written == nil {
+// DroppedStartupTimeout returns the previous timeout in seconds if switching
+// to automatic readiness would shorten startup time for a liveness check.
+// Call it before saving the edit. It returns zero if the app cannot be read
+// or the edit would not shorten startup time.
+func (d *Deployer) DroppedStartupTimeout(ctx context.Context, namespace, name string, edit HealthEdit) int32 {
+	if edit.Type != healthcheck.Auto {
+		return 0
+	}
+	app, err := d.Dynamic.Resource(AppGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return 0
+	}
+	spec, _, _ := unstructured.NestedMap(app.Object, "spec")
+	_, live := spec["liveness"]
+	if edit.LivenessPath != nil {
+		live = *edit.LivenessPath != ""
+	}
+	timeout := healthFromSpec(spec).StartupTimeoutSeconds
+	if !live || timeout == nil || *timeout <= healthcheck.DefaultStartupTimeoutSeconds {
+		return 0
+	}
+	return *timeout
+}
+
+// RequireHealthStored returns an error if the saved App lacks a health or
+// liveness check present in the submitted spec. Older CRDs can silently drop
+// these fields. A nil write result skips verification.
+func RequireHealthStored(written *unstructured.Unstructured, sent map[string]interface{}) error {
+	if written == nil {
 		return nil
 	}
-	if _, found, _ := unstructured.NestedMap(written.Object, "spec", "health"); found {
-		return nil
+	for _, check := range []string{"health", "liveness"} {
+		if _, declared := sent[check]; !declared {
+			continue
+		}
+		if _, found, _ := unstructured.NestedMap(written.Object, "spec", check); !found {
+			return fmt.Errorf("the cluster discarded the %s check because its App schema predates %s checks. Run kip upgrade, then try again", check, check)
+		}
 	}
-	return fmt.Errorf("the cluster did not keep the health check: its App schema predates health checks. Run kip upgrade, then try again")
+	return nil
 }
 
 // applyHealthEdit merges settings, removes fields unsupported by the
 // selected type, and validates the result.
 func applyHealthEdit(spec map[string]interface{}, edit HealthEdit) error {
+	if edit.LivenessPath != nil {
+		if err := applyLivenessPath(spec, *edit.LivenessPath); err != nil {
+			return err
+		}
+	}
+	if !edit.ChangesReadiness() {
+		return nil
+	}
 	if edit.Type == healthcheck.Auto {
 		delete(spec, "health")
 		return nil
@@ -99,6 +146,18 @@ func applyHealthEdit(spec map[string]interface{}, edit HealthEdit) error {
 		return err
 	}
 	spec["health"] = healthToSpec(check)
+	return nil
+}
+
+func applyLivenessPath(spec map[string]interface{}, path string) error {
+	if path == "" {
+		delete(spec, "liveness")
+		return nil
+	}
+	if err := healthcheck.ValidateLivenessPath(path); err != nil {
+		return err
+	}
+	spec["liveness"] = map[string]interface{}{"path": path}
 	return nil
 }
 

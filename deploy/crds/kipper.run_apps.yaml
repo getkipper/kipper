@@ -178,9 +178,8 @@ spec:
                     minimum: 1
                     type: integer
                   startupTimeoutSeconds:
-                    description: |-
-                      StartupTimeoutSeconds is the readiness deadline measured from pod
-                      creation, including image pulls. The default is 300 seconds.
+                    description: The timeout starts at pod creation, includes image
+                      pulls, and defaults to 300 seconds.
                     format: int32
                     maximum: 3600
                     minimum: 10
@@ -254,6 +253,24 @@ spec:
                   type: object
                 maxItems: 64
                 type: array
+              liveness:
+                description: |-
+                  AppLiveness configures an optional HTTP check for a hung process.
+                  Each container has at least 300 seconds from startup to pass the check
+                  on spec.port. A higher health.startupTimeoutSeconds extends this window.
+                  HTTP status codes 200 through 399 pass. After startup, six consecutive
+                  failures restart the app container in about a minute. Check only the
+                  app process so a database or service outage cannot restart a healthy app.
+                  Without this check, a process that exits still triggers a restart,
+                  but a hung process can keep running.
+                properties:
+                  path:
+                    maxLength: 1024
+                    pattern: ^/\S*$
+                    type: string
+                required:
+                - path
+                type: object
               port:
                 description: Port is the container port the application listens on.
                 format: int32

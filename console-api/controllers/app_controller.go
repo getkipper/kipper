@@ -478,6 +478,7 @@ func (r *AppReconciler) buildDeployment(ctx context.Context, app *kipperv1.App, 
 		labels["kipper.run/resource-profile"] = app.Spec.Resources.Profile
 	}
 
+	livenessProbe, startupProbe := livenessProbes(app)
 	container := corev1.Container{
 		Name:  app.Name,
 		Image: app.Spec.Image,
@@ -486,6 +487,8 @@ func (r *AppReconciler) buildDeployment(ctx context.Context, app *kipperv1.App, 
 		},
 		Resources:      buildAppResources(app.Spec.Resources),
 		ReadinessProbe: declaredReadiness(app),
+		LivenessProbe:  livenessProbe,
+		StartupProbe:   startupProbe,
 	}
 
 	// When a git-based app is waiting for its first build, the image is

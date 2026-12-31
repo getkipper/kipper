@@ -748,7 +748,8 @@ func TestCopier_CarriesTheHealthCheck(t *testing.T) {
 	src := &kipperv1.App{
 		ObjectMeta: metav1.ObjectMeta{Name: "api", Namespace: "demo-test"},
 		Spec: kipperv1.AppSpec{Image: "registry.example.com/api:1", Port: 8080,
-			Health: &kipperv1.AppHealth{Type: "http", Path: "/actuator/health/readiness", StartupTimeoutSeconds: &startup}},
+			Health:   &kipperv1.AppHealth{Type: "http", Path: "/actuator/health/readiness", StartupTimeoutSeconds: &startup},
+			Liveness: &kipperv1.AppLiveness{Path: "/actuator/health/liveness"}},
 	}
 	crClient := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(src).Build()
 	c := &Copier{CRClient: crClient, Client: fake.NewClientset()}
@@ -759,6 +760,7 @@ func TestCopier_CarriesTheHealthCheck(t *testing.T) {
 	var copied kipperv1.App
 	require.NoError(t, crClient.Get(context.Background(), crclient.ObjectKey{Namespace: "demo-prod", Name: "api"}, &copied))
 	assert.Equal(t, src.Spec.Health, copied.Spec.Health)
+	assert.Equal(t, src.Spec.Liveness, copied.Spec.Liveness)
 }
 
 // A stopped app is copied stopped, and the wizard's replica override does not

@@ -578,17 +578,24 @@ export async function updateSettings(project: string, app: string, settings: App
   await client.put(`/projects/${project}/apps/${app}/settings`, settings)
 }
 
+/** Readiness modes. Use auto for inference and none to disable readiness checks. */
 export type HealthCheckType = 'auto' | 'http' | 'tcp' | 'none'
 
+/**
+ * Readiness settings and an independent liveness path on the app port.
+ * The startup timeout also sets the time to pass the first liveness check,
+ * with a minimum of 300 seconds.
+ */
 export interface HealthCheck {
   type: HealthCheckType
   path?: string
   port?: number
   startup_timeout_seconds?: number
   timeout_seconds?: number
+  liveness_path?: string
 }
 
-// The check Kipper applies to new pods, and where it came from.
+/** The readiness check for new pods and how Kipper selected it. */
 export interface HealthCheckStatus {
   type: 'http' | 'tcp' | 'none'
   port?: number
@@ -596,11 +603,20 @@ export interface HealthCheckStatus {
   source: 'declared' | 'applying' | 'inferred' | 'pending' | 'building'
 }
 
+/**
+ * Returns the saved settings and the observed readiness check. Readiness
+ * defaults to auto, and status is null until the controller reports it.
+ */
 export async function fetchHealthCheck(project: string, app: string): Promise<{ health: HealthCheck; status: HealthCheckStatus | null }> {
   const { data } = await client.get<{ health: HealthCheck; status: HealthCheckStatus | null }>(`/projects/${project}/apps/${app}/health-check`)
   return data
 }
 
+/**
+ * Replaces readiness settings. Omit liveness_path to keep the current check
+ * or send an empty string to remove it. Probe changes trigger a rollout.
+ * The request can fail after saving if the cluster discards a check.
+ */
 export async function updateHealthCheck(project: string, app: string, health: HealthCheck): Promise<void> {
   await client.put(`/projects/${project}/apps/${app}/health-check`, health)
 }

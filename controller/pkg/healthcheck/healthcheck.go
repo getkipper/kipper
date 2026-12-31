@@ -7,10 +7,14 @@ import (
 	"strings"
 )
 
-// Auto is the type that clears a declared check, so Kipper decides.
+// Auto clears the declared readiness check so Kipper can infer one.
 const Auto = "auto"
 
-// Check is an App's spec.health.
+// DefaultStartupTimeoutSeconds is the default readiness deadline in seconds
+// and the minimum time a container gets to pass its startup probe.
+const DefaultStartupTimeoutSeconds = 300
+
+// Check holds an App's declared readiness settings (spec.health).
 type Check struct {
 	Type                  string
 	Path                  string
@@ -36,15 +40,11 @@ func (c *Check) Normalize() {
 func (c Check) Validate(appPort int32) error {
 	switch c.Type {
 	case "http":
-		switch {
-		case c.Path == "":
+		if c.Path == "" {
 			return fmt.Errorf("an HTTP check needs a path, such as /healthz")
-		case !strings.HasPrefix(c.Path, "/"):
-			return fmt.Errorf("the check path must start with /")
-		case strings.ContainsAny(c.Path, " \t\r\n"):
-			return fmt.Errorf("the check path must contain no spaces or tabs or line breaks")
-		case len(c.Path) > 1024:
-			return fmt.Errorf("the check path is longer than 1024 characters")
+		}
+		if err := validatePath("check", c.Path); err != nil {
+			return err
 		}
 	case "tcp", "none":
 		if c.Path != "" {
@@ -61,7 +61,7 @@ func (c Check) Validate(appPort int32) error {
 			return fmt.Errorf("the check port must be between 1 and 65535")
 		}
 		if *c.Port == appPort+10000 {
-			return fmt.Errorf("port %d is the instance proxy's; check the app on its own port", *c.Port)
+			return fmt.Errorf("port %d belongs to the instance proxy. Check the app on its own port", *c.Port)
 		}
 	}
 	if s := c.StartupTimeoutSeconds; s != nil && (*s < 10 || *s > 3600) {
@@ -69,6 +69,27 @@ func (c Check) Validate(appPort int32) error {
 	}
 	if s := c.TimeoutSeconds; s != nil && (*s < 1 || *s > 60) {
 		return fmt.Errorf("the check timeout must be between 1 and 60 seconds")
+	}
+	return nil
+}
+
+// ValidateLivenessPath requires a leading slash and at most 1024 bytes.
+// It rejects spaces, tabs, carriage returns, and newlines.
+func ValidateLivenessPath(path string) error {
+	if path == "" {
+		return fmt.Errorf("a liveness check needs a path, such as /livez")
+	}
+	return validatePath("liveness", path)
+}
+
+func validatePath(kind, path string) error {
+	switch {
+	case !strings.HasPrefix(path, "/"):
+		return fmt.Errorf("the %s path must start with /", kind)
+	case strings.ContainsAny(path, " \t\r\n"):
+		return fmt.Errorf("the %s path must contain no spaces, tabs, or line breaks", kind)
+	case len(path) > 1024:
+		return fmt.Errorf("the %s path is longer than 1024 bytes", kind)
 	}
 	return nil
 }
