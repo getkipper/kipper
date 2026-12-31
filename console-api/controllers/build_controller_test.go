@@ -82,6 +82,55 @@ func TestBuildReconciler_SucceededJob(t *testing.T) {
 	assert.Contains(t, updated.Annotations["kipper.run/deploy-history"], "build")
 }
 
+func TestBuildReconciler_AReplayedBuildKeepsARolledBackImage(t *testing.T) {
+	scheme := testScheme()
+	app := newTestApp()
+	app.Spec.Git = &kipperv1.AppGitSource{URL: "https://github.com/example/app.git", Branch: "main"}
+	job := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "my-app-build-abc12345",
+			Namespace: "project-test",
+			Labels: map[string]string{
+				"kipper.run/build":            "true",
+				"kipper.run/app":              "my-app",
+				"kipper.run/source-namespace": "project-test",
+			},
+			Annotations: map[string]string{
+				builder.SourceFingerprintAnnotation: builder.GitSourceFingerprint(app.Spec.Git),
+			},
+		},
+		Status: batchv1.JobStatus{Succeeded: 1},
+	}
+	job.CreationTimestamp = metav1.NewTime(time.Now().Add(-10 * time.Minute).Truncate(time.Second))
+	recreated := job.DeepCopy()
+	recreated.CreationTimestamp = metav1.NewTime(job.CreationTimestamp.Add(5 * time.Minute))
+	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(app, job).WithStatusSubresource(app).Build()
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Name: job.Name, Namespace: job.Namespace}}
+	key := crclient.ObjectKey{Namespace: "project-test", Name: "my-app"}
+
+	_, err := (&BuildReconciler{Client: c, Scheme: scheme}).Reconcile(context.Background(), request)
+	require.NoError(t, err)
+	var current kipperv1.App
+	require.NoError(t, c.Get(context.Background(), key, &current))
+	require.Contains(t, current.Spec.Image, "my-app:abc12345")
+	current.Spec.Image = "registry.example.com/my-app:previous"
+	require.NoError(t, c.Update(context.Background(), &current))
+
+	_, err = (&BuildReconciler{Client: c, Scheme: scheme}).Reconcile(context.Background(), request)
+	require.NoError(t, err)
+
+	require.NoError(t, c.Get(context.Background(), key, &current))
+	assert.Equal(t, "registry.example.com/my-app:previous", current.Spec.Image)
+
+	require.NoError(t, c.Delete(context.Background(), job))
+	require.NoError(t, c.Create(context.Background(), recreated))
+	_, err = (&BuildReconciler{Client: c, Scheme: scheme}).Reconcile(context.Background(), request)
+	require.NoError(t, err)
+
+	require.NoError(t, c.Get(context.Background(), key, &current))
+	assert.Contains(t, current.Spec.Image, "my-app:abc12345", "A Job recreated with the same name should count as a new build.")
+}
+
 func TestBuildReconciler_SkipsRecreatedApp(t *testing.T) {
 	// A build that finishes after its App was deleted and a same-named App
 	// recreated (new UID) must not write its image or status onto the new App.
