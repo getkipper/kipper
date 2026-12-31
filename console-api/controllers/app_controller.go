@@ -6,7 +6,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -1340,37 +1339,43 @@ func (r *AppReconciler) refuseWildcardHost(app *kipperv1.App, host string) {
 	r.setRouteConflict(app, host, "a wildcard. Routes require an exact hostname")
 }
 
-// deleteOwnedIngress removes the app's Ingress when its route is refused, so a
-// rejected hostname never leaves a stale router serving.
-func (r *AppReconciler) deleteOwnedIngress(ctx context.Context, app *kipperv1.App) error {
-	var existing networkingv1.Ingress
-	err := r.Get(ctx, types.NamespacedName{Name: app.Name, Namespace: app.Namespace}, &existing)
-	if errors.IsNotFound(err) {
-		return nil
-	}
+// withdrawIngress removes an app-owned Ingress and returns an error if
+// deletion is still pending so callers keep the guard in place. It skips
+// missing Ingresses and those owned by other workloads.
+func (r *AppReconciler) withdrawIngress(ctx context.Context, app *kipperv1.App, name string) error {
+	existing, err := r.liveIngress(ctx, app, name)
 	if err != nil {
 		return err
 	}
-	// A refused route must not take somebody else's Ingress with it. The name
-	// is conventional, so a collision here is another object, not this app's.
-	if !ownedByWorkload(&existing, appOwner(app)) {
+	// A conventional name can belong to another workload. Checking ownership
+	// and deleting by UID also protects a replacement with the same name.
+	if existing == nil || !ownedByWorkload(existing, appOwner(app)) {
 		return nil
 	}
-	if err := r.Delete(ctx, &existing); err != nil && !errors.IsNotFound(err) {
+	if err := r.Delete(ctx, existing, client.Preconditions{UID: &existing.UID}); err != nil && !errors.IsNotFound(err) {
 		return err
+	}
+	remaining, err := r.liveIngress(ctx, app, name)
+	if err != nil {
+		return err
+	}
+	if remaining != nil {
+		return fmt.Errorf("the previous route is still being removed")
 	}
 	return nil
 }
 
 func (r *AppReconciler) deleteOwnedRouteIngresses(ctx context.Context, app *kipperv1.App) error {
 	// Keep the guard until all publishing Ingresses have been removed.
-	if err := r.deleteOwnedIngress(ctx, app); err != nil {
-		return err
-	}
-	if err := r.deleteOwnedIngressNamed(ctx, app, PublicPathsIngressName(app.Name)); err != nil {
-		return err
+	for _, name := range []string{app.Name, PublicPathsIngressName(app.Name)} {
+		if err := r.withdrawIngress(ctx, app, name); err != nil {
+			return err
+		}
 	}
 	if err := r.deleteOwnedIngressNamed(ctx, app, InternalPathsIngressName(app.Name)); err != nil {
+		return err
+	}
+	if err := r.deleteOwnedIngressNamed(ctx, app, RedirectHostsIngressName(app.Name)); err != nil {
 		return err
 	}
 	return r.reconcileInternalPathsMiddleware(ctx, app, false)
@@ -1392,15 +1397,13 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	}
 
 	if route == nil || host == "" {
-		// The host claim is sticky and stays held by the project; only the
-		// Ingress is torn down when the route goes away.
+		// Removing the route deletes its Ingresses while the project keeps its host claim.
 		if route == nil {
 			return r.deleteOwnedRouteIngresses(ctx, app)
 		}
 		return nil
 	}
 
-	pathType := networkingv1.PathTypePrefix
 	path := "/"
 	if route.Path != "" {
 		path = route.Path
@@ -1479,30 +1482,22 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 		})
 	}
 
-	// kipper.run subdomains route through the gateway, which terminates
-	// the public TLS using its own `*.kipper.run` wildcard cert and then
-	// proxies HTTPS to the cluster IP with the original hostname as the
-	// SNI. Traefik on the cluster still needs a TLS router for that
-	// hostname, so we keep `spec.tls.hosts` populated — only the
-	// cert-manager annotation is dropped. cert-manager-issued certs are
-	// pointless here: the HTTP-01 challenge would hit the gateway and
-	// 404, so the Challenge sits pending forever. Without the
-	// annotation Traefik falls back to its default cert for that SNI,
-	// which is fine because the gateway hop uses InsecureSkipVerify.
-	// For custom-domain Ingresses, keep cert-manager — the gateway's
-	// wildcard does not cover arbitrary user domains.
+	// The gateway terminates public TLS with its *.kipper.run certificate and
+	// proxies HTTPS to the cluster IP using the original host as SNI. Keep
+	// the host in spec.tls.hosts so Traefik creates a TLS router. HTTP-01
+	// challenges return 404 at the gateway, leaving issuance pending. Custom
+	// domains need cert-manager because the wildcard covers only gateway
+	// hosts.
 	gatewayTLS := strings.HasSuffix(host, ".kipper.run")
 
 	annotations := map[string]string{}
-	// Aliases are never gateway hosts, so their certs always come from
-	// cert-manager — even when the canonical host is gateway-fronted. The
-	// gateway TLS entry carries no secretName, so the annotation requests
-	// nothing for it.
+	// Aliases always use cert-manager, even when the canonical host uses the
+	// gateway. The gateway's TLS entry has no secretName, so the issuer
+	// annotation requests certificates only for the aliases in that case.
 	if !gatewayTLS || len(aliases) > 0 {
 		annotations["cert-manager.io/cluster-issuer"] = "letsencrypt-prod"
 	}
 
-	// Add middleware annotations for security headers and rate limiting
 	var middlewareParts []string
 	if !route.NoSecurityHeaders {
 		middlewareParts = append(middlewareParts, app.Namespace+"-"+app.Name+"-security@kubernetescrd")
@@ -1512,18 +1507,14 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 		rateLimitRef = app.Namespace + "-" + app.Name + "-rate-limit@kubernetescrd"
 	}
 	middlewareParts = append(middlewareParts, rateLimitRef)
-	// Redirect-source hosts 301 immediately after the rate limit: the
-	// redirect stays metered, but fires ahead of strip-prefix and the path
-	// redirect rules so a path-based route never rewrites a URL the host
-	// redirect is about to replace. redirectRegex only acts when its regex
-	// matches, so canonical-host traffic passes these untouched.
-	for i := range aliases {
-		middlewareParts = append(middlewareParts, app.Namespace+"-"+app.Name+fmt.Sprintf("-redirect-from-%d", i)+"@kubernetescrd")
-	}
-	// Strip path prefix for non-root paths so the backend receives requests
-	// without the routing prefix (e.g. /domains-api/foo → /foo)
+	// The backend expects the app-relative path, such as /foo for
+	// /domains-api/foo.
 	if path != "/" {
-		middlewareParts = append(middlewareParts, app.Namespace+"-"+app.Name+"-strip-prefix@kubernetescrd")
+		name, err := r.stripPrefixMiddlewareFor(ctx, app, path)
+		if err != nil {
+			return err
+		}
+		middlewareParts = append(middlewareParts, middlewareRef(app, name))
 	}
 	for i := range route.Redirects {
 		middlewareParts = append(middlewareParts, app.Namespace+"-"+app.Name+fmt.Sprintf("-redirect-%d", i)+"@kubernetescrd")
@@ -1549,11 +1540,9 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	}
 	annotations["traefik.ingress.kubernetes.io/router.middlewares"] = strings.Join(middlewareParts, ",")
 
-	// secretName is only meaningful when cert-manager issues a cert.
-	// For gateway-fronted hosts we leave it empty so Traefik knows the
-	// host should match TLS routing but it falls back to the default
-	// cert (which is fine because the gateway hop uses
-	// InsecureSkipVerify).
+	// Omitting secretName for gateway hosts selects Traefik's default hop
+	// certificate. The gateway uses InsecureSkipVerify with a separate public
+	// key pin check in VerifyConnection.
 	tlsEntry := networkingv1.IngressTLS{Hosts: []string{host}}
 	if !gatewayTLS {
 		tlsEntry.SecretName = app.Name + "-tls"
@@ -1577,13 +1566,13 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 			},
 		},
 	}
-	routePaths := []networkingv1.HTTPIngressPath{{Path: path, PathType: &pathType, Backend: backend}}
+	routePaths := ingressPaths(openPathRules(path), backend)
+	if len(routePaths) > 1 {
+		annotations[routerPriorityAnnotation] = prefixRulePriority(host, path)
+	}
 	if route.Closed {
-		exact := networkingv1.PathTypeExact
-		routePaths = nil
-		for _, p := range closedRoutePaths(route) {
-			routePaths = append(routePaths, networkingv1.HTTPIngressPath{Path: p, PathType: &exact, Backend: backend})
-		}
+		delete(annotations, routerPriorityAnnotation)
+		routePaths = ingressPaths(closedPathRules(route), backend)
 		if len(routePaths) == 0 {
 			apimeta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
 				Type:    kipperv1.ConditionRouteReady,
@@ -1601,25 +1590,6 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 				HTTP: &networkingv1.HTTPIngressRuleValue{Paths: routePaths},
 			},
 		},
-	}
-	// An alias serves every path, whatever the canonical route's path is:
-	// its only job is the host redirect, which fires in the middleware
-	// chain before the backend is ever consulted.
-	for _, alias := range aliases {
-		rules = append(rules, networkingv1.IngressRule{
-			Host: alias,
-			IngressRuleValue: networkingv1.IngressRuleValue{
-				HTTP: &networkingv1.HTTPIngressRuleValue{
-					Paths: []networkingv1.HTTPIngressPath{
-						{
-							Path:     "/",
-							PathType: &pathType,
-							Backend:  backend,
-						},
-					},
-				},
-			},
-		})
 	}
 
 	desired := &networkingv1.Ingress{
@@ -1647,12 +1617,15 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 		return err
 	}
 
+	// The canonical route and its guard do not wait for the redirect hosts.
+	redirectHostsErr := r.reconcileRedirectHostsIngress(ctx, app, host, tls[1:], backend, rateLimitRef)
+
 	if route.Closed {
 		// Keep the existing guard until the main Ingress uses exact public paths.
 		if err := r.applyOwnedIngress(ctx, app, desired); err != nil {
 			return err
 		}
-		if err := r.reconcileGuard(ctx, app, host, tlsEntry, backend, path, blockDefaults, middlewareParts, rateLimitRef); err != nil {
+		if err := r.reconcileGuard(ctx, app, host, tlsEntry, backend, path, blockDefaults, middlewareParts, rateLimitRef, nil); err != nil {
 			apimeta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
 				Type:    kipperv1.ConditionRouteReady,
 				Status:  metav1.ConditionFalse,
@@ -1661,10 +1634,16 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 			})
 			return err
 		}
-		return nil
+		return redirectHostsErr
+	}
+	// Keep the old path protected until the main Ingress moves. Its update
+	// triggers another pass to remove the old rules.
+	oldRefusals, err := r.refusalsAtOldPath(ctx, app, host, path)
+	if err != nil {
+		return err
 	}
 	// Install the guard before publishing an open route.
-	if err := r.reconcileGuard(ctx, app, host, tlsEntry, backend, path, blockDefaults, middlewareParts, rateLimitRef); err != nil {
+	if err := r.reconcileGuard(ctx, app, host, tlsEntry, backend, path, blockDefaults, middlewareParts, rateLimitRef, oldRefusals); err != nil {
 		withdrawn := ""
 		// Keep serving after a failed reconcile only if the installed guard still
 		// enforces the requested refusals.
@@ -1683,7 +1662,10 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 		return err
 	}
 
-	return r.applyOwnedIngress(ctx, app, desired)
+	if err := r.applyOwnedIngress(ctx, app, desired); err != nil {
+		return err
+	}
+	return redirectHostsErr
 }
 
 const instanceProxyPortOffset = 10000
@@ -1893,20 +1875,21 @@ func (r *AppReconciler) reconcileAPIKeyMiddlewares(ctx context.Context, app *kip
 
 func (r *AppReconciler) reconcileStripPrefixMiddleware(ctx context.Context, app *kipperv1.App) error {
 	route := app.Spec.Route
-	mwName := app.Name + "-strip-prefix"
 
-	// Only needed for non-root paths
 	if route == nil || route.Path == "" || route.Path == "/" {
-		// Delete if it exists (path was changed back to /)
-		return r.deleteOwnedMiddleware(ctx, app, mwName)
+		return nil
 	}
 
+	name, err := r.stripPrefixMiddlewareFor(ctx, app, route.Path)
+	if err != nil {
+		return err
+	}
 	desired := &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "traefik.io/v1alpha1",
 			"kind":       "Middleware",
 			"metadata": map[string]interface{}{
-				"name":      mwName,
+				"name":      name,
 				"namespace": app.Namespace,
 				"labels": map[string]interface{}{
 					"app":       app.Name,
@@ -2004,90 +1987,6 @@ func (r *AppReconciler) reconcileRedirectMiddleware(ctx context.Context, app *ki
 		if isOrphan {
 			if err := r.deleteOwnedMiddleware(ctx, app, name); err != nil {
 				return fmt.Errorf("deleting orphaned redirect middleware %q: %w", name, err)
-			}
-		}
-	}
-
-	return nil
-}
-
-// reconcileRedirectFromMiddleware maintains one redirectRegex middleware per
-// accepted redirectFrom host, sending every URL on that host to the same
-// path and query on the route's canonical host with a 301. Middlewares are
-// named {app}-redirect-from-{i} over the accepted list; orphans beyond it
-// are deleted.
-func (r *AppReconciler) reconcileRedirectFromMiddleware(ctx context.Context, app *kipperv1.App) error {
-	var existingList unstructured.UnstructuredList
-	existingList.SetGroupVersionKind(schema.GroupVersionKind{
-		Group: "traefik.io", Version: "v1alpha1", Kind: "MiddlewareList",
-	})
-	if err := r.List(ctx, &existingList, client.InNamespace(app.Namespace), client.MatchingLabels{
-		"app":                        app.Name,
-		"kipper.run/middleware-type": "redirect-from",
-	}); err != nil {
-		// CRD may not be installed yet, skip silently
-		existingList.Items = nil
-	}
-
-	var aliases []string
-	host := ""
-	if app.Spec.Route != nil && len(app.Spec.Route.RedirectFrom) > 0 {
-		env, err := resolveNamespaceEnvironment(ctx, r.hostReader(), app.Namespace)
-		if err != nil {
-			return err
-		}
-		host = canonicalRouteHost(appRouteHost(app, r.Domain, env))
-		if host != "" {
-			accepted, _, err := resolveRedirectFromHosts(ctx, r.hostReader(), r.Client, app, r.Domain, host, app.Spec.Route.RedirectFrom)
-			if err != nil {
-				return err
-			}
-			aliases = accepted
-		}
-	}
-
-	for i, alias := range aliases {
-		mwName := fmt.Sprintf("%s-redirect-from-%d", app.Name, i)
-		desired := &unstructured.Unstructured{
-			Object: map[string]interface{}{
-				"apiVersion": "traefik.io/v1alpha1",
-				"kind":       "Middleware",
-				"metadata": map[string]interface{}{
-					"name":      mwName,
-					"namespace": app.Namespace,
-					"labels": map[string]interface{}{
-						"app":                        app.Name,
-						kipperLabel:                  kipperValue,
-						"kipper.run/middleware-type": "redirect-from",
-					},
-				},
-				"spec": map[string]interface{}{
-					"redirectRegex": map[string]interface{}{
-						"regex":       "^https?://" + regexp.QuoteMeta(alias) + "/(.*)",
-						"replacement": "https://" + host + "/${1}",
-						"permanent":   true,
-					},
-				},
-			},
-		}
-
-		if err := r.applyOwnedMiddleware(ctx, app, desired); err != nil {
-			return fmt.Errorf("reconciling redirect-from middleware %d: %w", i, err)
-		}
-	}
-
-	for _, item := range existingList.Items {
-		name := item.GetName()
-		isOrphan := true
-		for i := range aliases {
-			if name == fmt.Sprintf("%s-redirect-from-%d", app.Name, i) {
-				isOrphan = false
-				break
-			}
-		}
-		if isOrphan {
-			if err := r.deleteOwnedMiddleware(ctx, app, name); err != nil {
-				return fmt.Errorf("deleting orphaned redirect-from middleware %q: %w", name, err)
 			}
 		}
 	}
@@ -2332,6 +2231,7 @@ func (e gateStepError) Unwrap() error { return e.err }
 // else's object die with this workload — but it means the caller is responsible
 // for saying so, because nothing downstream of the failure will run.
 func (r *AppReconciler) reconcileChildren(ctx context.Context, app *kipperv1.App, sources []envSource, generation string, bindingHash string) error {
+	middlewaresInUse, sweepErr := r.routeMiddlewaresInUse(ctx, app)
 	steps := []struct {
 		name string
 		fn   func() error
@@ -2344,7 +2244,6 @@ func (r *AppReconciler) reconcileChildren(ctx context.Context, app *kipperv1.App
 		{"api key middlewares", func() error { return r.reconcileAPIKeyMiddlewares(ctx, app) }},
 		{"strip prefix middleware", func() error { return r.reconcileStripPrefixMiddleware(ctx, app) }},
 		{"redirect middleware", func() error { return r.reconcileRedirectMiddleware(ctx, app) }},
-		{"redirect-from middleware", func() error { return r.reconcileRedirectFromMiddleware(ctx, app) }},
 		{"basic auth middleware", func() error { return r.reconcileBasicAuthMiddleware(ctx, app) }},
 		{"ingress", func() error { return r.reconcileIngress(ctx, app) }},
 		{"hpa", func() error { return r.reconcileHPA(ctx, app) }},
@@ -2373,6 +2272,15 @@ func (r *AppReconciler) reconcileChildren(ctx context.Context, app *kipperv1.App
 			}
 			return wrapped
 		}
+	}
+
+	// Cleanup can wait until the next pass because unused middleware has no
+	// effect on traffic.
+	if sweepErr == nil {
+		sweepErr = r.deleteUnusedRouteMiddlewares(ctx, app, middlewaresInUse)
+	}
+	if sweepErr != nil {
+		log.FromContext(ctx).Error(sweepErr, "Failed to clean up unused route middleware", "app", app.Name, "namespace", app.Namespace)
 	}
 	return nil
 }

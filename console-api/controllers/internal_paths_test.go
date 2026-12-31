@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -25,8 +27,8 @@ import (
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 )
 
-// servedBy models router selection by priority, using rule length as the default.
-// Prefix matching uses strings.HasPrefix to exercise the guard's segment boundaries.
+// servedBy models Traefik's router priority, which defaults to rule length. It
+// uses strings.HasPrefix to exercise the guard's segment boundaries.
 func servedBy(t *testing.T, c crclient.Client, path string) string {
 	t.Helper()
 
@@ -56,7 +58,11 @@ func servedBy(t *testing.T, c crclient.Client, path string) string {
 				}
 				rank := priority
 				if rank == 0 {
-					rank = len(rule.Host) + len(p.Path)
+					matcher := "PathPrefix"
+					if p.PathType != nil && *p.PathType == networkingv1.PathTypeExact {
+						matcher = "Path"
+					}
+					rank = len(fmt.Sprintf("Host(%q) && %s(%q)", rule.Host, matcher, p.Path))
 				}
 				if rank > bestPriority {
 					best, bestPriority = ing.Name, rank
@@ -196,7 +202,7 @@ func TestRouteGuard_APublicPathIsServedAgain(t *testing.T) {
 	allow := &networkingv1.Ingress{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "my-app-public-paths", Namespace: "project-test"}, allow))
 	assert.Contains(t, allow.Annotations["traefik.ingress.kubernetes.io/router.middlewares"],
-		"my-app-strip-prefix@kubernetescrd",
+		"my-app-strip-prefix-",
 		"a reopened path is served by the route, so it carries the route's own chain")
 }
 
@@ -729,11 +735,13 @@ func TestRouteGuard_AnUnchangedHostIsNotWithdrawn(t *testing.T) {
 	require.NoError(t, r.reconcileIngress(ctx, app))
 	require.NoError(t, r.reconcileIngress(ctx, app))
 
-	var published networkingv1.Ingress
-	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "my-app", Namespace: "project-test"}, &published))
 	hosts := map[string]bool{}
-	for _, rule := range published.Spec.Rules {
-		hosts[rule.Host] = true
+	for _, name := range []string{"my-app", RedirectHostsIngressName("my-app")} {
+		var published networkingv1.Ingress
+		require.NoError(t, c.Get(ctx, types.NamespacedName{Name: name, Namespace: "project-test"}, &published))
+		for _, rule := range published.Spec.Rules {
+			hosts[rule.Host] = true
+		}
 	}
 	assert.True(t, hosts[guardedHost], "the route's own hostname keeps serving")
 	assert.True(t, hosts["www.example.com"], "and so does an alias it redirects from")
@@ -923,4 +931,335 @@ func TestRouteGuard_ClosingWithdrawsOldPublicExceptionsFirst(t *testing.T) {
 			assert.Equal(t, metav1.ConditionFalse, cond.Status)
 		})
 	}
+}
+
+// appPathServed returns the path after prefix removal or an empty string if no
+// router forwards the request.
+func appPathServed(t *testing.T, c crclient.Client, path string) string {
+	t.Helper()
+	name := servedBy(t, c, path)
+	if name == "" || name == InternalPathsIngressName("my-app") {
+		return ""
+	}
+	for _, ref := range strings.Split(ingressNamed(t, c, name).Annotations[routerMiddlewaresAnnotation], ",") {
+		if !strings.Contains(ref, "-strip-prefix") {
+			continue
+		}
+		strip := middlewareStub("")
+		err := c.Get(context.Background(), types.NamespacedName{
+			Name: strings.TrimSuffix(strings.TrimPrefix(ref, "project-test-"), "@kubernetescrd"), Namespace: "project-test"}, strip)
+		if errors.IsNotFound(err) {
+			return "" // Traefik drops routers with missing middleware.
+		}
+		require.NoError(t, err)
+		prefixes, _, err := unstructured.NestedStringSlice(strip.Object, "spec", "stripPrefix", "prefixes")
+		require.NoError(t, err)
+		return "/" + strings.TrimPrefix(strings.TrimPrefix(path, prefixes[0]), "/")
+	}
+	return path
+}
+
+// pathChange checks which paths reach the app after each controller write
+// during a move of a guarded or closed route.
+type pathChange struct {
+	t          *testing.T
+	server     crclient.WithWatch
+	r          *AppReconciler
+	public     []string
+	bases      []string
+	closed     bool
+	rejectMain bool
+}
+
+func newPathChange(t *testing.T, route kipperv1.AppRoute, bases ...string) *pathChange {
+	t.Helper()
+	app := guardedApp()
+	route.Host = guardedHost
+	app.Spec.Route = &route
+	server := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(app, namespaceObj("project-test")).WithStatusSubresource(app).Build()
+	p := &pathChange{t: t, server: server, public: route.PublicPaths, closed: route.Closed, r: &AppReconciler{Client: server, Scheme: testScheme(), Domain: "apps.example.io"}}
+	for _, base := range bases {
+		p.bases = append(p.bases, routeBase(base))
+	}
+	require.NoError(t, p.reconcile())
+	p.assertRefused("before the change")
+	write := func(obj crclient.Object, apply func() error) error {
+		if p.rejectMain && isAppIngress(obj) {
+			return errors.NewForbidden(schema.GroupResource{Resource: "ingresses"}, obj.GetName(), assert.AnError)
+		}
+		err := apply()
+		p.assertRefused("after the write of " + obj.GetName())
+		return err
+	}
+	p.r.Client = interceptor.NewClient(server, interceptor.Funcs{
+		Create: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.CreateOption) error {
+			return write(obj, func() error { return c.Create(ctx, obj, opts...) })
+		},
+		Update: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.UpdateOption) error {
+			return write(obj, func() error { return c.Update(ctx, obj, opts...) })
+		},
+		Delete: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.DeleteOption) error {
+			return write(obj, func() error { return c.Delete(ctx, obj, opts...) })
+		},
+	})
+	return p
+}
+
+func (p *pathChange) reconcile() error {
+	_, err := p.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "my-app", Namespace: "project-test"}})
+	return err
+}
+
+func (p *pathChange) edit(change func(*kipperv1.AppRoute)) {
+	p.t.Helper()
+	var app kipperv1.App
+	require.NoError(p.t, p.server.Get(context.Background(), types.NamespacedName{Name: "my-app", Namespace: "project-test"}, &app))
+	change(app.Spec.Route)
+	p.public = append(p.public, app.Spec.Route.PublicPaths...)
+	require.NoError(p.t, p.server.Update(context.Background(), &app))
+}
+
+func (p *pathChange) assertRefused(when string) {
+	p.t.Helper()
+	for _, base := range append([]string{""}, p.bases...) {
+		for _, path := range []string{"/private", "/private/x", "/private/health", "/private/private/health", "/health"} {
+			got := appPathServed(p.t, p.server, base+path)
+			assert.False(p.t, got != "" && (p.closed || strings.HasPrefix(got, "/private")) && !slices.Contains(p.public, got), "%s: %s reaches %s", when, base+path, got)
+		}
+	}
+	assert.True(p.t, ingressExists(p.t, p.server, "project-test", "my-app"), "%s: the route is gone", when)
+}
+
+func TestRouteGuard_APathChangeNeverServesARefusedPath(t *testing.T) {
+	health := []string{"/private/health"}
+	for name, tc := range map[string]struct {
+		from kipperv1.AppRoute
+		to   kipperv1.AppRoute
+	}{
+		"from the root":                     {from: kipperv1.AppRoute{}, to: kipperv1.AppRoute{Path: "/new"}},
+		"to the root":                       {from: kipperv1.AppRoute{Path: "/new"}, to: kipperv1.AppRoute{}},
+		"from the root, first exception":    {from: kipperv1.AppRoute{}, to: kipperv1.AppRoute{Path: "/new", PublicPaths: health}},
+		"to another path, first exception":  {from: kipperv1.AppRoute{Path: "/shop"}, to: kipperv1.AppRoute{Path: "/new", PublicPaths: health}},
+		"below itself":                      {from: kipperv1.AppRoute{Path: "/shop"}, to: kipperv1.AppRoute{Path: "/shop/eu"}},
+		"below itself, first exception":     {from: kipperv1.AppRoute{Path: "/shop"}, to: kipperv1.AppRoute{Path: "/shop/eu", PublicPaths: health}},
+		"above itself":                      {from: kipperv1.AppRoute{Path: "/shop/eu"}, to: kipperv1.AppRoute{Path: "/shop"}},
+		"away from a refused name":          {from: kipperv1.AppRoute{Path: "/private"}, to: kipperv1.AppRoute{Path: "/new"}},
+		"to a refused name, same exception": {from: kipperv1.AppRoute{Path: "/shop", PublicPaths: health}, to: kipperv1.AppRoute{Path: "/shop/private", PublicPaths: health}},
+		"out of a refused name, first exception": {from: kipperv1.AppRoute{Path: "/shop/private"},
+			to: kipperv1.AppRoute{Path: "/shop", PublicPaths: health}},
+		"and closes": {from: kipperv1.AppRoute{Path: "/shop"}, to: kipperv1.AppRoute{Path: "/shop/eu", Closed: true, PublicPaths: []string{"/x"}}},
+		"of a closed route": {from: kipperv1.AppRoute{Path: "/shop", Closed: true, PublicPaths: []string{"/health", "/x"}},
+			to: kipperv1.AppRoute{Path: "/shop/private", Closed: true, PublicPaths: []string{"/health", "/x"}}},
+	} {
+		for _, gateClosed := range []bool{false, true} {
+			for _, rejectMain := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, gate closed %t, write rejected %t", name, gateClosed, rejectMain), func(t *testing.T) {
+					tc.from.InternalPaths, tc.to.InternalPaths = []string{"/private"}, []string{"/private"}
+					p := newPathChange(t, tc.from, tc.from.Path, tc.to.Path)
+					if gateClosed {
+						p.r.RouteNames = NewRouteNameGate()
+					}
+					move := func(route kipperv1.AppRoute) {
+						p.edit(func(current *kipperv1.AppRoute) {
+							current.Path, current.Closed, current.PublicPaths = route.Path, route.Closed, route.PublicPaths
+						})
+					}
+					if rejectMain {
+						p.rejectMain = true
+						move(tc.to)
+						require.Error(t, p.reconcile())
+						require.Error(t, p.reconcile())
+						move(tc.from)
+						require.Error(t, p.reconcile(), "the change is undone")
+						p.rejectMain = false
+					}
+					move(tc.to)
+					deferred := gateClosed && !tc.to.Closed && len(tc.to.PublicPaths) > len(tc.from.PublicPaths)
+					for range 2 {
+						err := p.reconcile()
+						assert.Equal(t, deferred, err != nil, "%v", err)
+					}
+					// After a move to /shop, the new deny rule already covers /shop/private.
+					if deferred && routeBase(tc.from.Path) != "/shop/private" {
+						assert.Equal(t, "/x", appPathServed(t, p.server, routeBase(tc.from.Path)+"/x"), "a first exception holds the change back until route names are checked")
+					}
+
+					if gateClosed {
+						p.r.RouteNames.open()
+						require.NoError(t, p.reconcile())
+						require.NoError(t, p.reconcile())
+					}
+					assert.Equal(t, "/x", appPathServed(t, p.server, routeBase(tc.to.Path)+"/x"), "the route has moved")
+					if tc.to.Closed {
+						assert.False(t, ingressExists(t, p.server, "project-test", InternalPathsIngressName("my-app")))
+						return
+					}
+					for _, path := range tc.to.PublicPaths {
+						assert.Equal(t, path, appPathServed(t, p.server, routeBase(tc.to.Path)+path))
+					}
+					assert.Len(t, ingressNamed(t, p.server, InternalPathsIngressName("my-app")).Spec.Rules[0].HTTP.Paths,
+						len(refusalPathRules(tc.to.Path, tc.to.InternalPaths)), "the rules of the old path are gone")
+				})
+			}
+		}
+	}
+}
+
+// Traefik matches a Prefix rule character by character, and stripping /shop
+// from /shopprivate would give the app /private.
+func TestRouteGuard_ARoutePathEndsAtASegment(t *testing.T) {
+	p := newPathChange(t, kipperv1.AppRoute{Path: "/shop", InternalPaths: []string{"/private"}}, "/shop")
+	sibling := ingressNamed(t, p.server, "my-app").DeepCopy()
+	sibling.ObjectMeta = metav1.ObjectMeta{Name: "root", Namespace: "project-test"}
+	prefix := networkingv1.PathTypePrefix
+	sibling.Spec.Rules[0].HTTP.Paths = []networkingv1.HTTPIngressPath{{Path: "/", PathType: &prefix}}
+	require.NoError(t, p.server.Create(context.Background(), sibling))
+
+	for _, path := range []string{"/shopprivate", "/shopprivate/x", "/shop%2Fprivate", "/shop%2fprivate", "/shop;x=1/private", "/shopping"} {
+		assert.Equal(t, "root", servedBy(t, p.server, path), path)
+	}
+	for _, path := range []string{"/shop", "/shop/", "/shop/x"} {
+		assert.Equal(t, "my-app", servedBy(t, p.server, path), "%s belongs to the app, also next to one at the root", path)
+	}
+	assert.Equal(t, InternalPathsIngressName("my-app"), servedBy(t, p.server, "/shop/private"))
+}
+
+func TestRouteGuard_ClosingRemovesAnExceptionTheCacheMissed(t *testing.T) {
+	p := newPathChange(t, kipperv1.AppRoute{Path: "/shop", InternalPaths: []string{"/private"}, PublicPaths: []string{"/private/health"}}, "/shop")
+	allow := PublicPathsIngressName("my-app")
+	p.r.APIReader = p.server
+	p.r.Client = interceptor.NewClient(p.server, interceptor.Funcs{
+		Get: func(ctx context.Context, c crclient.WithWatch, key crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+			if _, isIngress := obj.(*networkingv1.Ingress); isIngress && key.Name == allow {
+				return errors.NewNotFound(schema.GroupResource{Resource: "ingresses"}, allow)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	p.edit(func(route *kipperv1.AppRoute) { route.Closed, route.PublicPaths = true, []string{"/health"} })
+
+	require.NoError(t, p.reconcile())
+
+	assert.False(t, ingressExists(t, p.server, "project-test", allow))
+}
+
+func TestRouteGuard_AMoveThatClearsTheRefusalsKeepsTheOldPathRefused(t *testing.T) {
+	p := newPathChange(t, kipperv1.AppRoute{Path: "/shop", InternalPaths: []string{"/private"}}, "/shop")
+	p.edit(func(route *kipperv1.AppRoute) { route.Path, route.InternalPaths = "/new", nil })
+
+	require.NoError(t, p.reconcile())
+	require.NoError(t, p.reconcile())
+
+	assert.Equal(t, "/private", appPathServed(t, p.server, "/new/private"))
+	assert.False(t, ingressExists(t, p.server, "project-test", InternalPathsIngressName("my-app")))
+}
+
+// In v0.48.0 and earlier, changing the route path updated the app's single
+// strip-prefix middleware in place.
+func TestRouteGuard_AnUpgradeKeepsTheSharedStripPrefixUntilThePathChanges(t *testing.T) {
+	p := newPathChange(t, kipperv1.AppRoute{Path: "/shop", InternalPaths: []string{"/private"}}, "/shop", "/shop/eu")
+	ctx := context.Background()
+	current := middleware(t, p.server, "project-test", stripPrefixMiddlewareName("my-app", "/shop"))
+	shared := current.DeepCopy()
+	shared.SetName("my-app-strip-prefix")
+	shared.SetResourceVersion("")
+	require.NoError(t, p.server.Create(ctx, shared))
+	require.NoError(t, p.server.Delete(ctx, current))
+	var main networkingv1.Ingress
+	require.NoError(t, p.server.Get(ctx, types.NamespacedName{Name: "my-app", Namespace: "project-test"}, &main))
+	main.Annotations[routerMiddlewaresAnnotation] = strings.ReplaceAll(main.Annotations[routerMiddlewaresAnnotation], current.GetName(), shared.GetName())
+	require.NoError(t, p.server.Update(ctx, &main))
+	require.Equal(t, "/x", appPathServed(t, p.server, "/shop/x"))
+
+	require.NoError(t, p.reconcile())
+	require.NoError(t, p.reconcile())
+	refs := ingressNamed(t, p.server, "my-app").Annotations[routerMiddlewaresAnnotation]
+	assert.Contains(t, strings.Split(refs, ","), "project-test-my-app-strip-prefix@kubernetescrd", "an unchanged path keeps it")
+	assert.Equal(t, "/x", appPathServed(t, p.server, "/shop/x"))
+
+	p.edit(func(route *kipperv1.AppRoute) { route.Path = "/shop/eu" })
+	require.NoError(t, p.reconcile())
+	require.NoError(t, p.reconcile())
+
+	assert.Equal(t, "/x", appPathServed(t, p.server, "/shop/eu/x"))
+	var left unstructured.UnstructuredList
+	left.SetGroupVersionKind(middlewareGVK.GroupVersion().WithKind("MiddlewareList"))
+	require.NoError(t, p.server.List(ctx, &left, crclient.InNamespace("project-test")))
+	left.Items = slices.DeleteFunc(left.Items, func(mw unstructured.Unstructured) bool { return !strings.Contains(mw.GetName(), "-strip-prefix") })
+	require.Len(t, left.Items, 1)
+	assert.Equal(t, stripPrefixMiddlewareName("my-app", "/shop/eu"), left.Items[0].GetName())
+}
+
+// A closed route with no public paths leaves its strip-prefix middleware
+// unused. Deleting it would trigger another reconciliation that recreates it,
+// repeating the cycle.
+func TestRouteGuard_AnUnpublishedRouteSettles(t *testing.T) {
+	p := newPathChange(t, kipperv1.AppRoute{Path: "/shop", Closed: true, PublicPaths: []string{"/x"}}, "/shop")
+	p.r.Client = p.server
+	p.edit(func(route *kipperv1.AppRoute) { route.PublicPaths = nil })
+	require.NoError(t, p.reconcile())
+	require.NoError(t, p.reconcile())
+	require.False(t, ingressExists(t, p.server, "project-test", "my-app"))
+	name := stripPrefixMiddlewareName("my-app", "/shop")
+	assert.Equal(t, name, middleware(t, p.server, "project-test", name).GetName())
+}
+
+// If the controller withdraws the route, it cannot recreate it until route
+// name checks finish.
+func TestRouteGuard_AStaleCacheDoesNotWithdrawAGuardedRoute(t *testing.T) {
+	p := newPathChange(t, kipperv1.AppRoute{Path: "/shop", InternalPaths: []string{"/private"}}, "/shop", "/new")
+	stale := ingressNamed(t, p.server, InternalPathsIngressName("my-app"))
+	written := false
+	p.r.APIReader = p.server
+	p.r.RouteNames = NewRouteNameGate()
+	p.r.Client = interceptor.NewClient(p.server, interceptor.Funcs{
+		Get: func(ctx context.Context, c crclient.WithWatch, key crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error {
+			if ing, isIngress := obj.(*networkingv1.Ingress); isIngress && written && key.Name == stale.Name {
+				stale.DeepCopyInto(ing)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		Update: func(ctx context.Context, c crclient.WithWatch, obj crclient.Object, opts ...crclient.UpdateOption) error {
+			_, isIngress := obj.(*networkingv1.Ingress)
+			err := c.Update(ctx, obj, opts...)
+			written = written || isIngress && obj.GetName() == stale.Name
+			return err
+		},
+	})
+	p.edit(func(route *kipperv1.AppRoute) { route.Path, route.PublicPaths = "/new", []string{"/private/health"} })
+
+	require.Error(t, p.reconcile(), "the exception waits")
+
+	p.assertRefused("after the change")
+	assert.Equal(t, "/x", appPathServed(t, p.server, "/shop/x"))
+}
+
+func TestRouteGuard_AnOldPathKeepsOnlyTheAppsOwnRules(t *testing.T) {
+	ctx := context.Background()
+	app := guardedApp()
+	app.Spec.Route.InternalPaths = []string{"/private"}
+	scheme := testScheme()
+	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(app).Build()
+	r := &AppReconciler{Client: c, Scheme: scheme}
+	require.NoError(t, r.reconcileIngress(ctx, app))
+
+	kept, err := r.refusalsAtOldPath(ctx, app, guardedHost, "/domains-api")
+	require.NoError(t, err)
+	assert.Empty(t, kept, "the path is unchanged")
+	kept, err = r.refusalsAtOldPath(ctx, app, guardedHost, "/new")
+	require.NoError(t, err)
+	assert.Equal(t, refusalPathRules("/domains-api", []string{"/private"}), kept)
+	kept, err = r.refusalsAtOldPath(ctx, app, "other.example.com", "/new")
+	require.NoError(t, err)
+	assert.Empty(t, kept, "the rules cover another host")
+
+	deny := ingressNamed(t, c, InternalPathsIngressName("my-app")).DeepCopy()
+	var live networkingv1.Ingress
+	require.NoError(t, c.Get(ctx, crclient.ObjectKeyFromObject(deny), &live))
+	live.OwnerReferences[0].UID = "uid-other"
+	require.NoError(t, c.Update(ctx, &live))
+	kept, err = r.refusalsAtOldPath(ctx, app, guardedHost, "/new")
+	require.NoError(t, err)
+	assert.Empty(t, kept, "the Ingress belongs to something else")
 }

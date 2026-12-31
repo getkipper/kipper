@@ -4,6 +4,8 @@ import (
 	"context"
 	stderrors "errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	networkingv1 "k8s.io/api/networking/v1"
@@ -73,6 +75,22 @@ func routeBase(routePath string) string {
 	return strings.TrimSuffix(routePath, "/")
 }
 
+// openPathRules matches the route and its descendants at segment boundaries. A
+// plain /shop prefix also matches /shopprivate and /shop%2Fprivate. After
+// prefix removal and decoding, either can reach the app as /private.
+func openPathRules(routePath string) []ingressPathRule {
+	if strings.HasSuffix(routePath, "/") {
+		return []ingressPathRule{{path: routePath}}
+	}
+	return []ingressPathRule{{path: routePath, exact: true}, {path: routePath + "/"}}
+}
+
+// prefixRulePriority returns the length of the Traefik PathPrefix rule. Giving
+// the shorter exact match the same priority lets it outrank a root route.
+func prefixRulePriority(host, routePath string) string {
+	return strconv.Itoa(len(fmt.Sprintf("Host(%q) && PathPrefix(%q)", host, routePath)))
+}
+
 // refusalPathRules matches each prefix exactly and at segment boundaries.
 // It also covers semicolon path parameters that servlet backends strip
 // (e.g. /actuator;x=1/metrics).
@@ -104,10 +122,14 @@ func ClosedRoutePaths(route *kipperv1.AppRoute) []string {
 
 func closedRoutePaths(route *kipperv1.AppRoute) []string {
 	var paths []string
-	for _, rule := range reopenedPathRules(route.Path, internalpath.Clean(route.PublicPaths)) {
+	for _, rule := range closedPathRules(route) {
 		paths = append(paths, rule.path)
 	}
 	return paths
+}
+
+func closedPathRules(route *kipperv1.AppRoute) []ingressPathRule {
+	return reopenedPathRules(route.Path, internalpath.Clean(route.PublicPaths))
 }
 
 // reopenedPathRules matches each public exception and its trailing-slash form
@@ -240,6 +262,45 @@ func chainRefuses(deny *networkingv1.Ingress, app *kipperv1.App) bool {
 	return false
 }
 
+// pathRuleOf converts an Ingress path back to the rule used by guardIngress.
+func pathRuleOf(p networkingv1.HTTPIngressPath) ingressPathRule {
+	return ingressPathRule{
+		path:  p.Path,
+		exact: p.PathType != nil && *p.PathType == networkingv1.PathTypeExact,
+		loose: p.PathType != nil && *p.PathType == networkingv1.PathTypeImplementationSpecific,
+	}
+}
+
+// refusalsAtOldPath returns the app's installed deny rules for host while the
+// main Ingress still serves a different base path. It returns nil if the path
+// is unchanged or no matching rules exist.
+func (r *AppReconciler) refusalsAtOldPath(ctx context.Context, app *kipperv1.App, host, routePath string) ([]ingressPathRule, error) {
+	main, err := r.liveIngress(ctx, app, app.Name)
+	if err != nil || main == nil {
+		return nil, err
+	}
+	moves := slices.ContainsFunc(main.Spec.Rules, func(rule networkingv1.IngressRule) bool {
+		return rule.HTTP != nil && slices.ContainsFunc(rule.HTTP.Paths, func(p networkingv1.HTTPIngressPath) bool { return routeBase(p.Path) != routeBase(routePath) })
+	})
+	if !moves {
+		return nil, nil
+	}
+	deny, err := r.liveIngress(ctx, app, InternalPathsIngressName(app.Name))
+	if err != nil || deny == nil || !ownedByWorkload(deny, appOwner(app)) {
+		return nil, err
+	}
+	var rules []ingressPathRule
+	for _, rule := range deny.Spec.Rules {
+		if rule.Host != host || rule.HTTP == nil {
+			continue
+		}
+		for _, p := range rule.HTTP.Paths {
+			rules = append(rules, pathRuleOf(p))
+		}
+	}
+	return rules, nil
+}
+
 // guardMatches checks ownership, ingress class, host, priority, and path rules.
 // requireAll checks coverage; forbidExtra checks for stale rules. Enforcement
 // allows extra deny rules, while policy convergence requires an exact match.
@@ -264,11 +325,7 @@ func guardMatches(ing *networkingv1.Ingress, app *kipperv1.App, host string, wan
 			if p.PathType == nil {
 				return false
 			}
-			installed[ingressPathRule{
-				path:  p.Path,
-				exact: *p.PathType == networkingv1.PathTypeExact,
-				loose: *p.PathType == networkingv1.PathTypeImplementationSpecific,
-			}] = true
+			installed[pathRuleOf(p)] = true
 		}
 	}
 	wanted := map[ingressPathRule]bool{}
@@ -288,34 +345,31 @@ func guardMatches(ing *networkingv1.Ingress, app *kipperv1.App, host string, wan
 	return true
 }
 
-// withdrawSupersededPublication removes the old host before its guard moves.
-// This briefly interrupts the old route but keeps its internal paths protected
-// if publishing the new host fails.
+// withdrawSupersededPublication removes the old host's main and public path
+// Ingresses before moving the guard. This briefly interrupts the route but
+// keeps internal paths protected if publication fails. Public exceptions would
+// otherwise outrank redirects on the old host. The function returns an error
+// if removal is pending or route name checks prevent recreation.
 func (r *AppReconciler) withdrawSupersededPublication(ctx context.Context, app *kipperv1.App, host string) error {
-	var existing networkingv1.Ingress
-	err := r.Get(ctx, types.NamespacedName{Name: app.Name, Namespace: app.Namespace}, &existing)
-	if errors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !ownedByWorkload(&existing, appOwner(app)) {
-		return nil
-	}
-
-	// An existing rule for the new canonical host means the route can stay up.
-	// Alias-only edits preserve that host; a canonical host change requires withdrawal,
-	// even when the old host will become an alias.
-	for _, rule := range existing.Spec.Rules {
-		if rule.Host == host {
-			return nil
+	withdrawn := false
+	for _, name := range []string{app.Name, PublicPathsIngressName(app.Name)} {
+		existing, err := r.liveIngress(ctx, app, name)
+		if err != nil {
+			return err
 		}
+		if existing == nil || !ownedByWorkload(existing, appOwner(app)) ||
+			len(existing.Spec.Rules) > 0 && existing.Spec.Rules[0].Host == host {
+			continue
+		}
+		if err := r.withdrawIngress(ctx, app, name); err != nil {
+			return err
+		}
+		withdrawn = true
 	}
-	if routeUpdateOnly(ctx) {
+	if withdrawn && routeUpdateOnly(ctx) {
 		return errHostChangeWaits
 	}
-	return r.deleteOwnedIngress(ctx, app)
+	return nil
 }
 
 // errRouteCreateDeferred routes blocked Ingress creation through protection-
@@ -327,13 +381,14 @@ var errRouteCreateDeferred = stderrors.New("creating this Ingress waits for rout
 var errHostChangeWaits = stderrors.New("a host change waits for route names to be checked")
 
 // guardEnforcing checks installed Ingresses and middleware to decide whether
-// the route can keep serving after a failed reconciliation.
+// the route can keep serving after a failed reconciliation. A failed read may
+// hide a stale public exception that still overrides the guard.
 func (r *AppReconciler) guardEnforcing(ctx context.Context, app *kipperv1.App, host string, blockDefaults bool) bool {
-	deny, err := r.readGuardIngress(ctx, app, InternalPathsIngressName(app.Name))
+	deny, err := r.liveIngress(ctx, app, InternalPathsIngressName(app.Name))
 	if err != nil {
 		return false
 	}
-	allow, err := r.readGuardIngress(ctx, app, PublicPathsIngressName(app.Name))
+	allow, err := r.liveIngress(ctx, app, PublicPathsIngressName(app.Name))
 	if err != nil {
 		return false
 	}
@@ -343,11 +398,12 @@ func (r *AppReconciler) guardEnforcing(ctx context.Context, app *kipperv1.App, h
 	return r.denyMiddlewareIntact(ctx, app)
 }
 
-// readGuardIngress returns nil for an absent guard and propagates read errors.
-// A failed read may hide a stale public exception that still overrides the guard.
-func (r *AppReconciler) readGuardIngress(ctx context.Context, app *kipperv1.App, name string) (*networkingv1.Ingress, error) {
+// liveIngress uses the API reader when available because the cache can miss a
+// host that still serves traffic. It returns nil without error for a missing
+// Ingress.
+func (r *AppReconciler) liveIngress(ctx context.Context, app *kipperv1.App, name string) (*networkingv1.Ingress, error) {
 	var ing networkingv1.Ingress
-	err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: app.Namespace}, &ing)
+	err := r.hostReader().Get(ctx, types.NamespacedName{Name: name, Namespace: app.Namespace}, &ing)
 	if errors.IsNotFound(err) {
 		return nil, nil
 	}
@@ -468,10 +524,12 @@ func (r *AppReconciler) reconcileInternalPathsMiddleware(ctx context.Context, ap
 	return r.applyOwnedMiddleware(ctx, app, desired)
 }
 
-// reconcileGuard applies the deny Ingress and higher-priority public exceptions.
+// reconcileGuard applies deny rules and higher-priority public exceptions.
+// During a path change, it keeps the old deny rules until the main Ingress
+// moves.
 func (r *AppReconciler) reconcileGuard(ctx context.Context, app *kipperv1.App, host string,
 	tlsEntry networkingv1.IngressTLS, backend networkingv1.IngressBackend, routePath string,
-	blockDefaults bool, appMiddlewares []string, rateLimitRef string) error {
+	blockDefaults bool, appMiddlewares []string, rateLimitRef string, oldRefusals []ingressPathRule) error {
 
 	refused := refusedPrefixes(app.Spec.Route, blockDefaults)
 
@@ -485,9 +543,9 @@ func (r *AppReconciler) reconcileGuard(ctx context.Context, app *kipperv1.App, h
 		})
 	}
 
-	if len(refused) == 0 {
+	if len(refused) == 0 && len(oldRefusals) == 0 {
 		// Remove public exceptions first so they cannot survive a failed guard removal.
-		if err := r.deleteOwnedIngressNamed(ctx, app, PublicPathsIngressName(app.Name)); err != nil {
+		if err := r.withdrawIngress(ctx, app, PublicPathsIngressName(app.Name)); err != nil {
 			return err
 		}
 		if err := r.deleteOwnedIngressNamed(ctx, app, InternalPathsIngressName(app.Name)); err != nil {
@@ -503,9 +561,14 @@ func (r *AppReconciler) reconcileGuard(ctx context.Context, app *kipperv1.App, h
 	// Rate-limit denied requests before they reach authz.
 	denyChain := []string{rateLimitRef, app.Namespace + "-" + InternalPathsIngressName(app.Name) + "@kubernetescrd"}
 	refusals := refusalPathRules(routePath, refused)
-	if len(refusals) == 0 {
+	if len(refusals) == 0 && len(refused) > 0 {
 		return fmt.Errorf("route path %q cannot carry an ingress rule, so %s cannot be refused",
 			routePath, strings.Join(refused, ", "))
+	}
+	for _, rule := range oldRefusals {
+		if !slices.Contains(refusals, rule) {
+			refusals = append(refusals, rule)
+		}
 	}
 	if err := r.guardNameIsOurs(ctx, app, InternalPathsIngressName(app.Name)); err != nil {
 		return err
@@ -518,7 +581,7 @@ func (r *AppReconciler) reconcileGuard(ctx context.Context, app *kipperv1.App, h
 
 	reopened := reopenedPaths(app.Spec.Route, refused)
 	if len(reopened) == 0 {
-		return r.deleteOwnedIngressNamed(ctx, app, PublicPathsIngressName(app.Name))
+		return r.withdrawIngress(ctx, app, PublicPathsIngressName(app.Name))
 	}
 	// Public exceptions use the app's full middleware chain, including authentication.
 	allow := r.guardIngress(app, PublicPathsIngressName(app.Name), host, tls, backend,
@@ -542,10 +605,7 @@ func (r *AppReconciler) guardNameIsOurs(ctx context.Context, app *kipperv1.App, 
 	return nil
 }
 
-// guardIngress shares the app route's host and TLS with a separate chain and priority.
-func (r *AppReconciler) guardIngress(app *kipperv1.App, name, host string, tls []networkingv1.IngressTLS,
-	backend networkingv1.IngressBackend, rules []ingressPathRule, middlewares []string, priority string) *networkingv1.Ingress {
-
+func ingressPaths(rules []ingressPathRule, backend networkingv1.IngressBackend) []networkingv1.HTTPIngressPath {
 	exact := networkingv1.PathTypeExact
 	prefix := networkingv1.PathTypePrefix
 	loose := networkingv1.PathTypeImplementationSpecific
@@ -564,6 +624,12 @@ func (r *AppReconciler) guardIngress(app *kipperv1.App, name, host string, tls [
 			Backend:  backend,
 		})
 	}
+	return paths
+}
+
+// guardIngress shares the app route's host and TLS with a separate chain and priority.
+func (r *AppReconciler) guardIngress(app *kipperv1.App, name, host string, tls []networkingv1.IngressTLS,
+	backend networkingv1.IngressBackend, rules []ingressPathRule, middlewares []string, priority string) *networkingv1.Ingress {
 
 	return &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{
@@ -586,7 +652,7 @@ func (r *AppReconciler) guardIngress(app *kipperv1.App, name, host string, tls [
 			Rules: []networkingv1.IngressRule{{
 				Host: host,
 				IngressRuleValue: networkingv1.IngressRuleValue{
-					HTTP: &networkingv1.HTTPIngressRuleValue{Paths: paths},
+					HTTP: &networkingv1.HTTPIngressRuleValue{Paths: ingressPaths(rules, backend)},
 				},
 			}},
 		},

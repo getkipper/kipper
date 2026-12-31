@@ -243,15 +243,15 @@ func runAppRouteRemove(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  ✔  %s no longer has a public route\n\n", name)
 		return nil
 	}
-	fmt.Printf("  !   Route removed from %s's settings; withdrawal is still unconfirmed. Check the cluster's Ingresses for %s\n\n", name, name)
+	fmt.Printf("  !   The route was removed from %s's settings, but Kipper couldn't confirm that it stopped serving traffic. Check the cluster's Ingresses for %s.\n\n", name, name)
 	return nil
 }
 
-// waitForRouteWithdrawn checks the main route and both path-specific Ingresses.
+// waitForRouteWithdrawn polls until all route Ingresses are gone or ctx ends.
 // The gone callback must honor ctx to keep reads within the deadline.
 func waitForRouteWithdrawn(ctx context.Context, gone func(context.Context, string) bool, name string, every time.Duration) bool {
 	for {
-		if gone(ctx, name) && gone(ctx, name+"-internal-paths") && gone(ctx, name+"-public-paths") {
+		if gone(ctx, name) && gone(ctx, name+".redirect-hosts") && gone(ctx, name+"-internal-paths") && gone(ctx, name+"-public-paths") {
 			return true
 		}
 		select {
