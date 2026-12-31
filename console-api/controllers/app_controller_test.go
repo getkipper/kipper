@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/controller/pkg/labels"
 	"github.com/getkipper/kipper/controller/pkg/registrycred"
 	"github.com/getkipper/kipper/controller/pkg/secretname"
@@ -82,6 +83,12 @@ func newTestApp() *kipperv1.App {
 			Port:  8080,
 		},
 	}
+}
+
+func TestDeployHistoryStaysOutOfThePodTemplate(t *testing.T) {
+	recorded, _ := deployhistory.Record(nil, "", deployhistory.Entry{Image: "myimage:latest"})
+	assert.Equal(t, podAnnotations(nil, "hash"), podAnnotations(recorded, "hash"),
+		"recording a release must not restart the app")
 }
 
 func TestAdoptWriterSecrets(t *testing.T) {

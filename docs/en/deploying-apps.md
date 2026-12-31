@@ -543,9 +543,19 @@ For apps within a project environment:
 kip app update backend --image ghcr.io/acme/api:v2.1.0 --project blog --environment test
 ```
 
-::: tip Rollback history
-Kipper keeps the 3 previous versions of each deployment alongside the running one. Kubernetes can roll back to any of these previous versions if a new version fails to start. Older versions are cleaned up to save resources.
-:::
+### Roll back to an earlier release
+
+```bash
+kip app history backend
+kip app rollback backend                 # the release before the current one
+kip app rollback backend --revision 1    # a specific release
+```
+
+Kipper records releases from the first deployment and keeps the last 10. A rollback restores the selected image and preserves environment variables, secrets, and other settings. Changing the image reference triggers a rolling update for a running app. A stopped app uses the image the next time it starts.
+
+Keep the old image in its registry under a unique tag. If two releases share a tag such as `:latest`, the tag alone cannot restore the earlier image.
+
+The **Deploys** tab in the console shows the same history. If you have write access, each earlier release has a **Rollback** button. See [`kip app history`](/en/cli-reference#kip-app-history) and [`kip app rollback`](/en/cli-reference#kip-app-rollback).
 
 ### Restart an app
 

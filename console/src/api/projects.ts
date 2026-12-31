@@ -267,10 +267,21 @@ export async function updateQuota(project: string, update: QuotaUpdate): Promise
   return data
 }
 
+/**
+ * Promotes one app's image and creates a missing target from the source spec
+ * without its route. The request rejects with HTTP 409 if the source Git app
+ * is waiting for its first successful build.
+ */
 export async function promoteApp(project: string, app: string, from: string, to: string): Promise<void> {
   await client.post(`/projects/${project}/promote`, { app, from, to })
 }
 
-export async function promoteAll(project: string, from: string, to: string): Promise<void> {
-  await client.post(`/projects/${project}/promote`, { all: true, from, to })
+/**
+ * Requests promotion of all apps and returns the names skipped while waiting
+ * for a first successful Git build. Other skipped apps are omitted, so even an
+ * empty list can represent a partial promotion.
+ */
+export async function promoteAll(project: string, from: string, to: string): Promise<string[]> {
+  const { data } = await client.post<{ awaitingBuild: string[] }>(`/projects/${project}/promote`, { all: true, from, to })
+  return data.awaitingBuild
 }

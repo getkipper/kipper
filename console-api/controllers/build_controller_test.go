@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -22,6 +21,7 @@ import (
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/console-api/builder"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
 
 func TestBuildReconciler_SucceededJob(t *testing.T) {
@@ -206,7 +206,7 @@ func TestBuildReconciler_OlderBuildDoesNotOverwriteNewer(t *testing.T) {
 	require.NoError(t, fakeClient.Get(context.Background(), crclient.ObjectKey{Namespace: "project-test", Name: "my-app"}, &updated))
 	assert.Equal(t, "image-from-newer:latest", updated.Spec.Image, "a late older build must not overwrite the newer build's image")
 	assert.Nil(t, updated.Status.Build, "the superseded older build must not write build status either")
-	assert.NotContains(t, updated.Annotations, deployHistoryAnnKey, "the superseded older build must not append deploy history")
+	assert.NotContains(t, updated.Annotations, deployhistory.Annotation, "the superseded older build must not append deploy history")
 }
 
 func TestSupersededByNewerBuild(t *testing.T) {
@@ -1086,9 +1086,9 @@ func TestBuildReconciler_ARebuiltCompletionDoesNotDuplicateItsDeployHistory(t *t
 	require.NoError(t, fakeClient.Get(context.Background(),
 		types.NamespacedName{Name: "my-app", Namespace: "project-test"}, &after))
 
-	var history []buildDeployEntry
-	require.NoError(t, json.Unmarshal([]byte(after.Annotations[deployHistoryAnnKey]), &history))
-	assert.Len(t, history, 1, "the same build was recorded more than once, evicting real rollback targets")
+	history := deployhistory.Load(after.Annotations)
+	require.Len(t, history, 2, "the same build was recorded more than once, evicting real rollback targets")
+	assert.Equal(t, "myimage:latest", history[1].Image, "the image the app ran before the build stays a rollback target")
 }
 
 // The terminal-phase guard protects a completion that was already applied. It

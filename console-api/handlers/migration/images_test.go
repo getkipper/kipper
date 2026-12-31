@@ -16,6 +16,7 @@ import (
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/console-api/builder"
 	"github.com/getkipper/kipper/console-api/internal/gitreach"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
 
 func migrationScheme() *runtime.Scheme {
@@ -221,5 +222,28 @@ func TestImageCopyStepsNameTheExactNamespace(t *testing.T) {
 	}
 	if strings.Contains(steps, "--project") {
 		t.Fatalf("--project resolves through the organization prefix:\n%s", steps)
+	}
+}
+
+func TestCreateAppRecordsTheMigratedImage(t *testing.T) {
+	h := &Handler{
+		Client:   fake.NewSimpleClientset(),
+		CRClient: crfake.NewClientBuilder().WithScheme(migrationScheme()).WithStatusSubresource(&kipperv1.App{}).Build(),
+	}
+	spec := map[string]interface{}{"image": "ghcr.io/example/backend:v3", "port": 8080}
+	// Resuming a migration can write the same app twice.
+	for range 2 {
+		if err := h.createApp(context.Background(), "backend", "shop-prod", spec, nil); err != nil {
+			t.Fatalf("createApp: %v", err)
+		}
+	}
+
+	var app kipperv1.App
+	if err := h.CRClient.Get(context.Background(), crclient.ObjectKey{Namespace: "shop-prod", Name: "backend"}, &app); err != nil {
+		t.Fatalf("getting created app: %v", err)
+	}
+	history := deployhistory.Load(app.Annotations)
+	if len(history) != 1 || history[0].Image != "ghcr.io/example/backend:v3" {
+		t.Fatalf("history = %+v, want the migrated image once", history)
 	}
 }

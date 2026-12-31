@@ -20,10 +20,9 @@ var appHistoryCmd = &cobra.Command{
 
 var appRollbackCmd = &cobra.Command{
 	Use:   "rollback [app-name]",
-	Short: "Rollback an app to a previous version",
-	Long: `Rollback an app to a previous version. Without --revision, rolls back
-to the immediately previous version. With --revision, rolls back to a
-specific revision number from the deploy history.`,
+	Short: "Roll back an app to a previous version",
+	Long: `Roll back an app to the previous version by default. Use --revision
+to select a specific revision number from the deployment history.`,
 	Args: cobra.ExactArgs(1),
 	RunE: runAppRollback,
 }
@@ -61,7 +60,10 @@ func runAppHistory(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("\n  %-6s %-50s %-10s %-12s %s\n", "#", "IMAGE", "COMMIT", "TRIGGER", "WHEN")
 	for i, entry := range history {
-		when := formatTimeAgo(entry.Timestamp)
+		when := "-"
+		if entry.Timestamp != "" {
+			when = formatTimeAgo(entry.Timestamp)
+		}
 		commit := entry.Commit
 		if len(commit) > 8 {
 			commit = commit[:8]

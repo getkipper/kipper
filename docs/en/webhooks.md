@@ -119,7 +119,7 @@ Content-Type: application/json
 
 ## Deploy history
 
-Every deployment, whether triggered by webhook, manual update, promotion, or rollback, is recorded.
+Kipper records releases from deployments, webhooks, Git builds, manual updates, promotions, and rollbacks. History starts with the first release and retains the latest 10.
 
 ```bash
 kip app history backend --project blog --environment test
@@ -136,13 +136,13 @@ Deploy history is also visible in the web console under the **Deploys** tab in t
 
 ## Rollback
 
-If a deployment breaks something, rollback to a previous version:
+If a deployment breaks something, roll back to a previous version.
 
 ```bash
-# Rollback to the previous version
+# Roll back to the previous version
 kip app rollback backend --project blog --environment test
 
-# Rollback to a specific revision
+# Roll back to a specific revision
 kip app rollback backend --revision 1 --project blog --environment test
 ```
 
@@ -150,7 +150,7 @@ kip app rollback backend --revision 1 --project blog --environment test
   ✔  Rolled back backend to revision #2 (registry.git.example.com/api:def456a)
 ```
 
-Rollback is also available from the web console. Each entry in the deploy history has a **Rollback** button.
+Rollback is also available from the web console. If you have write access, each earlier release in the deploy history has a **Rollback** button.
 
 ## Managing webhooks
 

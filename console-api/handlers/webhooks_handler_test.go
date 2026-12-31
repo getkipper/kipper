@@ -16,9 +16,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	crclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/console-api/builder"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 )
 
 func TestWebhooksHandler_RejectsOversizedBody(t *testing.T) {
@@ -103,8 +105,8 @@ func TestWebhooksHandler_Receive(t *testing.T) {
 		if resp["commit"] != "abc123" {
 			t.Errorf("expected commit 'abc123', got %q", resp["commit"])
 		}
-		if rev, ok := resp["revision"].(float64); !ok || rev != 1 {
-			t.Errorf("expected revision 1, got %v", resp["revision"])
+		if rev, ok := resp["revision"].(float64); !ok || rev != 2 {
+			t.Errorf("expected revision 2 after the image the app already ran, got %v", resp["revision"])
 		}
 	})
 
@@ -245,7 +247,7 @@ func TestWebhooksHandler_Receive(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "web",
 				Namespace:   "staging",
-				Annotations: map[string]string{historyAnnotation: history},
+				Annotations: map[string]string{deployhistory.Annotation: history},
 			},
 			Spec: kipperv1.AppSpec{Image: "web:v3", Port: 8080, Replicas: int32Ptr(1)},
 		}
@@ -279,6 +281,26 @@ func TestWebhooksHandler_Receive(t *testing.T) {
 	})
 }
 
+func TestWebhookKeepsTheReleaseItReplaces(t *testing.T) {
+	app := &kipperv1.App{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "staging"},
+		Spec:       kipperv1.AppSpec{Image: "web:v1", Port: 8080, Replicas: int32Ptr(1)},
+	}
+	cr := testCRClient(app)
+	wh := &Webhooks{Client: fake.NewClientset(webhookTokenSecret("staging", "web", "valid-token")), CRClient: cr}
+
+	rec := postWebhook(t, wh, "staging", "web", "valid-token", `{"image":"web:v2","commit":"def456"}`)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var after kipperv1.App
+	require.NoError(t, cr.Get(context.Background(), crclient.ObjectKeyFromObject(app), &after))
+	history := deployhistory.Load(after.Annotations)
+	require.Len(t, history, 2)
+	assert.Equal(t, "web:v2", history[0].Image)
+	assert.Equal(t, "def456", history[0].Commit)
+	assert.Equal(t, "web:v1", history[1].Image)
+}
+
 func TestWebhooksHandler_History(t *testing.T) {
 	t.Run("returns empty list when no history", func(t *testing.T) {
 		appCR := &kipperv1.App{
@@ -306,7 +328,7 @@ func TestWebhooksHandler_History(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "web",
 				Namespace:   "staging",
-				Annotations: map[string]string{historyAnnotation: history},
+				Annotations: map[string]string{deployhistory.Annotation: history},
 			},
 			Spec: kipperv1.AppSpec{Image: "web:v2", Port: 8080, Replicas: int32Ptr(1)},
 		}
@@ -324,7 +346,7 @@ func TestWebhooksHandler_History(t *testing.T) {
 			t.Fatalf("expected 200, got %d", rec.Code)
 		}
 
-		var entries []deployEntry
+		var entries []deployhistory.Entry
 		if err := json.Unmarshal(rec.Body.Bytes(), &entries); err != nil {
 			t.Fatalf("failed to decode response: %v", err)
 		}
@@ -357,7 +379,7 @@ func TestWebhooksHandler_Rollback(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "web",
 				Namespace:   "staging",
-				Annotations: map[string]string{historyAnnotation: history},
+				Annotations: map[string]string{deployhistory.Annotation: history},
 			},
 			Spec: kipperv1.AppSpec{Image: "web:v2", Port: 8080, Replicas: int32Ptr(1)},
 		}
@@ -397,7 +419,7 @@ func TestWebhooksHandler_Rollback(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        "web",
 				Namespace:   "staging",
-				Annotations: map[string]string{historyAnnotation: history},
+				Annotations: map[string]string{deployhistory.Annotation: history},
 			},
 			Spec: kipperv1.AppSpec{Image: "web:v3", Port: 8080, Replicas: int32Ptr(1)},
 		}
@@ -775,24 +797,6 @@ func TestWebhooksHandler_BuildStatusServesADiscardNewerThanAnyJob(t *testing.T) 
 	var got map[string]interface{}
 	assert.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
 	assert.Equal(t, "Discarded", got["phase"], "the earlier build's success hid the verdict on the later one")
-}
-
-// The three structs that marshal the deploy-history annotation are mirrors, and
-// this one round-trips the whole list on rollback. A field present only on the
-// controller's copy is stripped from every entry the first time somebody rolls
-// back, which would silently disarm the build-id dedupe rather than fail.
-func TestDeployEntryCarriesEveryFieldTheControllerWrites(t *testing.T) {
-	written := `[{"revision":2,"image":"registry.example.com/shop/checkout:def678","commit":"def678","trigger":"build","timestamp":"2026-08-19T04:00:00Z","build":"checkout-build-def678"}]`
-
-	var roundTripped []deployEntry
-	require.NoError(t, json.Unmarshal([]byte(written), &roundTripped))
-	back, err := json.Marshal(roundTripped)
-	require.NoError(t, err)
-
-	var before, after []map[string]interface{}
-	require.NoError(t, json.Unmarshal([]byte(written), &before))
-	require.NoError(t, json.Unmarshal(back, &after))
-	assert.Equal(t, before, after, "a field the controller writes was dropped on the way through this handler")
 }
 
 // webhookTokenSecret is the Secret the handler reads a webhook token from.

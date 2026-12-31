@@ -7,6 +7,7 @@ import (
 
 	"time"
 
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/kip/internal/service"
 
 	corev1 "k8s.io/api/core/v1"
@@ -76,15 +77,11 @@ type Deployer struct {
 	Dynamic dynamic.Interface
 }
 
-// Deploy creates or updates an App CR.
-//
-// `kip app deploy` is imperative: on create it writes the full spec with
-// defaults; on update it writes only the fields the user explicitly set
-// (opts.Changed), merging them over the live spec. A bare redeploy that just
-// bumps the image therefore leaves replicas, route, branch, env and everything
-// else exactly as they were — including console-set fields like
-// route.requireApiKey. Declarative replace (clearing an omitted field) is the
-// job of `kip apply`, not this command.
+// Deploy creates an App with defaults or merges fields selected by
+// opts.Changed into the live spec. It saves release history with the image.
+// An image-only update preserves replicas, route, branch, environment
+// variables, and other settings, including console settings such as
+// route.requireApiKey. Use kip apply to clear omitted fields.
 func (d *Deployer) Deploy(ctx context.Context, opts Options) error {
 	if opts.Replicas < 0 {
 		return fmt.Errorf("replicas must not be negative")
@@ -135,6 +132,7 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) error {
 					"spec": spec,
 				},
 			}
+			RecordImageChange(app, "", deployhistory.TriggerManual)
 			written, err := apps.Create(ctx, app, metav1.CreateOptions{})
 			if err == nil {
 				existed = true
@@ -182,10 +180,8 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) error {
 				delete(merged, "git")
 			}
 		}
-		// Setting an image on an app that builds from git used to detach the
-		// repository as a side effect. That is data loss wearing the clothes of
-		// convenience: the stored token goes with it, and nothing said so.
-		// Detaching is now something you ask for.
+		// Detaching the Git source also removes its stored token, so the
+		// user must explicitly request it before setting an image.
 		if opts.Changed["image"] {
 			if _, hasGit := merged["git"]; hasGit {
 				return errBuildsFromGit(opts.Name)
@@ -197,7 +193,9 @@ func (d *Deployer) Deploy(ctx context.Context, opts Options) error {
 				return err
 			}
 		}
+		running, _, _ := unstructured.NestedString(existing.Object, "spec", "image")
 		existing.Object["spec"] = merged
+		RecordImageChange(existing, running, deployhistory.TriggerManual)
 		written, err := apps.Update(ctx, existing, metav1.UpdateOptions{})
 		if err != nil {
 			return fmt.Errorf("updating app: %w", err)
@@ -467,7 +465,24 @@ func (d *Deployer) RestartWorkload(ctx context.Context, gvr schema.GroupVersionR
 	return stamp, err
 }
 
-// UpdateImage changes the container image on the App CR.
+// RecordImageChange updates history in memory so the caller can save it
+// with spec.image. Pass the previous image as running, or an empty string
+// for a new App. A changed image uses trigger and preserves the old image
+// for rollback. An unchanged image gets a manual entry only when history
+// is empty or the newest image differs. History skips empty images and
+// the Git build placeholder.
+func RecordImageChange(app *unstructured.Unstructured, running, trigger string) {
+	image, _, _ := unstructured.NestedString(app.Object, "spec", "image")
+	if image == running {
+		app.SetAnnotations(deployhistory.KeepRunning(app.GetAnnotations(), running))
+		return
+	}
+	annotations, _ := deployhistory.Record(app.GetAnnotations(), running, deployhistory.Entry{Image: image, Trigger: trigger})
+	app.SetAnnotations(annotations)
+}
+
+// UpdateImage saves the App's container image and release history together.
+// It returns an error for Git apps or if the App cannot be read or updated.
 func (d *Deployer) UpdateImage(ctx context.Context, namespace, name, image string) error {
 	app, err := d.Dynamic.Resource(AppGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
@@ -477,15 +492,16 @@ func (d *Deployer) UpdateImage(ctx context.Context, namespace, name, image strin
 		return fmt.Errorf("getting app: %w", err)
 	}
 
-	// The same rule the deploy path applies: an app that builds from git does
-	// not quietly stop doing so because someone set an image.
+	// As in Deploy, changing the image must never detach the Git source.
 	if _, hasGit, _ := unstructured.NestedMap(app.Object, "spec", "git"); hasGit {
 		return errBuildsFromGit(name)
 	}
 
+	running, _, _ := unstructured.NestedString(app.Object, "spec", "image")
 	if err := unstructured.SetNestedField(app.Object, image, "spec", "image"); err != nil {
 		return fmt.Errorf("setting image: %w", err)
 	}
+	RecordImageChange(app, running, deployhistory.TriggerManual)
 
 	if _, err := d.Dynamic.Resource(AppGVR).Namespace(namespace).Update(ctx, app, metav1.UpdateOptions{}); err != nil {
 		return fmt.Errorf("updating app: %w", err)

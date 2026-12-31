@@ -25,6 +25,7 @@ import (
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/console-api/builder"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/controller/pkg/giturl"
 	"github.com/getkipper/kipper/controller/pkg/registrycred"
 	"github.com/getkipper/kipper/controller/pkg/secretname"
@@ -33,8 +34,6 @@ import (
 const (
 	webhookSecretSuffix = "-webhook"
 	secretTokenField    = "token"
-	historyAnnotation   = "kipper.run/deploy-history"
-	maxHistoryEntries   = 10
 )
 
 // Webhooks provides handlers for CI/CD webhook-triggered deployments.
@@ -57,18 +56,6 @@ func (wh *Webhooks) probeGit(ctx context.Context, server, token string) tokenHea
 type webhookRequest struct {
 	Image  string `json:"image"`
 	Commit string `json:"commit"`
-}
-
-// deployEntry mirrors controllers.buildDeployEntry and webhook.DeployEntry in
-// kip. All three marshal the same annotation and round-trip it, so a field
-// missing here is stripped from every entry the moment somebody rolls back.
-type deployEntry struct {
-	Revision  int    `json:"revision"`
-	Image     string `json:"image"`
-	Commit    string `json:"commit,omitempty"`
-	Trigger   string `json:"trigger"`
-	Timestamp string `json:"timestamp"`
-	Build     string `json:"build,omitempty"`
 }
 
 // Receive handles incoming webhook requests from GitLab/GitHub CI pipelines.
@@ -207,30 +194,9 @@ func (wh *Webhooks) triggerBuild(ctx context.Context, w http.ResponseWriter, app
 }
 
 func (wh *Webhooks) recordDeployAndUpdate(ctx context.Context, w http.ResponseWriter, appCR *kipperv1.App, image, commit, trigger string) {
-	history := loadDeployHistory(appCR.Annotations)
-	nextRevision := 1
-	if len(history) > 0 {
-		nextRevision = history[0].Revision + 1
-	}
-
-	entry := deployEntry{
-		Revision:  nextRevision,
-		Image:     image,
-		Commit:    commit,
-		Trigger:   trigger,
-		Timestamp: time.Now().Format(time.RFC3339),
-	}
-
-	history = append([]deployEntry{entry}, history...)
-	if len(history) > maxHistoryEntries {
-		history = history[:maxHistoryEntries]
-	}
-
-	data, _ := json.Marshal(history)
-	if appCR.Annotations == nil {
-		appCR.Annotations = make(map[string]string)
-	}
-	appCR.Annotations[historyAnnotation] = string(data)
+	annotations, revision := deployhistory.Record(appCR.Annotations, appCR.Spec.Image,
+		deployhistory.Entry{Image: image, Commit: commit, Trigger: trigger})
+	appCR.Annotations = annotations
 	appCR.Spec.Image = image
 
 	if err := wh.CRClient.Update(ctx, appCR); err != nil {
@@ -243,7 +209,7 @@ func (wh *Webhooks) recordDeployAndUpdate(ctx context.Context, w http.ResponseWr
 		"app":      appCR.Name,
 		"image":    image,
 		"commit":   commit,
-		"revision": nextRevision,
+		"revision": revision,
 	})
 }
 
@@ -639,7 +605,8 @@ func (wh *Webhooks) BuildLogs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// History returns deploy history for an app.
+// History returns releases newest first. A missing App yields an empty array.
+// Missing or malformed history on an existing App yields JSON null.
 // GET /api/v1/projects/{name}/apps/{app}/history
 func (wh *Webhooks) History(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "name")
@@ -651,18 +618,19 @@ func (wh *Webhooks) History(w http.ResponseWriter, r *http.Request) {
 	var appCR kipperv1.App
 	if err := wh.CRClient.Get(ctx, crclient.ObjectKey{Namespace: project, Name: app}, &appCR); err != nil {
 		if errors.IsNotFound(err) {
-			respondJSON(w, http.StatusOK, []deployEntry{})
+			respondJSON(w, http.StatusOK, []deployhistory.Entry{})
 			return
 		}
 		respondError(w, http.StatusInternalServerError, "failed to get app")
 		return
 	}
 
-	history := loadDeployHistory(appCR.Annotations)
-	respondJSON(w, http.StatusOK, history)
+	respondJSON(w, http.StatusOK, deployhistory.Load(appCR.Annotations))
 }
 
-// Rollback reverts an app to a previous revision.
+// Rollback cancels builds before restoring the selected image and updating
+// history. A nonpositive revision selects the previous release. An unavailable
+// release returns HTTP 400 before any builds are canceled.
 // POST /api/v1/projects/{name}/apps/{app}/rollback
 func (wh *Webhooks) Rollback(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "name")
@@ -688,12 +656,12 @@ func (wh *Webhooks) Rollback(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusNotFound, fmt.Sprintf("app %q not found", app))
 		return
 	}
-	target := selectRollbackTarget(loadDeployHistory(appCR.Annotations), req.Revision)
+	target := selectRollbackTarget(deployhistory.Load(appCR.Annotations), req.Revision)
 	if target == nil {
 		if req.Revision > 0 {
 			respondError(w, http.StatusBadRequest, fmt.Sprintf("revision %d not found in deploy history", req.Revision))
 		} else {
-			respondError(w, http.StatusBadRequest, "no previous version to rollback to")
+			respondError(w, http.StatusBadRequest, "no previous version to roll back to")
 		}
 		return
 	}
@@ -706,8 +674,8 @@ func (wh *Webhooks) Rollback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Apply under conflict retry: the reconciler and build controller also write
-	// the App, so a benign concurrent update must not fail the rollback.
+	// Retry conflicts because the reconciler and build controller can
+	// update the App between the read and write.
 	var newRevision int
 	var live kipperv1.App
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -715,30 +683,12 @@ func (wh *Webhooks) Rollback(w http.ResponseWriter, r *http.Request) {
 		if err := wh.CRClient.Get(ctx, key, &live); err != nil {
 			return err
 		}
-		history := loadDeployHistory(live.Annotations)
-		newRevision = 1
-		if len(history) > 0 {
-			newRevision = history[0].Revision + 1
-		}
-		history = append([]deployEntry{{
-			Revision:  newRevision,
-			Image:     targetImage,
-			Commit:    targetCommit,
-			Trigger:   "rollback",
-			Timestamp: time.Now().Format(time.RFC3339),
-		}}, history...)
-		if len(history) > maxHistoryEntries {
-			history = history[:maxHistoryEntries]
-		}
-		data, _ := json.Marshal(history)
-		if live.Annotations == nil {
-			live.Annotations = make(map[string]string)
-		}
-		live.Annotations[historyAnnotation] = string(data)
+		live.Annotations, newRevision = deployhistory.Record(live.Annotations, live.Spec.Image,
+			deployhistory.Entry{Image: targetImage, Commit: targetCommit, Trigger: "rollback"})
 		live.Spec.Image = targetImage
 		return wh.CRClient.Update(ctx, &live)
 	}); err != nil {
-		respondError(w, http.StatusInternalServerError, "failed to rollback")
+		respondError(w, http.StatusInternalServerError, "failed to roll back")
 		return
 	}
 
@@ -748,14 +698,14 @@ func (wh *Webhooks) Rollback(w http.ResponseWriter, r *http.Request) {
 		"image":    targetImage,
 	}
 	if live.Spec.Stopped != nil {
-		resp["note"] = fmt.Sprintf("%s is stopped; the rolled-back image applies when the app is started", app)
+		resp["note"] = fmt.Sprintf("%s is stopped. It will use the restored image when it starts", app)
 	}
 	respondJSON(w, http.StatusOK, resp)
 }
 
-// selectRollbackTarget returns the history entry to roll back to. An explicit
-// revision must exist; a zero revision means the immediately previous version.
-func selectRollbackTarget(history []deployEntry, revision int) *deployEntry {
+// selectRollbackTarget finds a positive revision or selects the previous
+// release for a nonpositive revision. It returns nil if the target is missing.
+func selectRollbackTarget(history []deployhistory.Entry, revision int) *deployhistory.Entry {
 	if revision > 0 {
 		for i := range history {
 			if history[i].Revision == revision {
@@ -882,19 +832,4 @@ func sanitizeGitURL(rawURL string) string {
 		}
 	}
 	return rawURL
-}
-
-func loadDeployHistory(annotations map[string]string) []deployEntry {
-	if annotations == nil {
-		return nil
-	}
-	raw, ok := annotations[historyAnnotation]
-	if !ok || raw == "" {
-		return nil
-	}
-	var history []deployEntry
-	if err := json.Unmarshal([]byte(raw), &history); err != nil {
-		return nil
-	}
-	return history
 }

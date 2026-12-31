@@ -3662,7 +3662,7 @@ function openOptimise() {
                 <div class="mt-1 flex items-center gap-3 text-xs text-slate-500 dark:text-slate-400">
                   <span class="font-mono truncate max-w-xs">{{ entry.image }}</span>
                   <span v-if="entry.commit" class="font-mono">{{ entry.commit.slice(0, 8) }}</span>
-                  <span>{{ formatTimeAgo(entry.timestamp) }}</span>
+                  <span v-if="entry.timestamp">{{ formatTimeAgo(entry.timestamp) }}</span>
                 </div>
               </div>
               <button
@@ -3670,7 +3670,7 @@ function openOptimise() {
                 @click="handleRollback(entry.revision)"
                 :disabled="rollingBack"
                 class="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-600 dark:text-slate-400 dark:hover:bg-slate-700"
-                title="Rollback to this version"
+                title="Roll back to this version"
               >
                 <Undo2 class="h-3 w-3" />
                 Rollback

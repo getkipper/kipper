@@ -18,6 +18,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/controller/pkg/projectenv"
 	"github.com/getkipper/kipper/controller/pkg/secretname"
 	"github.com/getkipper/kipper/kip/internal/deployer"
@@ -637,7 +638,12 @@ func applyResource(ctx context.Context, dyn dynamic.Interface, namespace string,
 				return "", reserveErr
 			}
 		}
-		written, err := dyn.Resource(res.GVR).Namespace(namespace).Create(ctx, objectForCreate(name, res.Object), metav1.CreateOptions{})
+		object := objectForCreate(name, res.Object)
+		if object.GetKind() == "App" {
+			object = object.DeepCopy()
+			deployer.RecordImageChange(object, "", deployhistory.TriggerManual)
+		}
+		written, err := dyn.Resource(res.GVR).Namespace(namespace).Create(ctx, object, metav1.CreateOptions{})
 		if err == nil {
 			if err := deployer.RequireHealthStored(written, sentAppSpec(res)); err != nil {
 				return "", err
@@ -709,6 +715,10 @@ func applyResource(ctx context.Context, dyn dynamic.Interface, namespace string,
 			}
 		}
 		existing.Object["spec"] = newSpec
+		if res.Object.GetKind() == "App" {
+			running, _ := liveSpec["image"].(string)
+			deployer.RecordImageChange(existing, running, deployhistory.TriggerManual)
+		}
 		written, err := dyn.Resource(res.GVR).Namespace(namespace).Update(ctx, existing, metav1.UpdateOptions{})
 		if err != nil {
 			return err

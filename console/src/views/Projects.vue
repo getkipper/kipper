@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { isAxiosError } from 'axios'
 import { Plus, Trash2, FolderKanban, ArrowRight, Rocket, RefreshCw, X, Settings, ExternalLink } from 'lucide-vue-next'
 import AppDetail from '@/components/AppDetail.vue'
 import ConfirmDeleteProject from '@/components/ConfirmDeleteProject.vue'
@@ -199,8 +200,9 @@ function handlePromote(appName: string, from: string, to: string) {
         activeEnv.value = to
         // Refresh immediately and again after pods have time to start
         await refreshAfterPromotion()
-      } catch {
-        toast.error(`Failed to promote ${appName}`)
+      } catch (e) {
+        const detail = isAxiosError(e) ? e.response?.data?.error : null
+        toast.error(detail || `Failed to promote ${appName}`)
       } finally {
         promoting.value = false
       }
@@ -219,12 +221,16 @@ function handlePromoteAll(from: string, to: string) {
       modal.close()
       promoting.value = true
       try {
-        await promoteAll(selectedProject.value!.name, from, to)
-        toast.success(`All apps promoted to ${to}: initializing...`)
+        const awaitingBuild = await promoteAll(selectedProject.value!.name, from, to)
+        if (awaitingBuild.length > 0) {
+          toast.error(`Kipper skipped ${awaitingBuild.join(', ')}. Try again after each app builds successfully.`)
+        } else {
+          toast.success(`Bulk promotion to ${to} finished. Promoted apps are initializing...`)
+        }
         activeEnv.value = to
         await refreshAfterPromotion()
       } catch {
-        toast.error('Failed to promote')
+        toast.error('Failed to promote apps')
       } finally {
         promoting.value = false
       }

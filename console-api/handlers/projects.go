@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"encoding/json"
 	goerrors "errors"
 	"fmt"
 	"log"
@@ -30,6 +29,7 @@ import (
 	"github.com/getkipper/kipper/console-api/internal/workloadname"
 	"github.com/getkipper/kipper/console-api/middleware"
 	"github.com/getkipper/kipper/controller/pkg/capability"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/controller/pkg/platform"
 )
 
@@ -351,7 +351,11 @@ func (p *Projects) appPublicURL(app *kipperv1.App, environment string) string {
 	return url
 }
 
-// Promote copies an app's image from one environment to another.
+// Promote copies images between project environments. It creates missing
+// apps from the source spec without the route. A Git app awaiting its first
+// successful build returns HTTP 409 for a single promotion. Bulk promotion
+// skips those apps and lists their names in awaitingBuild.
+// The promoted field lists the apps successfully created or updated.
 // POST /api/v1/projects/{name}/promote
 func (p *Projects) Promote(w http.ResponseWriter, r *http.Request) {
 	project := chi.URLParam(r, "name")
@@ -375,14 +379,11 @@ func (p *Projects) Promote(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	// Both ends have to be environments this project declares. Composing a
-	// namespace from an unchecked name reaches wherever the name lands: a
-	// deployer of "shop" promoting to "prod" builds "shop-prod", which belongs
-	// to the project called shop-prod whenever shop does not declare that
-	// environment — writing an app into their namespace, or copying their app's
-	// spec and env back out. The gate in front of this route resolved the
-	// caller against the project named in the path, and this is the one place
-	// left that then acted somewhere else.
+	// Authorization covers only the project in the path. Verify both
+	// environments before reading or writing an App. For example, if shop
+	// has no prod environment, shop-prod could be another project's namespace.
+	// An unchecked name could expose its spec and environment variables or
+	// let a shop deployer write an App there.
 	fromNs, err := p.projectEnvironmentNamespace(ctx, project, req.From)
 	if err != nil {
 		respondEnvironmentNamespace(w, err)
@@ -413,6 +414,7 @@ func (p *Projects) Promote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	promoted := make([]string, 0)
+	awaitingBuild := make([]string, 0)
 	for _, appName := range appNames {
 		var sourceApp kipperv1.App
 		if err := p.CRClient.Get(ctx, crclient.ObjectKey{Namespace: fromNs, Name: appName}, &sourceApp); err != nil {
@@ -420,10 +422,18 @@ func (p *Projects) Promote(w http.ResponseWriter, r *http.Request) {
 		}
 
 		sourceImage := sourceApp.Spec.Image
+		if sourceApp.Spec.Git != nil && (sourceImage == "" || sourceImage == deployhistory.PlaceholderImage) {
+			if !req.All {
+				respondError(w, http.StatusConflict, fmt.Sprintf(
+					"%s has no image in %s yet. Wait for its first build to finish, then promote it again", appName, req.From))
+				return
+			}
+			awaitingBuild = append(awaitingBuild, appName)
+			continue
+		}
 
-		// A promotion creates the app in the target, so it reserves a name there
-		// like any other create and cannot report an app promoted into a
-		// collision it just made.
+		// Promotion can create an app, so reserve its name to prevent collisions
+		// with other workloads in the target environment.
 		release, reserveErr := workloadname.Reserve(ctx, p.CRClient, toNs, appName, "app")
 		if reserveErr != nil {
 			continue
@@ -432,17 +442,10 @@ func (p *Projects) Promote(w http.ResponseWriter, r *http.Request) {
 		var targetApp kipperv1.App
 		err := p.CRClient.Get(ctx, crclient.ObjectKey{Namespace: toNs, Name: appName}, &targetApp)
 		if err != nil {
-			// Target doesn't exist — promote by deep-copying the source spec
-			// (Env, SecretRefs, ServiceBindings, Resources, Autoscale, ...)
-			// instead of creating an empty stub. Without this an app
-			// promoted into a fresh env would have no env vars, no
-			// service credentials and no settings, requiring the user to
-			// re-enter everything manually.
-			//
-			// Route is dropped — the source's hostname belongs to the
-			// source env's Ingress; the user sets the new env's URL via
-			// the route panel (or copies the env wholesale, which assigns
-			// fresh hostnames automatically).
+			// Copy the spec so users keep their environment variables, secret
+			// references, service bindings, resources, and autoscaling settings.
+			// The source Ingress owns its hostname. Users can set a new URL in
+			// the route panel or copy the whole environment for automatic hostnames.
 			newApp := &kipperv1.App{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      appName,
@@ -458,7 +461,7 @@ func (p *Projects) Promote(w http.ResponseWriter, r *http.Request) {
 			}
 			newApp.Spec.Route = nil
 
-			recordPromotionHistory(newApp.Annotations, sourceImage, req.From)
+			newApp.Annotations = promotionHistory(newApp.Annotations, "", sourceImage, req.From)
 
 			if err := p.CRClient.Create(ctx, newApp); err != nil {
 				// AlreadyExists proves the app is there, so the reservation is
@@ -473,7 +476,7 @@ func (p *Projects) Promote(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// Target exists — update the image
+		runningImage := targetApp.Spec.Image
 		targetApp.Spec.Image = sourceImage
 
 		if targetApp.Annotations == nil {
@@ -483,7 +486,7 @@ func (p *Projects) Promote(w http.ResponseWriter, r *http.Request) {
 		targetApp.Annotations["kipper.run/promoted-at"] = time.Now().Format(time.RFC3339)
 		targetApp.Annotations["kipper.run/promoted-image"] = sourceImage
 
-		recordPromotionHistory(targetApp.Annotations, sourceImage, req.From)
+		targetApp.Annotations = promotionHistory(targetApp.Annotations, runningImage, sourceImage, req.From)
 
 		if err := p.CRClient.Update(ctx, &targetApp); err != nil {
 			continue
@@ -493,9 +496,10 @@ func (p *Projects) Promote(w http.ResponseWriter, r *http.Request) {
 	}
 
 	respondJSON(w, http.StatusOK, map[string]any{
-		"promoted": promoted,
-		"from":     req.From,
-		"to":       req.To,
+		"promoted":      promoted,
+		"awaitingBuild": awaitingBuild,
+		"from":          req.From,
+		"to":            req.To,
 	})
 }
 
@@ -1427,32 +1431,15 @@ func (p *Projects) Delete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// recordPromotionHistory appends a "promote" entry to the deploy history annotation.
-func recordPromotionHistory(annotations map[string]string, image, fromEnv string) {
-	history := loadDeployHistory(annotations)
-
-	revision := 1
-	if len(history) > 0 {
-		revision = history[0].Revision + 1
+// promotionHistory records image changes with their source environment.
+// If the image is unchanged but missing from the top of the history,
+// it gets a manual entry because this promotion did not deploy it.
+func promotionHistory(annotations map[string]string, running, image, fromEnv string) map[string]string {
+	if running == image {
+		return deployhistory.KeepRunning(annotations, running)
 	}
-
-	entry := deployEntry{
-		Revision:  revision,
-		Image:     image,
-		Trigger:   "promote:" + fromEnv,
-		Timestamp: time.Now().Format(time.RFC3339),
-	}
-
-	history = append([]deployEntry{entry}, history...)
-	if len(history) > 10 {
-		history = history[:10]
-	}
-
-	data, err := json.Marshal(history)
-	if err != nil {
-		return
-	}
-	annotations[historyAnnotation] = string(data)
+	out, _ := deployhistory.Record(annotations, running, deployhistory.Entry{Image: image, Trigger: "promote:" + fromEnv})
+	return out
 }
 
 // projectEnvironmentNamespace resolves one of this project's declared

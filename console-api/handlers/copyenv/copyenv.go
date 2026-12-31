@@ -37,6 +37,7 @@ import (
 	"github.com/getkipper/kipper/controller/pkg/applink"
 	"github.com/getkipper/kipper/controller/pkg/appowner"
 	"github.com/getkipper/kipper/controller/pkg/basicauth"
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/controller/pkg/labels"
 	"github.com/getkipper/kipper/controller/pkg/platform"
 	"github.com/getkipper/kipper/controller/pkg/workload"
@@ -267,12 +268,14 @@ func userValuesForTarget(src *kipperv1.App, opts Options) (map[string]string, bo
 }
 
 func newAppForTarget(src *kipperv1.App, opts Options) (*kipperv1.App, []string) {
+	annotations, _ := deployhistory.Record(cleanedPromotionAnnotations(src.Annotations), "",
+		deployhistory.Entry{Image: src.Spec.Image, Trigger: deployhistory.TriggerManual})
 	out := &kipperv1.App{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        src.Name,
 			Namespace:   opts.Target,
 			Labels:      copyMap(src.Labels),
-			Annotations: cleanedPromotionAnnotations(src.Annotations),
+			Annotations: annotations,
 		},
 		Spec: *src.Spec.DeepCopy(),
 	}
@@ -664,10 +667,9 @@ func SkipsSecret(s *corev1.Secret, appUIDs map[string]types.UID) bool {
 	return false
 }
 
-// cleanedPromotionAnnotations strips per-cycle promotion metadata from
-// the source app — the new env hasn't promoted anything yet, so carrying
-// "promoted-from=test" annotations into the freshly created prod app
-// would lie to the user about provenance.
+// cleanedPromotionAnnotations omits source history and promotion metadata.
+// A new environment starts its own history. Inheriting promoted-from=test,
+// for example, would incorrectly show a promotion to production.
 func cleanedPromotionAnnotations(in map[string]string) map[string]string {
 	if len(in) == 0 {
 		return nil
@@ -676,7 +678,7 @@ func cleanedPromotionAnnotations(in map[string]string) map[string]string {
 		"kipper.run/promoted-from":  {},
 		"kipper.run/promoted-at":    {},
 		"kipper.run/promoted-image": {},
-		"kipper.run/deploy-history": {},
+		deployhistory.Annotation:    {},
 	}
 	out := make(map[string]string, len(in))
 	for k, v := range in {

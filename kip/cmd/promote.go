@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/util/retry"
 
+	"github.com/getkipper/kipper/controller/pkg/deployhistory"
 	"github.com/getkipper/kipper/kip/internal/deployer"
 )
 
@@ -114,16 +115,9 @@ func runPromote(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// promoteApp copies one app's image from the source environment to the target,
-// and reports what the cluster holds afterwards rather than that the call
-// returned.
-//
-// The image is read from, and written to, the App CR. That is the desired
-// state: the reconciler builds the Deployment's pod template from
-// spec.image every time it runs, so a Deployment patched directly is put back
-// within milliseconds and the promotion leaves nothing behind. Doing exactly
-// that is what let this command print a tick, twice, against a spec.image that
-// never moved.
+// promoteApp copies the source App's image and reports the image stored
+// on the target App. The reconciler builds the Deployment from spec.image,
+// so a direct Deployment update could report success and then be undone.
 func promoteApp(ctx context.Context, dyn dynamic.Interface, fromNs, toNs, appName, from, to string) error {
 	source, err := dyn.Resource(deployer.AppGVR).Namespace(fromNs).Get(ctx, appName, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
@@ -133,8 +127,9 @@ func promoteApp(ctx context.Context, dyn dynamic.Interface, fromNs, toNs, appNam
 		return fmt.Errorf("reading it in %s: %w", from, err)
 	}
 	image, found, _ := unstructured.NestedString(source.Object, "spec", "image")
-	if !found || image == "" {
-		return fmt.Errorf("has no image in %s yet; a git app has none until its first build finishes", from)
+	_, fromGit, _ := unstructured.NestedMap(source.Object, "spec", "git")
+	if !found || image == "" || (fromGit && image == deployhistory.PlaceholderImage) {
+		return fmt.Errorf("has no image in %s yet. Wait for its first build to finish, then promote it again", from)
 	}
 
 	stored, stopped, err := setAppImage(ctx, dyn, toNs, appName, image, from, to)
@@ -158,21 +153,20 @@ func setAppImage(ctx context.Context, dyn dynamic.Interface, namespace, appName,
 		if err != nil {
 			return err
 		}
-		// A git app's image is build output the controller owns, so writing one
-		// here is undone by the next build. Promoting to it is a request this
-		// cannot carry out rather than one it should do quietly.
+		// The next Git build would overwrite a promoted image.
 		if _, isGit, _ := unstructured.NestedMap(app.Object, "spec", "git"); isGit {
 			return errBuildsFromGit
 		}
-		// Checked on every read, like the git decision: an app waiting on its
-		// finalizer accepts the write and then goes, so reporting the promotion
-		// would be the same misleading tick in a different place.
+		// Recheck on every retry. An App awaiting finalization can accept
+		// the write even though deletion will discard the change.
 		if app.GetDeletionTimestamp() != nil {
 			return errBeingDeleted
 		}
+		running, _, _ := unstructured.NestedString(app.Object, "spec", "image")
 		if err := unstructured.SetNestedField(app.Object, image, "spec", "image"); err != nil {
 			return err
 		}
+		deployer.RecordImageChange(app, running, "promote:"+from)
 		if app.GetAnnotations() == nil {
 			app.SetAnnotations(map[string]string{})
 		}
@@ -191,9 +185,9 @@ func setAppImage(ctx context.Context, dyn dynamic.Interface, namespace, appName,
 	})
 	switch {
 	case errors.IsNotFound(err):
-		return "", false, fmt.Errorf("not found in %s; create it there first with 'kip app deploy'", to)
+		return "", false, fmt.Errorf("not found in %s. Create it there first with 'kip app deploy'", to)
 	case err == errBuildsFromGit:
-		return "", false, fmt.Errorf("builds from git in %s, so its image is build output rather than something to promote", to)
+		return "", false, fmt.Errorf("builds from git in %s. The next build would overwrite the promoted image", to)
 	case err == errBeingDeleted:
 		return "", false, fmt.Errorf("is being deleted in %s", to)
 	case err != nil:
