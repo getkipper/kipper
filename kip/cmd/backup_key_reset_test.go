@@ -23,7 +23,7 @@ func resettableServer() *routedHost {
 		"get backups.velero.io -o":                 "daily-apps-20261031=Completed\nweekly-system-20261026=Completed",
 		"get backuprepositories.velero.io":         "backuprepository.velero.io/a\nbackuprepository.velero.io/b\nbackuprepository.velero.io/c",
 		"get cronjobs":                             "offsite|s3://objects.example.com/backups|s3://vault.example.net/locked|30|500",
-		"chart-values-velero":                      "values values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,",
+		"chart-values-velero":                      "values values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1",
 		"helmchartconfig velero":                   `{"chart":"velero","repo":"r","version":"12.0.0","targetNamespace":"velero","createNamespace":true,"valuesContent":"x"}` + "\n",
 	}}
 }

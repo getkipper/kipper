@@ -654,8 +654,8 @@ func reportMemory(out io.Writer, t hostTarget) (low, stalling bool) {
 }
 
 // reportKernel shows the running kernel and warns when it blocks signals inside
-// containers, which can make the Postgres image hang at startup. It returns the
-// state it read, or nil if reading the kernel state fails.
+// containers. Blocked signals can cause databases to hang at startup.
+// It returns the kernel state or nil if the read fails.
 func reportKernel(out io.Writer, t hostTarget) *installer.KernelState {
 	state, err := installer.ReadKernelState(t.runner)
 	if err != nil {
@@ -667,7 +667,7 @@ func reportKernel(out io.Writer, t hostTarget) *installer.KernelState {
 	case state.BlocksContainerSignals():
 		say(out, "    ⚠  %skernel %s blocks signals inside containers (%d AppArmor %s since boot)\n",
 			t.prefix, state.Running, state.SignalDenials, plural(state.SignalDenials, "denial", "denials"))
-		say(out, "       Container programs can hang, and Postgres services may never start.\n")
+		say(out, "       Programs in containers can hang, and Postgres, MySQL, and MongoDB services may never start.\n")
 		say(out, "       %s. Installed: %s\n", hint, strings.Join(state.Installed, ", "))
 	case hint != "":
 		say(out, "    ⚠  %srunning %s. %s\n", t.prefix, state.Running, hint)

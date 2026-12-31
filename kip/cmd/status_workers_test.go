@@ -264,8 +264,8 @@ func TestHostChecksWarnWhenTheKernelBlocksContainerSignals(t *testing.T) {
 
 	assert.Contains(t, out.String(), "  Kernel:\n"+
 		"    ⚠  kernel 7.0.0-42-generic blocks signals inside containers (460 AppArmor denials since boot)\n"+
-		"       Container programs can hang, and Postgres services may never start.\n"+
-		"       Pin a kernel that worked before with 'kip node kernel pin <version>', then run 'kip node reboot'. Installed: 7.0.0-38-generic, 7.0.0-42-generic\n\n")
+		"       Programs in containers can hang, and Postgres, MySQL, and MongoDB services may never start.\n"+
+		"       Run 'kip upgrade --k3s', then 'kip node reboot'. If signals are still blocked inside containers, pin a kernel that worked before with 'kip node kernel pin <version>' and reboot again. Installed: 7.0.0-38-generic, 7.0.0-42-generic\n\n")
 }
 
 // An installed pin that differs from the running kernel calls for a reboot.
@@ -278,7 +278,7 @@ func TestHostChecksAskForTheRebootAfterAPinOnABlockingKernel(t *testing.T) {
 	reportHostChecks(&out, cluster, []k8s.NodeInfo{{Name: "server-1"}}, server, nil)
 
 	assert.Contains(t, out.String(), "       Kernel 7.0.0-38-generic is pinned. Run 'kip node reboot' to boot it. Installed: 7.0.0-38-generic, 7.0.0-42-generic\n")
-	assert.NotContains(t, out.String(), "Pin a kernel")
+	assert.NotContains(t, out.String(), "kip upgrade --k3s")
 }
 
 func TestHostChecksNameAPinnedKernelThatIsGone(t *testing.T) {

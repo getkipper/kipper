@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -302,9 +303,9 @@ func (h *fakeVeleroHost) Run(cmd string) (string, error) {
 	}
 	if strings.Contains(cmd, "chart-values-velero") {
 		if h.chartStuck {
-			return "new-values old-values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,", nil
+			return "new-values old-values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1", nil
 		}
-		return "values values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,", nil
+		return "values values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1", nil
 	}
 	if strings.Contains(cmd, "get configmap -l velero.io/plugin-config") {
 		return h.helperConfigs, nil
@@ -787,22 +788,61 @@ func TestVeleroChartAppliedNeedsTheCurrentChartAndASucceededJob(t *testing.T) {
 		out     string
 		applied bool
 	}{
-		"current chart, Job succeeded":           {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,\n", true},
-		"values waiting, earlier Job done":       {"new old 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,\n", false},
-		"version waiting, earlier Job done":      {"abc abc 1|12.1.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,\n", false},
-		"repository waiting, earlier Job done":   {"abc abc 1|12.0.0|r2|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,\n", false},
-		"current chart, Job still running":       {"abc abc 1|12.0.0|r|velero|SHA256=H |12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,\n", false},
-		"current chart, old Job being replaced":  {"abc abc 1|12.0.0|r|velero|SHA256=H 2026-11-01T12:00:00Z1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,\n", false},
-		"current chart, Job failed":              {"abc abc 1|12.0.0|r|velero|SHA256=H 0|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,\n", false},
-		"values changed since the Job ran":       {"abc abc 1|12.0.0|r|velero|SHA256=NEW 1|12.0.0|r|velero|SHA256=OLD [\"install\"] |HelmChartValuesContent,\n", false},
-		"Job ran with a removed override":        {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\",\"--set\",\"a=b\"] |HelmChartValuesContent,\n", false},
-		"values from the older Secret layout":    {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |values-01_HelmChart.yaml,\n", true},
-		"removed structured values still stored": {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValues,HelmChartValuesContent,\n", false},
-		"removed HelmChartConfig still stored":   {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartConfigValuesContent,HelmChartValuesContent,\n", false},
-		"removed chart content still stored":     {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] velero.tgz.base64,|HelmChartValuesContent,\n", false},
+		"current chart, Job succeeded":           {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", true},
+		"values waiting, earlier Job done":       {"new old 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"version waiting, earlier Job done":      {"abc abc 1|12.1.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"repository waiting, earlier Job done":   {"abc abc 1|12.0.0|r2|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"current chart, Job still running":       {"abc abc 1|12.0.0|r|velero|SHA256=H |12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"current chart, old Job being replaced":  {"abc abc 1|12.0.0|r|velero|SHA256=H 2026-11-01T12:00:00Z1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"current chart, Job failed":              {"abc abc 1|12.0.0|r|velero|SHA256=H 0|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"values changed since the Job ran":       {"abc abc 1|12.0.0|r|velero|SHA256=NEW 1|12.0.0|r|velero|SHA256=OLD [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"Job ran with a removed override":        {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\",\"--set\",\"a=b\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"values from the older Secret layout":    {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |values-01_HelmChart.yaml, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", true},
+		"removed structured values still stored": {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValues,HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"removed HelmChartConfig still stored":   {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartConfigValuesContent,HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
+		"removed chart content still stored":     {"abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z velero.tgz.base64,|HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
 		"no install Job":                         {"abc abc 1|12.0.0|r|velero|SHA256=H none |HelmChartValuesContent,\n", false},
-		"no chart values Secret yet":             {"abc e3b0 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,\n", false},
+		"no chart values Secret yet":             {"abc e3b0 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1\n", false},
 		"nothing printed":                        {"", false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			applied, err := veleroChartApplied(chartCheckRunner{out: tc.out})
+			require.NoError(t, err)
+			assert.Equal(t, tc.applied, applied)
+		})
+	}
+}
+
+// Since v0.17.4, helm-controller includes the Job's pod template in the
+// hash, so the release label links the deployment to the Job.
+func TestVeleroChartAppliedWithAControllerThatLabelsTheRelease(t *testing.T) {
+	const written, created = "2026-12-01T10:00:00Z", "2026-12-01T10:00:05Z"
+	line := func(got, jobHash, created, written, release string) string {
+		return fmt.Sprintf("abc abc 1|12.0.0|r|velero|SHA256=STORED %s|12.0.0|r|velero|SHA256=TEMPLATE [\"install\"] %s|%s |HelmChartValuesContent, %s|%s v1.36.8+k3s1\n",
+			got, jobHash, created, written, release)
+	}
+	earlier := func(server string) string {
+		return `abc abc 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H ["install"] |` + created + ` |HelmChartValuesContent, ` + written + `|deployed| ` + server
+	}
+	cases := map[string]struct {
+		out     string
+		applied bool
+	}{
+		"release deployed by this Job":             {line("1", "NEW", created, written, "deployed|NEW"), true},
+		"values and Job written in one second":     {line("1", "NEW", written, written, "deployed|NEW"), true},
+		"values written after the Job was created": {line("1", "NEW", written, created, "deployed|NEW"), false},
+		"release from an earlier Job":              {line("1", "NEW", created, written, "deployed|OLD"), false},
+		"release from an older controller":         {line("1", "NEW", created, written, "deployed|"), false},
+		"release still upgrading":                  {line("1", "NEW", created, written, "pending-upgrade|NEW"), false},
+		"no release":                               {line("1", "NEW", created, written, ""), false},
+		"write time unknown":                       {line("1", "NEW", created, "", "deployed|NEW"), false},
+		"Job waiting to be replaced":               {line("true1", "NEW", created, written, "deployed|NEW"), false},
+		"Job still running":                        {line("", "NEW", created, written, "deployed|NEW"), false},
+		"older Job on a server that never labels":  {earlier("v1.36.2+k3s1"), true},
+		"older Job after the k3s update":           {earlier("v1.36.3+k3s1"), false},
+		"older Job on an unknown k3s version":      {earlier("unknown"), false},
+		"older controller with other values":       {line("1", "", created, written, "deployed|"), false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -891,6 +931,8 @@ func TestVeleroChartCheckReadsEachChartObjectOnce(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(veleroChartCheck, "get secret chart-values-velero"),
 		"the values, their keys and the Job's config hash must come from one revision of the Secret")
 	assert.Equal(t, 1, strings.Count(veleroChartCheck, "get configmap chart-content-velero"))
+	assert.Equal(t, 1, strings.Count(veleroChartCheck, "get job helm-install-velero"),
+		"the Job's status, hash and creation time must describe one Job")
 }
 
 func TestInstallVeleroNamesAChartInputKipDoesNotManage(t *testing.T) {

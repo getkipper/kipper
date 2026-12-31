@@ -56,6 +56,7 @@ type k3sServer struct {
 	staleReads int
 	stuck      bool
 	restarted  bool
+	resetOpen  bool
 	commands   []string
 }
 
@@ -82,6 +83,11 @@ func (s *k3sServer) Run(command string) (string, error) {
 			fmt.Fprintf(&b, "%s\t%s\t%s\n", name, v.version, readyText(v.ready))
 		}
 		return b.String(), nil
+	case strings.Contains(command, "get deploy velero"):
+		if s.resetOpen {
+			return veleroStoppedByReset + "|0", nil
+		}
+		return "|1", nil
 	case strings.Contains(command, "kubectl -n kube-system patch"):
 		return "deployment.apps/coredns patched\n", nil
 	}
@@ -180,10 +186,10 @@ func TestUpgradeServerK3sRefusesBeforeChangingAnything(t *testing.T) {
 	})
 	t.Run("a newer binary under an older running server", func(t *testing.T) {
 		s := serverOn("v1.35.4+k3s1")
-		s.installed = "v1.36.3+k3s1"
+		s.installed = "v1.36.9+k3s1"
 		err := upgradeServerK3s(io.Discard, s, s.records, "kip upgrade --k3s", time.Second, time.Millisecond)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "v1.36.3+k3s1")
+		assert.Contains(t, err.Error(), "v1.36.9+k3s1")
 		assert.Zero(t, s.ran("get.k3s.io"), "the install script would downgrade the binary")
 	})
 	t.Run("a newer worker while the server is already on the pin", func(t *testing.T) {
@@ -194,7 +200,7 @@ func TestUpgradeServerK3sRefusesBeforeChangingAnything(t *testing.T) {
 		)
 		s.workers = map[string]nodeVersion{
 			"worker-1": {version: "v1.35.4+k3s1", ready: true},
-			"worker-2": {version: "v1.36.3+k3s1", ready: true},
+			"worker-2": {version: "v1.36.9+k3s1", ready: true},
 		}
 
 		err := upgradeServerK3s(io.Discard, s, s.records, "kip upgrade --k3s", time.Second, time.Millisecond)
@@ -254,7 +260,7 @@ func TestPlanK3sUpgradeRefusesWorkersItCannotMove(t *testing.T) {
 	assert.Contains(t, err.Error(), "worker-1")
 
 	_, err = PlanK3sUpgrade(skewRecords(workerRecord("worker-1", "203.0.113.11", NodeStateReady)),
-		map[string]string{"server-1": k3sVersion, "worker-1": "v1.36.3+k3s1"}, "", "kip upgrade --k3s")
+		map[string]string{"server-1": k3sVersion, "worker-1": "v1.36.9+k3s1"}, "", "kip upgrade --k3s")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "newer")
 }
@@ -323,4 +329,53 @@ func TestUnrecordedIdentitiesFollowsTheUpgradeRules(t *testing.T) {
 	got, err = UnrecordedIdentities([]NodeIdentity{{Name: "worker-1", MachineID: strings.Repeat("f", 32)}}, records)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"worker-1"}, got, "a matching name on another machine is not the recorded worker")
+}
+
+// A new Helm controller bundled with k3s can reapply every chart and
+// restart Velero while the reset is emptying the bucket.
+func TestUpgradeServerK3sWaitsForAnUnfinishedRepositoryKeyReset(t *testing.T) {
+	s := serverOn("v1.36.2+k3s1")
+	s.resetOpen = true
+
+	err := upgradeServerK3s(io.Discard, s, s.records, "kip upgrade --k3s", time.Second, time.Millisecond)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "kip backup repository-key reset")
+	assert.Contains(t, err.Error(), "v1.36.2+k3s1")
+	assert.Zero(t, s.ran("get.k3s.io"))
+}
+
+func TestUpgradeServerK3sIgnoresAResetWhenTheServerStaysAsItIs(t *testing.T) {
+	s := serverOn(k3sVersion)
+	s.resetOpen = true
+
+	require.NoError(t, upgradeServerK3s(io.Discard, s, s.records, "kip upgrade --k3s", time.Second, time.Millisecond))
+}
+
+func TestUpgradeServerK3sHoldsTheNodeLease(t *testing.T) {
+	busy := &leaseHost{answer: leaseHeld + " kip backup repository-key reset"}
+	err := UpgradeServerK3s(io.Discard, busy, nil, "kip upgrade --k3s")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "kip backup repository-key reset")
+	assert.Contains(t, err.Error(), "k3s was not changed")
+	assert.Empty(t, busy.commands)
+
+	free := &leaseHost{answer: grantedLease}
+	// An empty version response forces an early error to exercise lease cleanup.
+	require.Error(t, UpgradeServerK3s(io.Discard, free, nil, "kip upgrade --k3s"))
+	require.NotEmpty(t, free.commands)
+	assert.Contains(t, free.commands[0], "kipper-node-lifecycle.owner")
+	assert.True(t, free.released.Load())
+}
+
+func TestInstallK3sOnAnExistingClusterHoldsTheNodeLease(t *testing.T) {
+	busy := &leaseHost{answer: leaseHeld + " kip backup repository-key reset"}
+	err := installK3sStep(busy, "203.0.113.10", nil, true, false, StorageLonghorn)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "k3s was not changed")
+	assert.Empty(t, busy.commands)
+
+	fresh := &leaseHost{answer: leaseHeld + " nothing should ask"}
+	_ = installK3sStep(fresh, "203.0.113.10", nil, false, false, StorageLonghorn)
+	require.NotEmpty(t, fresh.commands, "a new server has no reset to wait for")
 }

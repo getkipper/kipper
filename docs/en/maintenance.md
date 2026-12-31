@@ -283,6 +283,24 @@ release keeps running, and one whose binary was replaced by an interrupted attem
 restarted. The workers then follow as described below, and a failed step names the
 command to run again.
 
+If your Ubuntu 26.04 nodes ran a version of k3s earlier than 1.36.8, reboot
+them one at a time after the upgrade. Reboot the server first with `kip node reboot`, then
+each worker with `kip node reboot <worker>`. Some newer Ubuntu kernels block
+signals inside containers, which can prevent Postgres, MySQL, and MongoDB from
+starting. The new AppArmor rules in k3s 1.36.8 allow these signals and take
+effect at the next boot.
+
+Unless backups are disabled or backup storage is read-only, `kip node reboot`
+takes a backup first. If the backup fails, kip cancels the reboot. This can
+happen when a database hangs. Run `kip backup list` and wait until no backup
+is running. If the latest completed backup is recent enough for you, run
+`kip node reboot --skip-backup` for the server or
+`kip node reboot <worker> --skip-backup` for a worker.
+
+While an unfinished [repository key reset](/en/installation#backup-repository-key)
+keeps Velero stopped, kip refuses to change the server's k3s version. The new
+release could reapply the Velero chart and restart Velero during the reset.
+
 Before applying the CRDs and console, kip waits up to two minutes for the API to
 accept kip's credentials again. An API server that authenticates operators through
 Dex can reject their tokens for a few seconds after a restart while it reconnects

@@ -701,7 +701,7 @@ func Run(opts Options) (*Result, error) {
 		}})
 	}
 	k3sStep := installStep{"Installing k3s", func() error {
-		return InstallK3s(client, opts.Host, opts.DNSResolvers, k3sPreexisting, changeNetwork, storageMode)
+		return installK3sStep(client, opts.Host, opts.DNSResolvers, k3sPreexisting, changeNetwork, storageMode)
 	}}
 	var firewallStep *installStep
 	if configureFirewall {

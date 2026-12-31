@@ -109,12 +109,15 @@ func PlanK3sUpgrade(records []NodeRecord, kubelets map[string]string, fallback, 
 	return plan, nil
 }
 
-// CheckK3sUpgrade reads the server's installed k3s and every Node's version
-// over SSH and plans the move onto the pinned release without changing
-// anything. It uses the sole Node's version as the fallback when there is one
-// Node, or the installed binary's version otherwise. Planning errors and recovery
-// instructions follow PlanK3sUpgrade. A binary newer than the pin is refused
-// even when the running server is older, to prevent downgrading the binary.
+// CheckK3sUpgrade reads the installed k3s version and each Node's version
+// over SSH and calls [PlanK3sUpgrade] without changing the cluster. With no
+// server record, it uses the sole Node's version if there is exactly one Node.
+// Otherwise, the fallback is the installed binary's version.
+//
+// It returns planning errors and recovery instructions from [PlanK3sUpgrade].
+// It requires an installed binary and rejects versions newer than the pin
+// to prevent a downgrade even if the running server is older. It also rejects
+// server version changes while a repository key reset keeps Velero stopped.
 func CheckK3sUpgrade(client CommandRunner, records []NodeRecord, rerun string) (K3sUpgradePlan, error) {
 	binary, err := installedK3sVersion(client)
 	if err != nil {
@@ -142,21 +145,35 @@ func CheckK3sUpgrade(client CommandRunner, records []NodeRecord, rerun string) (
 			fallback = v.version
 		}
 	}
-	return PlanK3sUpgrade(records, kubelets, fallback, rerun)
+	plan, err := PlanK3sUpgrade(records, kubelets, fallback, rerun)
+	if err != nil {
+		return K3sUpgradePlan{}, err
+	}
+	if plan.MoveServer {
+		if err := refuseK3sMoveDuringReset(client, plan.Server, k3sVersion, rerun); err != nil {
+			return K3sUpgradePlan{}, err
+		}
+	}
+	return plan, nil
 }
 
-// UpgradeServerK3s checks the cluster's upgrade plan before changing the server.
-// It requires a server record. If the server's Node reports an older release,
-// it runs the pinned install script with a forced restart so a binary replaced
-// by an interrupted attempt takes effect. It preserves the k3s configuration.
+// UpgradeServerK3s checks the upgrade plan and updates the server under the
+// node lifecycle lease to prevent a concurrent repository key reset. It returns
+// an error if it cannot acquire the lease or the server record is missing.
+// If the server's Node reports an older release, it runs the pinned install
+// script and forces a restart so a binary replaced by an interrupted upgrade
+// takes effect. It preserves the k3s configuration.
 // Restarting k3s pauses the Kubernetes API while running pods keep serving.
 //
-// Every call waits up to five minutes for the Node to report the pinned release
-// and Ready, then restores addon placement that k3s resets on restart. Placement
-// failures are warnings written to out. Other failures return an error, with
-// rerun included in install and readiness recovery instructions.
+// Even if the version already matches, it waits up to five minutes for the
+// Node to report the pinned release and Ready, then restores add-on placement
+// because k3s resets it on restart. It writes placement failures to out as
+// warnings and returns other failures as errors. Recovery instructions for
+// installation and readiness failures include rerun.
 func UpgradeServerK3s(out io.Writer, client CommandRunner, records []NodeRecord, rerun string) error {
-	return upgradeServerK3s(out, client, records, rerun, defaultJoinTimeouts.ready, defaultJoinTimeouts.interval)
+	return WithNodeLease(client, rerun, "k3s", func(c CommandRunner) error {
+		return upgradeServerK3s(out, c, records, rerun, defaultJoinTimeouts.ready, defaultJoinTimeouts.interval)
+	})
 }
 
 func upgradeServerK3s(out io.Writer, client CommandRunner, records []NodeRecord, rerun string, timeout, interval time.Duration) error {

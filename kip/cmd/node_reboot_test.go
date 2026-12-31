@@ -483,8 +483,8 @@ func TestRebootWarnsAtOnceWhenTheNewKernelBlocksContainerSignals(t *testing.T) {
 
 	assert.Contains(t, out.String(), "  ✔  Every node and component is ready\n"+
 		"  ⚠  Kernel 7.0.0-42-generic blocks signals inside containers (460 AppArmor denials since boot).\n"+
-		"     Container programs can hang, and Postgres services may never start.\n"+
-		"     Pin a kernel that worked before with 'kip node kernel pin <version>', then run 'kip node reboot'.\n"+
+		"     Programs in containers can hang, and Postgres, MySQL, and MongoDB services may never start.\n"+
+		"     Run 'kip upgrade --k3s', then 'kip node reboot'. If signals are still blocked inside containers, pin a kernel that worked before with 'kip node kernel pin <version>' and reboot again.\n"+
 		"     Installed: 7.0.0-38-generic, 7.0.0-42-generic\n")
 }
 
@@ -569,7 +569,7 @@ func TestRebootNamesUnreadyServicesAndTheKernelWhenAppsStayDown(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "apps have not become ready again within 20m0s after the reboot: shop/web. Check them with 'kip app list'.")
 	assert.Contains(t, err.Error(), ". Services not ready: shop/db.")
-	assert.Contains(t, err.Error(), "Kernel 7.0.0-42-generic blocks signals inside containers. Pin a kernel that worked before with 'kip node kernel pin <version>', then run 'kip node reboot'")
+	assert.Contains(t, err.Error(), "Kernel 7.0.0-42-generic blocks signals inside containers. Run 'kip upgrade --k3s', then 'kip node reboot'. If signals are still blocked inside containers, pin a kernel that worked before with 'kip node kernel pin <version>' and reboot again")
 }
 
 // Following the hint after a worker reboot must change that worker, not the server.
@@ -583,8 +583,8 @@ func TestRebootHintsTargetTheWorkerThatWasRebooted(t *testing.T) {
 
 	require.NoError(t, r.run("worker-1", true, true))
 
-	assert.Contains(t, out.String(), "'kip node kernel pin <version> --host 203.0.113.11', then run 'kip node reboot 203.0.113.11'")
-	assert.Contains(t, r.likelyCause("7.0.0-42-generic"), "'kip node kernel pin <version> --host 203.0.113.11'")
+	assert.Contains(t, out.String(), "Run 'kip upgrade --k3s', then 'kip node reboot 203.0.113.11'. If signals are still blocked inside containers, pin a kernel that worked before with 'kip node kernel pin <version> --host 203.0.113.11' and reboot again")
+	assert.Contains(t, r.likelyCause("7.0.0-42-generic"), "Run 'kip upgrade --k3s', then 'kip node reboot 203.0.113.11'. If signals are still blocked inside containers, pin a kernel that worked before with 'kip node kernel pin <version> --host 203.0.113.11' and reboot again")
 }
 
 func TestShowKernelHintsTargetTheNodeShown(t *testing.T) {
@@ -593,11 +593,11 @@ func TestShowKernelHintsTargetTheNodeShown(t *testing.T) {
 
 	require.NoError(t, showKernel(&out, "worker-1 (203.0.113.11)", nodeTarget(&config.Cluster{Host: "203.0.113.10"}, "203.0.113.11"), host))
 
-	assert.Contains(t, out.String(), "'kip node kernel pin <version> --host 203.0.113.11', then run 'kip node reboot 203.0.113.11'")
+	assert.Contains(t, out.String(), "Run 'kip upgrade --k3s', then 'kip node reboot 203.0.113.11'. If signals are still blocked inside containers, pin a kernel that worked before with 'kip node kernel pin <version> --host 203.0.113.11' and reboot again")
 
 	out.Reset()
 	require.NoError(t, showKernel(&out, "server-1 (203.0.113.10)", nodeTarget(&config.Cluster{Host: "203.0.113.10"}, "203.0.113.10"), host))
-	assert.Contains(t, out.String(), "'kip node kernel pin <version>', then run 'kip node reboot'.")
+	assert.Contains(t, out.String(), "Run 'kip upgrade --k3s', then 'kip node reboot'. If signals are still blocked inside containers, pin a kernel that worked before with 'kip node kernel pin <version>' and reboot again.")
 }
 
 func TestServicesNotReady(t *testing.T) {

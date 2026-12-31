@@ -89,7 +89,7 @@ func (h *fakeMoveHost) RunStdin(cmd string, in io.Reader) (string, error) {
 	case strings.Contains(cmd, "helmchartconfig velero"):
 		return `{"chart":"velero","repo":"r","version":"12.0.0","targetNamespace":"velero","createNamespace":true,"valuesContent":"x"}` + "\n", nil
 	case strings.Contains(cmd, "chart-values-velero"):
-		return "values values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |HelmChartValuesContent,", nil
+		return "values values 1|12.0.0|r|velero|SHA256=H 1|12.0.0|r|velero|SHA256=H [\"install\"] |2026-12-01T10:00:05Z |HelmChartValuesContent, 2026-12-01T10:00:00Z|deployed| v1.36.2+k3s1", nil
 	case strings.Contains(cmd, "get configmap "+StorageRecordConfigMap):
 		if len(h.record) == 0 {
 			return "", nil
