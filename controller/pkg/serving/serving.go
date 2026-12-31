@@ -191,7 +191,14 @@ func (s Spec) resolve() resolved {
 	return r
 }
 
-// Render builds the serving objects for the Spec.
+// Render builds the console, console API, and Dex Ingresses in that order,
+// along with the console API environment and admin email. Apply
+// PlatformMiddlewares in each Ingress namespace.
+//
+// Fresh installs use admin@<domain> for both Dex and kipper-users. If c
+// provides an existing Dex configuration, Render merges it and uses the
+// resulting admin email. A merge error returns an empty Objects value and the
+// error.
 func Render(s Spec, c Carry) (Objects, error) {
 	r := s.resolve()
 	objs := Objects{

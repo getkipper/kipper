@@ -345,8 +345,8 @@ var redirectFromHostPattern = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z
 // only routes registered subdomains), platform-reserved hosts, and hosts owned
 // by another live project or used by a sibling workload return as refusals so
 // the caller can degrade the route while serving the accepted hosts.
-// Like primary host claims, alias claims remain with the project after alias
-// removal deletes the Ingress rule and middleware.
+// The project keeps alias claims just like primary host claims, even after the
+// controller removes the alias rules and cleans up unused middleware.
 func resolveRedirectFromHosts(ctx context.Context, reader client.Reader, writer client.Client, app *kipperv1.App, clusterDomain, canonicalHost string, redirectFrom []string) (accepted []string, refused []redirectFromRefusal, err error) {
 	if len(redirectFrom) == 0 {
 		return nil, nil, nil
@@ -398,12 +398,11 @@ func resolveRedirectFromHosts(ctx context.Context, reader client.Reader, writer 
 	return accepted, refused, nil
 }
 
-// namespaceServedHosts collects canonical hosts from sibling Apps' routes and
-// redirect aliases, plus Ingress rules outside app's own route and guard Ingresses.
-// Namespace-level claims allow path-based host sharing within a project, but
-// redirects answer every path, so aliases must avoid hosts that siblings serve.
-// Both sides of a mutual alias conflict are refused consistently across
-// reconciles, and the route condition explains the conflict.
+// namespaceServedHosts collects sibling apps' canonical hosts and aliases plus
+// hosts from Ingresses other than this app's main, redirect, and guard
+// Ingresses. Apps in a project can share a host by path, but redirects cover
+// every path. Checking sibling declarations on each pass consistently rejects
+// both sides of a mutual alias conflict so the route condition can explain it.
 func namespaceServedHosts(ctx context.Context, reader client.Reader, app *kipperv1.App, clusterDomain string) (map[string]bool, error) {
 	namespace := app.Namespace
 	served := map[string]bool{}
@@ -435,8 +434,8 @@ func namespaceServedHosts(ctx context.Context, reader client.Reader, app *kipper
 		return nil, fmt.Errorf("listing ingresses in %s: %w", namespace, err)
 	}
 	for i := range ingresses.Items {
-		// During a host change, the app's route and guard Ingresses may still
-		// serve its previous host, which must remain eligible as an alias.
+		// The app's own Ingresses may still serve its previous host, which must
+		// remain eligible as an alias during a host change.
 		if isAppRouteIngress(&ingresses.Items[i], app) {
 			continue
 		}
@@ -449,12 +448,12 @@ func namespaceServedHosts(ctx context.Context, reader client.Reader, app *kipper
 	return served, nil
 }
 
-// isAppRouteIngress identifies app's route or either guard Ingress by name and
+// isAppRouteIngress identifies app's route, redirect or guard Ingresses by name and
 // ownership. Ownership uses a controller reference, or Kipper labels when no
 // controller is set. The name check excludes unrelated Ingresses with matching labels.
 func isAppRouteIngress(ing *networkingv1.Ingress, app *kipperv1.App) bool {
 	switch ing.Name {
-	case app.Name, InternalPathsIngressName(app.Name), PublicPathsIngressName(app.Name):
+	case app.Name, RedirectHostsIngressName(app.Name), InternalPathsIngressName(app.Name), PublicPathsIngressName(app.Name):
 		return ownedByWorkload(ing, appOwner(app))
 	}
 	return false
