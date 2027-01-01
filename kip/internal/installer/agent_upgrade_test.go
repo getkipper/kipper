@@ -214,7 +214,8 @@ func TestUpgradeAgentsBringsEachWorkerToTheServersVersion(t *testing.T) {
 		cmd := c.ran[host][0]
 		assert.Contains(t, cmd, "INSTALL_K3S_VERSION='v1.36.2+k3s1'")
 		assert.Contains(t, cmd, "INSTALL_K3S_EXEC=agent")
-		assert.Contains(t, cmd, "INSTALL_K3S_FORCE_RESTART=true", "a retry after the binary was written must still restart the agent")
+		assert.Contains(t, cmd, "INSTALL_K3S_SKIP_START=true", "The installer can remove Kubernetes network rules before restarting the service.")
+		assert.True(t, strings.HasSuffix(cmd, "&& systemctl restart k3s-agent"), "A retry must restart the agent even if the previous attempt replaced the binary.")
 		assert.Contains(t, cmd, "/etc/systemd/system/k3s-agent.service.env", "the agent keeps its server URL and token")
 		assert.NotContains(t, cmd, "drain")
 	}

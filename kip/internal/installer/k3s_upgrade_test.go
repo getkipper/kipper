@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -128,7 +131,8 @@ func TestUpgradeServerK3sRunsThePinnedInstallScript(t *testing.T) {
 		if strings.Contains(c, "get.k3s.io") {
 			assert.Contains(t, c, "INSTALL_K3S_VERSION='"+k3sVersion+"'")
 			assert.Contains(t, c, "INSTALL_K3S_EXEC='server'")
-			assert.Contains(t, c, "INSTALL_K3S_FORCE_RESTART=true", "a binary replaced by an interrupted attempt still has to restart")
+			assert.Contains(t, c, "INSTALL_K3S_SKIP_START=true", "The installer can remove Kubernetes network rules before restarting the service.")
+			assert.True(t, strings.HasSuffix(c, "&& systemctl restart k3s"), "The server must restart even if an interrupted upgrade replaced the binary.")
 		}
 	}
 	assert.Zero(t, s.ran("config.yaml"), "the upgrade leaves the k3s config as install wrote it")
@@ -174,7 +178,7 @@ func TestUpgradeServerK3sRestartsAServerWhoseBinaryMovedAlone(t *testing.T) {
 
 	require.NoError(t, upgradeServerK3s(io.Discard, s, s.records, "kip upgrade --k3s", time.Second, time.Millisecond))
 
-	assert.Equal(t, 1, s.ran("INSTALL_K3S_FORCE_RESTART=true"), "the Node still runs the old release, so the server restarts")
+	assert.Equal(t, 1, s.ran("&& systemctl restart k3s"), "The node still reports the old release, so kip must restart the server.")
 }
 
 func TestUpgradeServerK3sRefusesBeforeChangingAnything(t *testing.T) {
@@ -378,4 +382,73 @@ func TestInstallK3sOnAnExistingClusterHoldsTheNodeLease(t *testing.T) {
 	fresh := &leaseHost{answer: leaseHeld + " nothing should ask"}
 	_ = installK3sStep(fresh, "203.0.113.10", nil, false, false, StorageLonghorn)
 	require.NotEmpty(t, fresh.commands, "a new server has no reset to wait for")
+}
+
+// runServerInstallCommand runs the generated command with stubs for curl,
+// systemctl, k3s, and timeout. It returns the log shared by the stubs and
+// the install script, along with any shell error.
+func runServerInstallCommand(t *testing.T, curl string, restart bool) (string, error) {
+	t.Helper()
+	dir := t.TempDir()
+	record := filepath.Join(dir, "record")
+	for name, body := range map[string]string{
+		"curl":      curl,
+		"systemctl": `echo "systemctl $*" >> "$RECORD"`,
+		"k3s":       `echo "k3s $*" >> "$RECORD"; exit 1`,
+		"timeout":   `shift 3; exec "$@"`,
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755)) //nolint:gosec // the stubs must be executable
+	}
+	cmd := exec.Command("sh", "-c", serverInstallCommand(restart)) //nolint:gosec // the command under test
+	cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "RECORD="+record, "TMPDIR="+dir)
+	err := cmd.Run()
+	recorded, readErr := os.ReadFile(record) //nolint:gosec // a path in the test's own directory
+	if readErr != nil && !os.IsNotExist(readErr) {
+		t.Fatal(readErr)
+	}
+	return string(recorded), err
+}
+
+func TestServerInstallCommandRestartsOnlyAfterTheScriptSucceeded(t *testing.T) {
+	// The curl stub can use the last argument because the command ends with -o FILE.
+	download := func(script string) string {
+		return `for target; do :; done
+case "$*" in
+*/` + k3sVersion + `/k3s-images.txt*) printf '%s\n' docker.io/rancher/klipper-helm:v1 docker.io/rancher/klipper-lb:v2 docker.io/rancher/mirrored-coredns-coredns:3 docker.io/rancher/mirrored-metrics-server:4 docker.io/rancher/mirrored-pause:5 > "$target" ;;
+*) printf '%s\n' '` + script + `' > "$target" ;;
+esac`
+	}
+	pulls := "k3s crictl pull docker.io/rancher/klipper-lb:v2\nk3s crictl pull docker.io/rancher/mirrored-coredns-coredns:3\nk3s crictl pull docker.io/rancher/mirrored-pause:5\n"
+	script := `echo "script skip=$INSTALL_K3S_SKIP_START version=$INSTALL_K3S_VERSION" >> "$RECORD"`
+
+	recorded, err := runServerInstallCommand(t, download(script), true)
+	require.NoError(t, err)
+	assert.Equal(t, pulls+"script skip=true version="+k3sVersion+"\nsystemctl restart k3s\n", recorded,
+		"The images must be pulled before the restart, and a failed pull must not stop the upgrade.")
+
+	recorded, err = runServerInstallCommand(t, download(script), false)
+	require.NoError(t, err)
+	assert.Equal(t, "script skip= version="+k3sVersion+"\n", recorded, "A fresh install lets the script start k3s.")
+
+	// A timeout can leave a partial image list that kip must ignore.
+	recorded, err = runServerInstallCommand(t, `case "$*" in
+*k3s-images.txt*--max-time*|*--max-time*k3s-images.txt*) for target; do :; done; echo docker.io/rancher/klipper-lb:v2 > "$target"; exit 28 ;;
+esac
+`+download(script), true)
+	require.NoError(t, err, "The image list is optional and must not stop or stall the upgrade.")
+	assert.Equal(t, "script skip=true version="+k3sVersion+"\nsystemctl restart k3s\n", recorded)
+
+	recorded, err = runServerInstallCommand(t, `case "$*" in
+*k3s-images.txt*) `+download(script)+` ;;
+esac`, true)
+	require.Error(t, err, "An empty response is not an install script.")
+	assert.NotContains(t, recorded, "systemctl")
+
+	recorded, err = runServerInstallCommand(t, "exit 22", true)
+	require.Error(t, err, "The command must report a download failure.")
+	assert.Empty(t, recorded, "A failed download must leave the server running without a restart.")
+
+	recorded, err = runServerInstallCommand(t, download(script+"; exit 1"), true)
+	require.Error(t, err)
+	assert.NotContains(t, recorded, "systemctl")
 }
