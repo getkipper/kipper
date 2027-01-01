@@ -1173,6 +1173,14 @@ func (r *FunctionReconciler) reconcileEventScaledObject(ctx context.Context, fn 
 		return nil
 	}
 
+	// The service credentials specify the default database. Honor the source
+	// binding so KEDA counts rows in the same database the poller reads.
+	for _, b := range fn.Spec.ServiceBindings {
+		if b.Name == trigger.Config["source"] && bindingIsDerived(b, conn.Type, true) {
+			conn.Database = b.Database
+		}
+	}
+
 	triggers := buildKEDATriggers(fn, trigger, conn)
 	if len(triggers) == 0 {
 		return nil
@@ -1286,6 +1294,10 @@ func buildKEDATriggers(fn *kipperv1.Function, trigger *kipperv1.FunctionTrigger,
 		return []interface{}{map[string]interface{}{
 			"type": "mysql",
 			"metadata": map[string]interface{}{
+				"host":       conn.Host,
+				"port":       fmt.Sprintf("%d", conn.Port),
+				"username":   conn.Username,
+				"dbName":     conn.Database,
 				"query":      countQuery,
 				"queryValue": "1",
 			},
@@ -1323,11 +1335,9 @@ func buildKEDATriggers(fn *kipperv1.Function, trigger *kipperv1.FunctionTrigger,
 	return nil
 }
 
-// reconcileTriggerAuth creates the KEDA TriggerAuthentication that
-// references the bound Service's existing credentials Secret. No
-// duplicate Secret is created — KEDA reads the right key directly from
-// the service-managed Secret (postgres uses PASSWORD, mysql uses the
-// connection string).
+// reconcileTriggerAuth creates or updates the KEDA TriggerAuthentication
+// for PostgreSQL and MySQL triggers. It references the PASSWORD key in the
+// service's existing credentials Secret to avoid duplicating the Secret.
 func (r *FunctionReconciler) reconcileTriggerAuth(ctx context.Context, fn *kipperv1.Function, trigger *kipperv1.FunctionTrigger) error {
 	source := trigger.Config["source"]
 	if source == "" {
@@ -1336,16 +1346,7 @@ func (r *FunctionReconciler) reconcileTriggerAuth(ctx context.Context, fn *kippe
 
 	var secretRefs []interface{}
 	switch trigger.Type {
-	case "postgres":
-		secretRefs = []interface{}{map[string]interface{}{
-			"parameter": "password",
-			"name":      secretname.ServiceCredentials(source),
-			"key":       "PASSWORD",
-		}}
-	case "mysql":
-		// MySQL's KEDA scaler wants a single connectionString; we synth
-		// it into the credentials Secret if not present, falling back to
-		// the password parameter.
+	case "postgres", "mysql":
 		secretRefs = []interface{}{map[string]interface{}{
 			"parameter": "password",
 			"name":      secretname.ServiceCredentials(source),
