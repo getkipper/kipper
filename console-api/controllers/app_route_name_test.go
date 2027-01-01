@@ -205,6 +205,19 @@ func TestAppRouteName_NoNewRouteBeforeThisGenerationAdmitsIt(t *testing.T) {
 	assert.Equal(t, "RouteNamePending", routeReady(app).Reason)
 }
 
+func TestRefusedRouteNamesTheCurrentRefusalOnly(t *testing.T) {
+	app := namedRoutedApp("web", "shop", 8080)
+	app.Generation = 2
+	(&AppReconciler{}).refuseRouteName(app, reasonRouteNameTaken, routeNameIndistinguishable)
+	if got := RefusedRoute(app); got != routeNameIndistinguishable {
+		t.Errorf("RefusedRoute = %q, want the reason for the current spec", got)
+	}
+	app.Generation = 3
+	if got := RefusedRoute(app); got != "" {
+		t.Errorf("RefusedRoute = %q after a change, want nothing", got)
+	}
+}
+
 func TestRouteNameRetry(t *testing.T) {
 	cases := map[string]struct {
 		reason string

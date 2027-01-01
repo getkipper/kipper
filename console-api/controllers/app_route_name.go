@@ -25,6 +25,7 @@ const (
 	reasonRouteNamePlatform    = "RouteNameReservedForPlatform"
 	reasonRouteNameShared      = "RouteNameShared"
 	reasonRouteNamePending     = "RouteNamePending"
+	reasonHostUnavailable      = "HostUnavailable"
 	routeNameIndistinguishable = "This name conflicts with another app or service. Choose a different name to create the route."
 	routeNamePlatformReserved  = "This name is reserved for a Kipper component. Choose a different name to create the route."
 )
@@ -37,6 +38,20 @@ const (
 	// looks again.
 	routeNamePendingRetry = 5 * time.Second
 )
+
+// RefusedRoute returns the refusal message for the current app generation
+// if the app name or route host blocks publication. Otherwise it returns "".
+func RefusedRoute(app *kipperv1.App) string {
+	cond := apimeta.FindStatusCondition(app.Status.Conditions, kipperv1.ConditionRouteReady)
+	if cond == nil || cond.Status != metav1.ConditionFalse || cond.ObservedGeneration != app.Generation {
+		return ""
+	}
+	switch cond.Reason {
+	case reasonRouteNameTaken, reasonRouteNamePlatform, reasonHostUnavailable:
+		return cond.Message
+	}
+	return ""
+}
 
 // routeNameRetry returns how soon the app's route-name state should be looked
 // at again, or 0 when nothing is waiting.
@@ -253,5 +268,7 @@ func (r *AppReconciler) setRouteNameCondition(app *kipperv1.App, status metav1.C
 		Status:  status,
 		Reason:  reason,
 		Message: message,
+
+		ObservedGeneration: app.Generation,
 	})
 }

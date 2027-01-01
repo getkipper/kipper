@@ -330,6 +330,7 @@ func TestAppReconcile_RefusesWildcardHost(t *testing.T) {
 			require.Len(t, ingresses.Items, 3, "the exact host is served with both guards")
 
 			app.Spec.Route.Host = host
+			app.Generation = 2
 			require.NoError(t, r.reconcileIngress(ctx, app))
 
 			require.NoError(t, c.List(ctx, &ingresses, crclient.InNamespace("project-a")))
@@ -339,6 +340,7 @@ func TestAppReconcile_RefusesWildcardHost(t *testing.T) {
 			assert.Equal(t, metav1.ConditionFalse, cond.Status)
 			assert.Equal(t, "HostUnavailable", cond.Reason)
 			assert.Contains(t, cond.Message, "wildcard")
+			assert.Equal(t, cond.Message, RefusedRoute(app), "the refusal belongs to the current spec")
 			var claims corev1.ConfigMapList
 			require.NoError(t, c.List(ctx, &claims))
 			for _, claim := range claims.Items {

@@ -18,6 +18,8 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 )
 
 // testIngressNamespace is the namespace every test in this package uses
@@ -216,4 +218,52 @@ func TestRouteHealth_SharedHostReportsPerApp(t *testing.T) {
 	apiHealth := routeHealth(context.Background(), client, testIngressNamespace, "api", host)
 	assert.False(t, apiHealth.IngressReady)
 	assert.False(t, apiHealth.TLSReady)
+}
+
+func TestRouteHealth_GatewayServesHTTPSForKipperRunHosts(t *testing.T) {
+	// The gateway supplies the certificate for kipper.run subdomains, so
+	// their TLS entries can omit the Secret.
+	for host, ready := range map[string]bool{"web--demo.kipper.run": true, "app.example.com": false, "kipper.run.example.com": false} {
+		ing := newTestIngress("web", host, "")
+		ing.Spec.TLS = []networkingv1.IngressTLS{{Hosts: []string{host}}}
+
+		got := routeHealth(context.Background(), fake.NewSimpleClientset(ing), testIngressNamespace, "web", host)
+
+		assert.True(t, got.IngressReady, host)
+		assert.Equal(t, ready, got.TLSReady, host)
+	}
+
+	plain := routeHealth(context.Background(), fake.NewSimpleClientset(newTestIngress("web", "web--demo.kipper.run", "")), testIngressNamespace, "web", "web--demo.kipper.run")
+	assert.False(t, plain.TLSReady, "An Ingress without a TLS entry does not serve HTTPS.")
+}
+
+func TestUnpublishedHealthNamesARefusedRoute(t *testing.T) {
+	app := &kipperv1.App{
+		ObjectMeta: metav1.ObjectMeta{Name: "console", Namespace: testIngressNamespace, Generation: 2},
+		Spec:       kipperv1.AppSpec{Route: &kipperv1.AppRoute{}},
+		Status: kipperv1.AppStatus{Conditions: []metav1.Condition{{
+			Type: kipperv1.ConditionRouteReady, Status: metav1.ConditionFalse, Reason: "RouteNameReservedForPlatform", Message: "This name is reserved.",
+			ObservedGeneration: 2,
+		}}},
+	}
+
+	got, ok := unpublishedHealth(context.Background(), fake.NewSimpleClientset(), app)
+	require.True(t, ok)
+	assert.Equal(t, RouteHealth{Unpublished: true, Message: "This name is reserved."}, got)
+
+	_, ok = unpublishedHealth(context.Background(), fake.NewSimpleClientset(newTestIngress("console", "console.example.com", "")), app)
+	assert.False(t, ok, "A route that still has an Ingress reports its live health.")
+
+	app.Status.Conditions[0].Reason = "HostUnavailable"
+	_, ok = unpublishedHealth(context.Background(), fake.NewSimpleClientset(), app)
+	assert.True(t, ok, "A host reserved for a platform service is refused as well.")
+
+	app.Generation = 3
+	_, ok = unpublishedHealth(context.Background(), fake.NewSimpleClientset(), app)
+	assert.False(t, ok, "A refusal from before the last change may no longer hold.")
+	app.Generation = 2
+
+	app.Status.Conditions[0].Reason = "NoAuthPathsPending"
+	_, ok = unpublishedHealth(context.Background(), fake.NewSimpleClientset(), app)
+	assert.False(t, ok, "Other reasons do not mean that the route is refused.")
 }

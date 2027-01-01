@@ -44,9 +44,10 @@ func (v routeView) published() bool {
 	return host != "" && slices.Contains(v.ingressHosts, host)
 }
 
-// ChildrenAdopted ties the outcome to the current spec: a failed pass reports
-// its failure; a successful pass lets us interpret RouteReady, which has no
-// observedGeneration. Publication also requires a matching owned Ingress.
+// routeOutcome waits for ChildrenAdopted to reflect the current generation
+// because RouteReady can omit observedGeneration. It reports reconciliation
+// failures first. After success, it checks RouteReady and requires a matching
+// Ingress owned by the app before reporting publication.
 func routeOutcome(v routeView) (line string, done bool) {
 	adopted := condition(v.app, "ChildrenAdopted")
 	if adopted == nil || !observedCurrent(v.app, adopted) {
