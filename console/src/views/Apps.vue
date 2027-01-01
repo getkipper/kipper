@@ -416,7 +416,7 @@ function openApp(appName: string, namespace?: string) {
     </div>
 
     <!-- Empty state -->
-    <div v-else class="rounded-xl border border-dashed border-slate-300 py-16 text-center dark:border-slate-700">
+    <div v-else-if="!apps.error" class="rounded-xl border border-dashed border-slate-300 py-16 text-center dark:border-slate-700">
       <Rocket class="mx-auto mb-3 h-10 w-10 text-slate-400 dark:text-slate-500" :stroke-width="1.5" />
       <p class="text-sm font-medium text-slate-900 dark:text-slate-50">No apps deployed</p>
       <p v-if="isAllProjects" class="mt-1 text-sm text-slate-500 dark:text-slate-400">Select a project to deploy your first app</p>

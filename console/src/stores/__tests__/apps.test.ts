@@ -2,8 +2,10 @@ import { setActivePinia, createPinia } from 'pinia'
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { useAppsStore } from '../apps'
 import * as api from '@/api/apps'
+import * as projectsApi from '@/api/projects'
 
 vi.mock('@/api/apps')
+vi.mock('@/api/projects')
 
 describe('apps store', () => {
   beforeEach(() => {
@@ -95,5 +97,28 @@ describe('apps store', () => {
 
     expect(store.apps).toHaveLength(1)
     expect(store.apps[0].name).toBe('worker')
+  })
+
+  it('loads the projects first when a page opens with all projects selected', async () => {
+    vi.mocked(projectsApi.fetchProjects).mockResolvedValue([
+      { name: 'shop', environments: [{ name: 'default', namespace: 'shop' }] } as projectsApi.Project,
+    ])
+    vi.mocked(api.fetchApps).mockResolvedValue([{ name: 'web', status: 'running' as const, image: 'img', replicas: 1, ready: 1 }])
+
+    const store = useAppsStore()
+    await store.loadAllApps()
+
+    expect(store.apps.map(a => a.name)).toEqual(['web'])
+    expect(api.fetchApps).toHaveBeenCalledWith('shop')
+  })
+
+  it('reports an error instead of an empty list when the projects cannot be loaded', async () => {
+    vi.mocked(projectsApi.fetchProjects).mockRejectedValue(new Error('gateway timeout'))
+
+    const store = useAppsStore()
+    await store.loadAllApps()
+
+    expect(store.error).toBe('gateway timeout')
+    expect(store.loading).toBe(false)
   })
 })
