@@ -568,9 +568,7 @@ func noteSecrets(ctx context.Context, dynClient dynamic.Interface, namespace str
 }
 
 func exportFunctions(ctx context.Context, dynClient dynamic.Interface, namespace string, m *Manifest) error {
-	list, err := dynClient.Resource(FunctionGVR).Namespace(namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: "app.kubernetes.io/managed-by=kipper",
-	})
+	list, err := dynClient.Resource(FunctionGVR).Namespace(namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return fmt.Errorf("listing functions: %w", err)
 	}
@@ -580,7 +578,10 @@ func exportFunctions(ctx context.Context, dynClient dynamic.Interface, namespace
 	}
 
 	for _, item := range list.Items {
-		spec := item.Object["spec"].(map[string]interface{})
+		spec, ok := item.Object["spec"].(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("function %q has no spec", item.GetName())
+		}
 		fn := FuncSpec{}
 		if v, ok := spec["image"].(string); ok {
 			fn.Image = v
