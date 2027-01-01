@@ -5,8 +5,11 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
+	networkingv1 "k8s.io/api/networking/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -24,12 +27,19 @@ type RouteHealth struct {
 	Unpublished  bool   `json:"unpublished,omitempty"`
 }
 
-// unpublishedHealth requires a closed route with no usable public paths and
-// confirmation that all Ingresses serving the app are gone. Otherwise callers
-// use live health because an Ingress may still serve traffic.
+// unpublishedHealth handles refused routes and closed routes with no usable
+// public paths. It returns true only after confirming that all three route
+// Ingresses are absent. Otherwise callers check live health because an Ingress
+// may still serve traffic.
 func unpublishedHealth(ctx context.Context, kubeClient kubernetes.Interface, app *kipperv1.App) (RouteHealth, bool) {
 	route := app.Spec.Route
-	if route == nil || !route.Closed || len(controllers.ClosedRoutePaths(route)) > 0 || kubeClient == nil {
+	if route == nil || kubeClient == nil {
+		return RouteHealth{}, false
+	}
+	h := closedRouteHealth()
+	if refusal := controllers.RefusedRoute(app); refusal != "" {
+		h.Message = refusal
+	} else if !route.Closed || len(controllers.ClosedRoutePaths(route)) > 0 {
 		return RouteHealth{}, false
 	}
 	for _, name := range []string{app.Name, controllers.PublicPathsIngressName(app.Name), controllers.NoAuthPathsIngressName(app.Name)} {
@@ -38,7 +48,6 @@ func unpublishedHealth(ctx context.Context, kubeClient kubernetes.Interface, app
 			return RouteHealth{}, false
 		}
 	}
-	h := closedRouteHealth()
 	h.Stopped = app.Spec.Stopped != nil
 	return h, true
 }
@@ -76,11 +85,9 @@ func routeHealth(ctx context.Context, kubeClient kubernetes.Interface, namespace
 		return RouteHealth{Message: "Unable to read Ingress."}
 	}
 
-	// When the route's host changes, the existing Ingress (which is named
-	// after the app and so still found above) keeps the old host until
-	// the controller reconciles. Treat it as not-yet-ready for the new
-	// host, otherwise we'd report TLS pending or HTTP-only for a host
-	// that the Ingress isn't actually serving.
+	// The Ingress keeps the app's name across host changes and may still serve
+	// the old host until reconciliation.
+	// Wait for the new host before reporting pending TLS or HTTP-only service.
 	if host != "" {
 		hostMatches := false
 		for _, rule := range ing.Spec.Rules {
@@ -96,13 +103,17 @@ func routeHealth(ctx context.Context, kubeClient kubernetes.Interface, namespace
 		}
 	}
 
+	if gatewayServesTLS(ing, host) {
+		return RouteHealth{IngressReady: true, TLSReady: true, Message: "The kipper.run gateway serves HTTPS for this address."}
+	}
+
 	var tlsSecret string
 	for _, tls := range ing.Spec.TLS {
 		if tls.SecretName == "" {
 			continue
 		}
-		// If a host was passed in, prefer a TLS section that lists it.
-		// When no host filter is given, take the first TLS section.
+		// Without a host filter, the first entry with a Secret determines TLS
+		// health. Otherwise the entry must list the requested host.
 		if host == "" {
 			tlsSecret = tls.SecretName
 			break
@@ -123,6 +134,14 @@ func routeHealth(ctx context.Context, kubeClient kubernetes.Interface, namespace
 		displayHost = ing.Spec.Rules[0].Host
 	}
 	return certificateHealth(ctx, kubeClient, namespace, displayHost, tlsSecret)
+}
+
+// gatewayServesTLS recognizes kipper.run subdomains with a matching TLS entry
+// that omits the Secret because the gateway holds the public certificate.
+func gatewayServesTLS(ing *networkingv1.Ingress, host string) bool {
+	return strings.HasSuffix(host, ".kipper.run") && slices.ContainsFunc(ing.Spec.TLS, func(tls networkingv1.IngressTLS) bool {
+		return tls.SecretName == "" && slices.Contains(tls.Hosts, host)
+	})
 }
 
 // certificateHealth checks TLS for an existing Ingress. Without a TLS secret

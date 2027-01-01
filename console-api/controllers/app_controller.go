@@ -1357,8 +1357,10 @@ func (r *AppReconciler) setRouteConflict(app *kipperv1.App, host, reason string)
 	apimeta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
 		Type:    kipperv1.ConditionRouteReady,
 		Status:  metav1.ConditionFalse,
-		Reason:  "HostUnavailable",
+		Reason:  reasonHostUnavailable,
 		Message: fmt.Sprintf("route host %q is %s", host, reason),
+
+		ObservedGeneration: app.Generation,
 	})
 }
 

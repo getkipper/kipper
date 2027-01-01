@@ -459,7 +459,14 @@ function envColor(env: string): string {
                   </div>
 
                   <div
-                    v-if="route.closed && route.public_paths?.length"
+                    v-if="route.health.unpublished && (!route.closed || route.public_paths?.length || route.no_auth_paths?.length)"
+                    data-testid="route-unpublished"
+                    class="mt-1.5 pl-1 text-xs text-amber-700 dark:text-amber-400"
+                  >
+                    Not published. {{ route.health.message }}
+                  </div>
+                  <div
+                    v-else-if="route.closed && route.public_paths?.length"
                     data-testid="route-closed"
                     class="mt-1.5 flex flex-wrap items-center gap-1.5 pl-1 text-xs text-slate-500 dark:text-slate-400"
                   >
@@ -511,7 +518,7 @@ function envColor(env: string): string {
                     </span>
                   </div>
                   <div
-                    v-if="!route.closed && route.public_paths?.length"
+                    v-if="!route.closed && !route.health.unpublished && route.public_paths?.length"
                     data-testid="route-public-paths"
                     class="mt-1 flex flex-wrap items-center gap-1.5 pl-1 text-xs text-slate-500 dark:text-slate-400"
                   >

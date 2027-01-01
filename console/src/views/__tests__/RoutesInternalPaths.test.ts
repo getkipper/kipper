@@ -146,6 +146,26 @@ describe('what a route publishes', () => {
     expect(document.body.textContent).toContain('Nothing published')
     expect(document.body.textContent).not.toContain('Provisioning')
   })
+
+  it('gives the reason for a refused route beside a healthy one on the same host', async () => {
+    const g = group(false, [])
+    g.routes.push({ ...g.routes[0]!, app: 'blue-api', path: '/api', health: { ingress_ready: false, tls_ready: false, message: 'This name conflicts.', unpublished: true } as never })
+    await mountRoutes(g)
+
+    expect(document.body.textContent).toContain('This name conflicts.')
+    expect(document.body.textContent).toContain('under /domains-api/ is published')
+    expect(document.body.textContent).not.toContain('under /api is published')
+  })
+
+  it.each([['an open', false], ['a closed', true]])('does not call the public paths of %s refused route published', async (_kind, closed) => {
+    const g = group(true, ['/private'], ['/private/status'], true, closed)
+    g.routes[0]!.health = { ingress_ready: false, tls_ready: false, message: 'This name conflicts.', unpublished: true } as never
+    await mountRoutes(g)
+
+    expect(document.body.textContent).toContain('Not published. This name conflicts.')
+    expect(document.body.innerHTML).not.toContain('route-public-paths')
+    expect(document.body.innerHTML).not.toContain('route-closed')
+  })
 })
 
 it('says when paths without authentication could not be checked', async () => {
