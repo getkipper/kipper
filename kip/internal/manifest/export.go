@@ -201,6 +201,9 @@ func exportRoute(spec map[string]interface{}) *RouteSpec {
 	if paths := extractStringSlice(route, "publicPaths"); len(paths) > 0 {
 		r.PublicPaths = paths
 	}
+	if paths := extractStringSlice(route, "noAuthPaths"); len(paths) > 0 {
+		r.NoAuthPaths = paths
+	}
 	if closed, ok := route["closed"].(bool); ok && closed {
 		r.Closed = true
 	}

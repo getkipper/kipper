@@ -321,8 +321,9 @@ spec:
                     type: boolean
                   closed:
                     description: |-
-                      Closed publishes only the route's PublicPaths, matched exactly, so a host
-                      can serve one endpoint of the app, such as a webhook, and nothing else.
+                      Closed publishes only the route's PublicPaths and NoAuthPaths, matched
+                      exactly, so a host can serve one endpoint of the app, such as a webhook,
+                      and nothing else.
                     type: boolean
                   cspAllowlist:
                     description: |-
@@ -347,6 +348,18 @@ spec:
                       including the prefix itself and its descendants. Matching is literal and
                       case-sensitive; backend path rewriting can bypass it. For strict isolation,
                       serve private endpoints on a port the Service does not expose.
+                    items:
+                      maxLength: 256
+                      pattern: ^(/(\.{3,}|\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*))+$
+                      type: string
+                    maxItems: 20
+                    type: array
+                  noAuthPaths:
+                    description: |-
+                      NoAuthPaths are exact paths, e.g. /billing/webhook, that skip this route's
+                      basic auth and API key gate. The app must authenticate their senders itself.
+                      They are public paths as well, so they also answer on a closed route and
+                      under a blocked prefix. The trailing-slash form is also allowed.
                     items:
                       maxLength: 256
                       pattern: ^(/(\.{3,}|\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*))+$

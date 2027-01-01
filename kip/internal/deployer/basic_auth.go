@@ -214,7 +214,7 @@ func (d *Deployer) DisableBasicAuth(ctx context.Context, namespace, name string,
 	case err != nil:
 		return false, fmt.Errorf("reading the basic auth users: %w", err)
 	}
-	err = d.updateApp(ctx, namespace, name, func(app *unstructured.Unstructured) error {
+	_, err = d.updateApp(ctx, namespace, name, func(app *unstructured.Unstructured) error {
 		if expectUID != "" && app.GetUID() != expectUID {
 			return fmt.Errorf("app %q was deleted and created again since it was read, so nothing was changed. Run the command again", name)
 		}
@@ -247,7 +247,7 @@ func (d *Deployer) DisableBasicAuth(ctx context.Context, namespace, name string,
 var errAppCreatedAgain = errors.New("app was created again")
 
 func (d *Deployer) enableBasicAuth(ctx context.Context, namespace, name string, uid types.UID) error {
-	return d.updateApp(ctx, namespace, name, func(app *unstructured.Unstructured) error {
+	_, err := d.updateApp(ctx, namespace, name, func(app *unstructured.Unstructured) error {
 		if app.GetUID() != uid {
 			return errAppCreatedAgain
 		}
@@ -256,4 +256,5 @@ func (d *Deployer) enableBasicAuth(ctx context.Context, namespace, name string, 
 		}
 		return unstructured.SetNestedField(app.Object, true, "spec", "route", "basicAuth")
 	})
+	return err
 }

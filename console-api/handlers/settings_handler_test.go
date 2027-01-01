@@ -15,9 +15,9 @@ import (
 )
 
 func TestSettingsHandler_Get(t *testing.T) {
-	t.Run("returns defaults when no app exists", func(t *testing.T) {
+	t.Run("returns defaults for an app without a route", func(t *testing.T) {
 		client := fake.NewClientset()
-		handler := &Settings{Client: client, CRClient: testCRClient()}
+		handler := &Settings{Client: client, CRClient: testCRClient(&kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "staging"}})}
 
 		r := chi.NewRouter()
 		r.Get("/projects/{name}/apps/{app}/settings", handler.Get)
@@ -39,6 +39,17 @@ func TestSettingsHandler_Get(t *testing.T) {
 		}
 		if resp.RateLimit != 0 {
 			t.Errorf("expected RateLimit=0 as default, got %d", resp.RateLimit)
+		}
+	})
+
+	// Returning defaults could let a later save overwrite a new app with the same name.
+	t.Run("refuses a missing app", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		settingsRouter(&Settings{Client: fake.NewClientset(), CRClient: testCRClient()}).
+			ServeHTTP(rec, httptest.NewRequest("GET", "/api/v1/projects/staging/apps/web/settings", nil))
+
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("expected 404, got %d; body: %s", rec.Code, rec.Body.String())
 		}
 	})
 
@@ -107,7 +118,7 @@ func TestSettingsHandler_Get(t *testing.T) {
 
 	t.Run("returns instance_header true by default", func(t *testing.T) {
 		client := fake.NewClientset()
-		handler := &Settings{Client: client, CRClient: testCRClient()}
+		handler := &Settings{Client: client, CRClient: testCRClient(&kipperv1.App{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "staging"}})}
 
 		r := chi.NewRouter()
 		r.Get("/projects/{name}/apps/{app}/settings", handler.Get)
@@ -223,7 +234,7 @@ func TestSettingsHandler_Update(t *testing.T) {
 		}
 	})
 
-	t.Run("creates route when nil", func(t *testing.T) {
+	t.Run("refuses an app without a route", func(t *testing.T) {
 		appCR := &kipperv1.App{
 			ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "staging"},
 			Spec: kipperv1.AppSpec{
@@ -242,8 +253,8 @@ func TestSettingsHandler_Update(t *testing.T) {
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 
-		if rec.Code != http.StatusOK {
-			t.Fatalf("expected 200, got %d; body: %s", rec.Code, rec.Body.String())
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("expected 409, got %d; body: %s", rec.Code, rec.Body.String())
 		}
 	})
 

@@ -496,6 +496,11 @@ adopts a fixed Longhorn.
 
 ### Downgrading console-api {#downgrading-console-api}
 
+Versions of console-api that predate [paths without authentication](/en/routing#paths-without-authentication)
+can't close those paths. Removing an exception after downgrading leaves the path open.
+Before downgrading to v0.49.1 or earlier, run
+`kip app route no-auth remove <app> --all` for each app that has such paths.
+
 Traefik serves the hop certificate of a `*.kipper.run` cluster from its own copy, the Secret
 `kipper-hop-cert` in the `traefik` namespace, and console-api keeps that copy up to date. An older
 console-api, installed by an older kip with `--skip-system` or by using `--image-tag` with an older commit,

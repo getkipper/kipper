@@ -1028,7 +1028,7 @@ kip app route set backend --host shop.example.com --path /api
 kip app route remove backend --yes
 ```
 
-`show` prints the host, path, URL and configured route settings: authentication, internal and public paths, redirects, the CSP allowlist and rate limit. It also displays the controller's `RouteReady` condition when available. Routes without an explicit host use a hostname derived from the app name, environment and cluster domain.
+`show` prints the host, path, URL, and configured route settings. These include authentication, internal and public paths, paths without authentication, redirects, the CSP allowlist, and the rate limit. It shows which authentication requirements apply to public paths. It also displays the controller's `RouteReady` condition when available. Routes without an explicit host use a hostname derived from the app name, environment and cluster domain.
 
 `set` updates the host and path you provide while preserving other route settings. Updating an existing route's host or path keeps pods running. A new route uses the supplied host or the default hostname, with `/` as the default path. Adding a route may restart pods to add Kipper's instance proxy.
 
@@ -1067,6 +1067,31 @@ The commands read and write the app's `{app}-basic-auth` Secret, so they need ac
 |---|---|---|
 | `--all` | `remove` | Turn basic auth off and delete every user |
 | `--yes`, `-y` | `remove` | Turn basic auth off without asking |
+| `--project` | all | Project name |
+| `--environment` | all | Target environment |
+
+## kip app route no-auth {#kip-app-route-no-auth}
+
+List, add, or remove paths that skip basic auth and the API key check. Use this for endpoints such as signed webhooks. All other paths keep the route's authentication requirements.
+
+```bash
+kip app route no-auth list api
+kip app route no-auth add api /billing/webhook
+kip app route no-auth remove api /billing/webhook
+kip app route no-auth remove api --all
+```
+
+`list` shows the paths and whether each one is open.
+
+`add` opens one or more paths and keeps those already on the list. An app can have up to 20 such paths. A path is relative to the route's base path and matches exactly, with or without a trailing slash. The app needs a route. Add one first with `kip app route set`.
+
+`remove` restores the route's usual access rules, including any authentication requirements, for the named paths. Other exceptions stay on the list. `remove --all` clears the list.
+
+`add` and `remove` wait up to 20 seconds for the change to take effect and report any pending changes. See [Opening a path without authentication](/en/routing#paths-without-authentication) for how the paths match and what the app must check itself.
+
+| Flag | Command | Description |
+|---|---|---|
+| `--all` | `remove` | Remove every path from the list |
 | `--project` | all | Project name |
 | `--environment` | all | Target environment |
 

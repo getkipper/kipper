@@ -15,7 +15,7 @@ import (
 // Empty values preserve existing values. A new route requires a host and defaults
 // to path "/". Adding a route may trigger instance proxy injection and a rollout.
 func (d *Deployer) SetRoute(ctx context.Context, namespace, name, host, path string) error {
-	return d.updateApp(ctx, namespace, name, func(app *unstructured.Unstructured) error {
+	_, err := d.updateApp(ctx, namespace, name, func(app *unstructured.Unstructured) error {
 		route, found, _ := unstructured.NestedMap(app.Object, "spec", "route")
 		if !found {
 			if host == "" {
@@ -34,12 +34,14 @@ func (d *Deployer) SetRoute(ctx context.Context, namespace, name, host, path str
 		}
 		return unstructured.SetNestedMap(app.Object, route, "spec", "route")
 	})
+	return err
 }
 
-// RemoveRoute deletes the route and returns descriptions of the settings removed.
+// RemoveRoute deletes the route and describes the settings removed.
+// It returns an error if the app has no route.
 func (d *Deployer) RemoveRoute(ctx context.Context, namespace, name string) ([]string, error) {
 	var dropped []string
-	err := d.updateApp(ctx, namespace, name, func(app *unstructured.Unstructured) error {
+	_, err := d.updateApp(ctx, namespace, name, func(app *unstructured.Unstructured) error {
 		route, found, _ := unstructured.NestedMap(app.Object, "spec", "route")
 		if !found {
 			return fmt.Errorf("app %q has no route to remove", name)
@@ -71,6 +73,7 @@ func RouteGates(route map[string]interface{}) []string {
 	}
 	list("internalPaths", "internal paths")
 	list("publicPaths", "public paths")
+	list("noAuthPaths", "paths without authentication")
 	list("redirectFrom", "redirect domains")
 	list("cspAllowlist", "CSP allowlist")
 	if redirects, _, _ := unstructured.NestedSlice(route, "redirects"); len(redirects) > 0 {
@@ -82,9 +85,11 @@ func RouteGates(route map[string]interface{}) []string {
 	return gates
 }
 
-// A conflict retries change against a fresh App, so change must be safe to repeat.
-func (d *Deployer) updateApp(ctx context.Context, namespace, name string, change func(*unstructured.Unstructured) error) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+// updateApp returns the App stored by the cluster. On conflict it retries
+// change against a fresh copy, so change must be safe to repeat.
+func (d *Deployer) updateApp(ctx context.Context, namespace, name string, change func(*unstructured.Unstructured) error) (*unstructured.Unstructured, error) {
+	var stored *unstructured.Unstructured
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		app, err := d.Dynamic.Resource(AppGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			if errors.IsNotFound(err) {
@@ -95,9 +100,12 @@ func (d *Deployer) updateApp(ctx context.Context, namespace, name string, change
 		if err := change(app); err != nil {
 			return err
 		}
-		if _, err := d.Dynamic.Resource(AppGVR).Namespace(namespace).Update(ctx, app, metav1.UpdateOptions{}); err != nil {
+		written, err := d.Dynamic.Resource(AppGVR).Namespace(namespace).Update(ctx, app, metav1.UpdateOptions{})
+		if err != nil {
 			return fmt.Errorf("updating app: %w", err)
 		}
+		stored = written
 		return nil
 	})
+	return stored, err
 }

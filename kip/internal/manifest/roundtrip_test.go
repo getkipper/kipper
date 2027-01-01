@@ -124,6 +124,7 @@ func fullApp() AppSpec {
 			RequireAPIKey: true,
 			InternalPaths: []string{"/admin", "/internal"},
 			PublicPaths:   []string{"/actuator/prometheus"},
+			NoAuthPaths:   []string{"/billing/webhook"},
 		},
 		Resources: &ResourceSpec{
 			Profile:       "jvm",

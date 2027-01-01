@@ -6,7 +6,7 @@ import NoticeCallout from '@/components/NoticeCallout.vue'
 import { useToast } from '@/composables/useToast'
 import { useProjectsStore } from '@/stores/projects'
 import { useCapabilities } from '@/composables/useCapabilities'
-import { fetchRoutes, createRouteGroup, updateRouteGroup, deleteRouteGroup, type RouteGroup, type PathMapping } from '@/api/routes'
+import { fetchRoutes, createRouteGroup, updateRouteGroup, deleteRouteGroup, type RouteEntry, type RouteGroup, type PathMapping } from '@/api/routes'
 import { fetchApps } from '@/api/apps'
 import type { App } from '@/api/types'
 import { routeBadge, routeBadgeClass } from '@/utils/routeBadge'
@@ -62,6 +62,11 @@ const appsLoading = ref(false)
 // replaces the current namespace's apps with a stale set. A monotonic token
 // lets a superseded fetch drop its response.
 let appsRequestId = 0
+
+function behindAuthentication(route: RouteEntry): string {
+  const needs = [route.basic_auth && 'basic auth', route.require_api_key && 'an API key'].filter(Boolean)
+  return needs.length ? ` behind ${needs.join(' and ')}` : ''
+}
 
 async function loadApps(ns: string) {
   const requestId = ++appsRequestId
@@ -125,10 +130,20 @@ async function openCreate() {
   await revealForm()
 }
 
+/** Excludes leftover entries because saving them as mappings would republish the app. */
+const mappedRoutes = (group: RouteGroup) => group.routes.filter(r => !r.leftover)
+
+const NO_AUTH_STATES = {
+  open: '',
+  pending: '(not open yet)',
+  closing: '(still open, removal pending)',
+  unknown: "(state couldn't be read)",
+}
+
 async function openEdit(group: RouteGroup) {
   editingHost.value = group.host
   formHost.value = group.host
-  formMappings.value = group.routes.map(r => ({ path: r.path, app: r.service }))
+  formMappings.value = mappedRoutes(group).map(r => ({ path: r.path, app: r.service }))
   formNamespace.value = group.namespace
   showForm.value = true
   void loadApps(formNamespace.value)
@@ -403,7 +418,7 @@ function envColor(env: string): string {
                 </div>
                 <div class="flex items-center gap-1">
                   <button
-                    v-if="canInNamespace(env.namespace, 'kipper.write')"
+                    v-if="mappedRoutes(group).length && canInNamespace(env.namespace, 'kipper.write')"
                     @click="openEdit(group)"
                     class="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                     title="Edit"
@@ -411,7 +426,7 @@ function envColor(env: string): string {
                     <Pencil class="h-4 w-4" :stroke-width="1.75" />
                   </button>
                   <button
-                    v-if="canInNamespace(env.namespace, 'kipper.write')"
+                    v-if="mappedRoutes(group).length && canInNamespace(env.namespace, 'kipper.write')"
                     @click="handleDelete(group)"
                     class="rounded-lg p-1.5 text-slate-400 hover:bg-red-50 hover:text-red-500 dark:hover:bg-red-950"
                     title="Delete route group"
@@ -433,11 +448,11 @@ function envColor(env: string): string {
               <div class="divide-y divide-slate-50 dark:divide-slate-800/50">
                 <div
                   v-for="route in group.routes"
-                  :key="route.path"
+                  :key="route.app"
                   class="px-5 py-2.5"
                 >
                   <div class="flex items-center gap-4">
-                    <span class="w-40 font-mono text-xs text-slate-900 dark:text-slate-50">{{ route.path }}</span>
+                    <span class="w-40 font-mono text-xs text-slate-900 dark:text-slate-50">{{ route.leftover ? '' : route.path }}</span>
                     <ArrowRight class="h-3 w-3 text-slate-400" :stroke-width="1.75" />
                     <span class="font-mono text-xs text-slate-600 dark:text-slate-400">{{ route.service }}</span>
                     <span class="text-xs text-slate-400 dark:text-slate-500">:{{ route.port }}</span>
@@ -449,12 +464,18 @@ function envColor(env: string): string {
                     class="mt-1.5 flex flex-wrap items-center gap-1.5 pl-1 text-xs text-slate-500 dark:text-slate-400"
                   >
                     <ShieldOff class="h-3 w-3 shrink-0" :stroke-width="1.75" />
-                    <span>Closed route. Public paths:</span>
+                    <span>Closed route. Public paths{{ behindAuthentication(route) }}:</span>
                     <code
                       v-for="p in route.public_paths"
                       :key="p"
                       class="rounded-sm bg-slate-100 px-1 py-0.5 font-mono text-slate-600 dark:bg-slate-800 dark:text-slate-400"
                     >{{ p }}</code>
+                  </div>
+                  <div
+                    v-else-if="route.closed && route.no_auth_paths?.length"
+                    class="mt-1.5 pl-1 text-xs text-slate-500 dark:text-slate-400"
+                  >
+                    {{ route.leftover ? 'This app no longer has a route on this host.' : 'Closed route.' }}
                   </div>
                   <div
                     v-else-if="route.closed"
@@ -494,12 +515,32 @@ function envColor(env: string): string {
                     data-testid="route-public-paths"
                     class="mt-1 flex flex-wrap items-center gap-1.5 pl-1 text-xs text-slate-500 dark:text-slate-400"
                   >
-                    <span>Published anyway:</span>
+                    <span>Published{{ behindAuthentication(route) || ' anyway' }}:</span>
                     <code
                       v-for="p in route.public_paths"
                       :key="p"
                       class="rounded-sm bg-slate-100 px-1 py-0.5 font-mono text-slate-600 dark:bg-slate-800 dark:text-slate-400"
                     >{{ p }}</code>
+                  </div>
+                  <div
+                    v-if="route.no_auth_paths?.length"
+                    data-testid="route-no-auth-paths"
+                    class="mt-1 flex flex-wrap items-center gap-1.5 pl-1 text-xs text-slate-500 dark:text-slate-400"
+                  >
+                    <span>Without authentication:</span>
+                    <template v-for="p in route.no_auth_paths" :key="p.path">
+                      <code class="rounded-sm bg-slate-100 px-1 py-0.5 font-mono text-slate-600 dark:bg-slate-800 dark:text-slate-400">{{ p.path }}</code>
+                      <span v-if="p.state !== 'open'" class="text-amber-700 dark:text-amber-400">
+                        {{ NO_AUTH_STATES[p.state] }}
+                      </span>
+                    </template>
+                  </div>
+                  <div
+                    v-if="route.no_auth_unread"
+                    data-testid="route-no-auth-unread"
+                    class="mt-1 pl-1 text-xs text-amber-700 dark:text-amber-400"
+                  >
+                    Couldn't check which paths are open without authentication. Refresh to try again.
                   </div>
                 </div>
               </div>

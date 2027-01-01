@@ -455,7 +455,7 @@ func namespaceServedHosts(ctx context.Context, reader client.Reader, app *kipper
 func isAppRouteIngress(ing *networkingv1.Ingress, app *kipperv1.App) bool {
 	switch ing.Name {
 	case app.Name, RedirectHostsIngressName(app.Name), RedirectClusterHostsIngressName(app.Name),
-		InternalPathsIngressName(app.Name), PublicPathsIngressName(app.Name):
+		InternalPathsIngressName(app.Name), PublicPathsIngressName(app.Name), NoAuthPathsIngressName(app.Name):
 		return ownedByWorkload(ing, appOwner(app))
 	}
 	return false

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch, nextTick, type ComponentPublicInstance } from 'vue'
-import { Eye, EyeOff, Plus, Minus, Trash2, Terminal, RotateCw, Power, Pencil, Save, AlertTriangle, Package, Undo2, Shield, X, Sparkles, Link, GitBranch, File, Folder, Download, ChevronRight, ChevronDown, Upload, Copy, Check, Globe, CheckCircle2, RefreshCw } from 'lucide-vue-next'
+import { Eye, EyeOff, Plus, Minus, Trash2, Terminal, RotateCw, Power, Pencil, Save, AlertTriangle, Package, Undo2, Shield, ShieldOff, X, Sparkles, Link, GitBranch, File, Folder, Download, ChevronRight, ChevronDown, Upload, Copy, Check, Globe, CheckCircle2, RefreshCw } from 'lucide-vue-next'
 import SidePanel from '@/components/SidePanel.vue'
 import SaveButton from '@/components/SaveButton.vue'
 import AppHealthCheck from '@/components/AppHealthCheck.vue'
@@ -1868,6 +1868,8 @@ async function saveRoute() {
       routeDnsStatus.value = null
       routeHealth.value = null
       toast.success('Route removed')
+      // Clear the removed route's settings before the next edit.
+      await loadSettings()
     } else {
       const resp = await api.setRoute(project.value, props.appName, {
         host: routeHost.value || undefined,
@@ -1878,6 +1880,7 @@ async function saveRoute() {
       routeRedirectFrom.value = resp.redirect_from ? [...resp.redirect_from] : []
       routeURL.value = resp.url
       routeHealth.value = resp.health
+      if (settingsRouteAddress.value !== undefined) settingsRouteAddress.value = resp.host + resp.path
       toast.success('Route updated')
       // Verify DNS right after save so the user sees the result of their change.
       await checkRouteDns()
@@ -1892,6 +1895,8 @@ async function saveRoute() {
 // Settings
 const settingsLoading = ref(false)
 const settingsSaving = ref(false)
+const settingsAppUid = ref<string>()
+const settingsRouteAddress = ref<string>()
 const securityHeaders = ref(true)
 const instanceHeader = ref(true)
 const rateLimit = ref(0)
@@ -1900,6 +1905,18 @@ const apiKeyGatePending = ref(false)
 const cspAllowlist = ref('')
 const internalPaths = ref('')
 const publicPaths = ref('')
+const noAuthPaths = ref('')
+
+interface AccessSettings {
+  require_api_key: boolean
+  internal_paths: string[]
+  public_paths: string[]
+  no_auth_paths: string[]
+}
+
+/** The last loaded or saved access settings, or null until a read succeeds. */
+const storedAccess = ref<AccessSettings | null>(null)
+const noAuthPathsSupported = ref(false)
 const redirects = ref<Array<{ source: string; target: string; permanent: boolean }>>([])
 const basicAuthEnabled = ref(false)
 const basicAuthProblem = ref('')
@@ -1975,11 +1992,12 @@ async function loadSettings() {
     securityHeaders.value = s.security_headers
     instanceHeader.value = s.instance_header
     rateLimit.value = s.rate_limit
-    requireApiKey.value = s.require_api_key || false
     apiKeyGatePending.value = s.api_key_gate_pending || false
     cspAllowlist.value = (s.csp_allowlist || []).join(', ')
-    internalPaths.value = (s.internal_paths || []).join(', ')
-    publicPaths.value = (s.public_paths || []).join(', ')
+    noAuthPathsSupported.value = s.no_auth_paths !== undefined
+    settingsAppUid.value = s.app_uid
+    settingsRouteAddress.value = s.route_address
+    showAccess(s)
     redirects.value = s.redirects || []
     basicAuthEnabled.value = s.basic_auth || false
   } catch {
@@ -1990,6 +2008,8 @@ async function loadSettings() {
     apiKeyGatePending.value = false
     internalPaths.value = ''
     publicPaths.value = ''
+    noAuthPaths.value = ''
+    storedAccess.value = null
     redirects.value = []
     basicAuthEnabled.value = false
   } finally {
@@ -2247,23 +2267,61 @@ async function applyCpuLimit(millis: number) {
   await sendResourceEdit(edit, `CPU limit set to ${quantity}: pod will restart`, 'Failed to update CPU limit')
 }
 
+function showAccess(s: api.AppSettings) {
+  requireApiKey.value = s.require_api_key || false
+  internalPaths.value = (s.internal_paths || []).join(', ')
+  publicPaths.value = (s.public_paths || []).join(', ')
+  noAuthPaths.value = (s.no_auth_paths || []).join(', ')
+  storedAccess.value = currentAccess()
+}
+
+function currentAccess(): AccessSettings {
+  return {
+    require_api_key: requireApiKey.value,
+    internal_paths: splitPaths(internalPaths.value),
+    public_paths: splitPaths(publicPaths.value),
+    no_auth_paths: splitPaths(noAuthPaths.value),
+  }
+}
+
+function accessToSend(current: AccessSettings, stored: AccessSettings): Partial<AccessSettings> {
+  // Older APIs can treat omitted settings as disabled or empty.
+  if (!noAuthPathsSupported.value) {
+    return { ...current, no_auth_paths: undefined }
+  }
+  // Omit unchanged lists to preserve edits made elsewhere. Always send require_api_key
+  // in case the API rolled back to a version that treats a missing value as false.
+  const keys = Object.keys(current) as (keyof AccessSettings)[]
+  return Object.fromEntries(
+    keys.filter(k => k === 'require_api_key' || JSON.stringify(current[k]) !== JSON.stringify(stored[k])).map(k => [k, current[k]]),
+  )
+}
+
 async function saveSettings() {
+  if (!storedAccess.value) {
+    toast.error("The current settings couldn't be loaded, so nothing was saved. Reload the page and try again.")
+    return
+  }
   settingsSaving.value = true
   try {
-    await api.updateSettings(project.value, props.appName, {
+    const access = currentAccess()
+    const saved = await api.updateSettings(project.value, props.appName, {
       security_headers: securityHeaders.value,
       instance_header: instanceHeader.value,
       rate_limit: rateLimit.value,
-      require_api_key: requireApiKey.value,
       csp_allowlist: cspAllowlist.value
         ? cspAllowlist.value.split(',').map((s: string) => s.trim()).filter(Boolean)
         : [],
       redirects: redirects.value,
       // Keep older console-api versions working. The current API ignores this value.
       basic_auth: basicAuthEnabled.value,
-      internal_paths: splitPaths(internalPaths.value),
-      public_paths: splitPaths(publicPaths.value),
+      ...accessToSend(access, storedAccess.value),
+      path_lists_before: storedAccess.value,
+      app_uid: settingsAppUid.value,
+      route_address: settingsRouteAddress.value,
     })
+    if (noAuthPathsSupported.value) showAccess(saved)
+    else storedAccess.value = access
     toast.success('Settings updated')
   } catch (e) {
     // Show the API validation error so the operator can identify the invalid entry.
@@ -4142,7 +4200,7 @@ function openOptimise() {
               class="mt-1.5 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-kipper-500 focus:outline-hidden dark:border-slate-600 dark:bg-slate-900 dark:text-slate-50 dark:placeholder-slate-500"
             />
             <p class="mt-1.5 text-[10px] text-slate-400 dark:text-slate-500">
-              Paths that stay public even though a refusal covers them, for a metrics scraper that needs one endpoint. Each names one path, matched exactly, so the prefix around it stays refused.
+              Allow exact paths within a blocked prefix, for example when a metrics scraper needs one endpoint. The rest of the prefix stays blocked. Basic auth and API key requirements still apply unless you also list the path under Paths without authentication.
             </p>
           </div>
 
@@ -4177,6 +4235,29 @@ function openOptimise() {
                 The key gate isn't in place yet. Kipper is still applying it, so the route may still be reachable without a key until this clears. It usually resolves within a minute; if it persists, check the app's events.
               </p>
             </NoticeCallout>
+          </div>
+
+          <div v-if="noAuthPathsSupported" class="rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800">
+            <div class="flex items-center gap-3 mb-3">
+              <ShieldOff class="h-5 w-5 shrink-0 text-kipper-500" :stroke-width="1.75" />
+              <div>
+                <p class="text-sm font-medium text-slate-900 dark:text-slate-50">Paths without authentication</p>
+                <p class="text-xs text-slate-500 dark:text-slate-400">
+                  Use these paths for endpoints such as a payment provider's webhook. They skip basic auth and the API key check. All other paths keep the app's authentication requirements.
+                </p>
+              </div>
+            </div>
+            <input
+              v-model="noAuthPaths"
+              data-testid="app-no-auth-paths"
+              aria-label="Paths without authentication"
+              type="text"
+              placeholder="/billing/webhook"
+              class="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-kipper-500 focus:outline-hidden dark:border-slate-600 dark:bg-slate-900 dark:text-slate-50 dark:placeholder-slate-500"
+            />
+            <p class="mt-1.5 text-[10px] text-slate-400 dark:text-slate-500">
+              Separate paths with commas and start each with a slash. Each path matches exactly, with or without a trailing slash. Anyone can call these paths, so your app must verify the sender, for example by checking the webhook's signature.
+            </p>
           </div>
 
           <!-- URL Redirects -->

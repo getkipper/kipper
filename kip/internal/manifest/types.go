@@ -98,6 +98,7 @@ type RouteSpec struct {
 	RequireAPIKey     bool           `yaml:"requireApiKey,omitempty"`
 	InternalPaths     []string       `yaml:"internalPaths,omitempty"`
 	PublicPaths       []string       `yaml:"publicPaths,omitempty"`
+	NoAuthPaths       []string       `yaml:"noAuthPaths,omitempty"`
 	Closed            bool           `yaml:"closed,omitempty"`
 }
 

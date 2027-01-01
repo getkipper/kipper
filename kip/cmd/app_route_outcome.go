@@ -13,7 +13,7 @@ import (
 	"github.com/getkipper/kipper/kip/internal/deployer"
 )
 
-const routeOutcomeWait = 20 * time.Second
+var routeOutcomeWait = 20 * time.Second
 
 // These reasons block the main route; a refused redirect alias leaves it published.
 var routeRefusals = []string{"RouteNameTaken", "RouteNameReservedForPlatform", "HostUnavailable", "RouteNamePending"}

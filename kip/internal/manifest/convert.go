@@ -155,6 +155,9 @@ func convertApp(name, namespace string, app AppSpec, resolve LinkNamespace) Reso
 		if paths := internalpath.Clean(app.Route.PublicPaths); len(paths) > 0 {
 			route["publicPaths"] = toInterfaceSlice(paths)
 		}
+		if paths := internalpath.Clean(app.Route.NoAuthPaths); len(paths) > 0 {
+			route["noAuthPaths"] = toInterfaceSlice(paths)
+		}
 		if app.Route.Closed {
 			route["closed"] = true
 		}

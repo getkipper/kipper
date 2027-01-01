@@ -190,6 +190,9 @@ func Validate(m *Manifest) error {
 			if err := internalpath.Validate(app.Route.PublicPaths); err != nil {
 				return fmt.Errorf("app %q: route.publicPaths: %w", name, err)
 			}
+			if err := internalpath.Validate(app.Route.NoAuthPaths); err != nil {
+				return fmt.Errorf("app %q: route.noAuthPaths: %w", name, err)
+			}
 		}
 	}
 

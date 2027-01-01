@@ -7,6 +7,21 @@ export interface RouteHealth {
   unpublished?: boolean
 }
 
+/**
+ * A configured or live authentication exception. Pending paths await publication.
+ * Closing paths still appear in the Ingress after removal from the configuration.
+ * The state is unknown if the Ingress read failed.
+ */
+export interface NoAuthPath {
+  path: string
+  state: 'open' | 'pending' | 'closing' | 'unknown'
+}
+
+/**
+ * A route mapping or a read-only leftover entry for paths still served after
+ * route removal. If no_auth_unread is true, the list of paths that bypass
+ * authentication may be incomplete.
+ */
 export interface RouteEntry {
   path: string
   service: string
@@ -15,7 +30,12 @@ export interface RouteEntry {
   health: RouteHealth
   refused_paths: string[]
   public_paths: string[]
+  no_auth_paths?: NoAuthPath[] | null
+  basic_auth?: boolean
+  require_api_key?: boolean
   closed?: boolean
+  leftover?: boolean
+  no_auth_unread?: boolean
   refusal_ready: boolean
 }
 
@@ -31,6 +51,7 @@ export interface RouteGroup {
   route_guard: boolean
 }
 
+/** Lists accessible routes by namespace and host, with the root path first in each group. */
 export async function fetchRoutes(): Promise<RouteGroup[]> {
   const { data } = await client.get<RouteGroup[]>('/routes')
   return data

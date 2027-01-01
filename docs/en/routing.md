@@ -308,13 +308,13 @@ Use `publicPaths` to reopen a specific endpoint, such as `/actuator/prometheus`:
 kip app update domain-service --public-path /actuator/prometheus
 ```
 
-The exact path uses the route's normal strip-prefix, rate limit, and authentication middleware. Other paths under `/actuator` remain blocked.
+The exact path uses the route's normal strip-prefix, rate limit, and authentication middleware. Other paths under `/actuator` remain blocked. To let a path skip authentication as well, use [`noAuthPaths`](#paths-without-authentication).
 
-Both lists are settable on the app's **Settings** tab in the console, and the **Routes** page prints the refused prefixes under each path mapping.
+In the console, set `internalPaths` and `publicPaths` on the app's **Settings** tab. The **Routes** page shows blocked prefixes under each path mapping.
 
 ### Closing a route except for one path {#closing-a-route-except-for-one-path}
 
-To expose only specific endpoints, such as a payment webhook, close the route and list them in `publicPaths`:
+To expose only specific endpoints, such as a payment webhook on a route without authentication, close the route and list them in `publicPaths`:
 
 ```bash
 kip app update payments --closed --public-path /webhooks/stripe
@@ -322,13 +322,51 @@ kip app update payments --closed --public-path /webhooks/stripe
 
 A closed route publishes each public path under the route's base path, matching the path and its trailing-slash form exactly. Other paths return 404 unless another route on the host serves them.
 
-When a closed route has no usable public paths, the controller removes its Ingresses and reports this in the `RouteReady` condition. `kip app route show` displays that condition alongside the configured public paths. Once the console confirms that the app and public-exception Ingresses are gone, the app's Settings tab shows "Nothing published". The Routes page excludes that route from the host's health summary and shows "Nothing published" when all routes on the host are unpublished.
+When a closed route has no usable public paths, the controller removes its Ingresses and reports this in the `RouteReady` condition. `kip app route show` displays that condition alongside the configured public paths. Once the console confirms that all Ingresses serving the app are gone, the app's Settings tab shows "Nothing published". The Routes page excludes that route from the host's health summary and shows "Nothing published" when all routes on the host are unpublished.
 
-On a shared host, another app's guard takes priority over a closed route's public paths. Choose paths outside that app's blocked prefixes, or use a separate host.
+On a shared host, another app's guard takes priority over a closed route's `publicPaths`. Choose paths outside that app's blocked prefixes, or use a separate host.
 
-Public paths use the route's middleware, including `basicAuth` and `requireApiKey`. Configure authentication to match the webhook provider's capabilities.
+Public paths use the route's middleware, including `basicAuth` and `requireApiKey`. A webhook provider that can't sign in needs a [path without authentication](#paths-without-authentication) instead. A closed route publishes those paths too.
 
 Use `--closed=false` to reopen the route. In a manifest, set `closed: true` in the `route` block. If `kip app update --closed` reports that the cluster dropped the setting, run `kip upgrade` to install a CRD that supports closed routes, then retry.
+
+### Opening a path without authentication {#paths-without-authentication}
+
+If a payment provider or Git host can't use basic auth or send your API key, add its webhook path to the route's `noAuthPaths`. Only the listed paths skip authentication.
+
+```bash
+kip app route no-auth add api /billing/webhook
+kip app route no-auth list api
+kip app route no-auth remove api /billing/webhook
+```
+
+You can also configure the exception in `kipper.yaml`.
+
+```yaml
+    route:
+      basicAuth: true
+      noAuthPaths:
+        - /billing/webhook
+```
+
+In the console, use **Paths without authentication** on the app's **Settings** tab.
+
+Anyone can call such a path, so the app has to check who sent the request. For webhooks, that usually means verifying the provider's signature.
+
+- Each entry is relative to the route's base path and matches one path exactly, with or without a trailing slash. `/billing/webhook` doesn't open `/billing/webhook/test`. Traefik resolves `..`, double slashes and percent-encoded letters before it matches, and the app receives the resolved path.
+- The route's rate limit, configured security headers, and redirects still apply. Kipper also removes `X-Original-URL` and `X-Rewrite-URL` from these requests, because some frameworks use them in place of the requested path.
+- Kipper passes the sender's `Authorization` header to the app without checking it. Don't treat a username in that header as proof that the user signed in.
+- An entry opens its path even if `internalPaths` or the cluster's default list blocks it.
+- On a route without `basicAuth` or `requireApiKey`, the entry works like a public path. It stays open if you turn authentication on later.
+- When you change the route's host, base path, port, authentication, or `noAuthPaths`, Kipper temporarily removes all of the app's authentication exceptions until the change takes effect. This usually takes a few seconds. Webhook providers that support retries can redeliver failed requests.
+
+If an entry can't open, `kip app route no-auth list` marks it as not open yet. Check `RouteReady` for the reason. Common causes include the following.
+
+- Another app on the same host serves the path under a longer base path.
+- The route requires authentication and its name conflicts with another app or service.
+- The route's base path exceeds 256 characters or has invalid segments. Use letters, digits, and `.`, `_`, `~`, or `-` between single slashes. The segments `.` and `..` are invalid.
+
+On a shared host, an open exception takes priority over another app's block on a shorter prefix. Your app receives the request instead of the other app.
 
 ### Looking at a refused path yourself {#looking-at-a-refused-path-yourself}
 
@@ -349,7 +387,7 @@ kip exec domain-service -- curl -s localhost:8080/actuator/health
 
 Both reach the endpoint whether or not the route refuses it, and neither publishes anything. The console's web terminal on the app's page is the same thing without the CLI.
 
-If something outside the cluster has to reach one of these paths for good, that is what `publicPaths` is for, and it makes the path public. A reopened path is served through the route's own middleware chain, so where the route already has `basicAuth` or `requireApiKey` on it, the reopened path is behind that gate too. Reopening a path on an ungated route puts it on the public internet.
+If a service outside the cluster needs permanent access to one of these paths, use `publicPaths` to make the path public. Reopened paths use the route's middleware, including any `basicAuth` or `requireApiKey` checks, unless you also list them in [`noAuthPaths`](#paths-without-authentication). Reopening a path on an ungated route puts it on the public internet.
 
 ### Moving the endpoints instead {#moving-the-endpoints-instead}
 

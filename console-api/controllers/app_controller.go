@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
@@ -145,6 +146,23 @@ func (r *AppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl
 	// while cached, limiting duplicate events when a failure recurs.
 	defer func() { recordReconcileFailure(r.Recorder, &app, retErr) }()
 
+	// Revoke authentication exceptions before unrelated work can fail.
+	// If revocation fails, attempt the other withdrawals before stopping
+	// the rollout.
+	stillOpenErr := r.withdrawStaleNoAuthPaths(ctx, &app)
+	if stillOpenErr != nil {
+		apimeta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
+			Type:    kipperv1.ConditionRouteReady,
+			Status:  metav1.ConditionFalse,
+			Reason:  reasonPathStillWithoutAuth,
+			Message: fmt.Sprintf("a path may still accept unauthenticated requests because the controller could not confirm Ingress removal: %v", stillOpenErr),
+		})
+		r.writeStatusIfChanged(ctx, &app, statusAtEntry)
+		stillOpenErr = fmt.Errorf("closing paths without authentication: %w", stillOpenErr)
+	} else if PathMayStillSkipAuth(&app) {
+		apimeta.RemoveStatusCondition(&app.Status.Conditions, kipperv1.ConditionRouteReady)
+	}
+
 	if !app.DeletionTimestamp.IsZero() {
 		logger.Info("cleaning up app resources", "app", app.Name)
 		// Withdraw link access before cleanup can fail and delay app deletion.
@@ -153,6 +171,9 @@ func (r *AppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl
 		}
 		if err := r.sweepWriterSecrets(ctx, &app); err != nil {
 			return ctrl.Result{}, fmt.Errorf("sweeping writer secrets: %w", err)
+		}
+		if stillOpenErr != nil {
+			return ctrl.Result{}, stillOpenErr
 		}
 		// The host claim is sticky and is never released here. It stays held by
 		// the project until another project reserves the host once this project
@@ -164,8 +185,10 @@ func (r *AppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl
 	// Withdraw wildcard routes here because failures in earlier reconciliation
 	// steps could otherwise prevent the Ingress step from refusing them.
 	if app.Spec.Route != nil && wildcardHost(app.Spec.Route.Host) {
-		r.refuseWildcardHost(&app, app.Spec.Route.Host)
-		if err := r.deleteOwnedRouteIngresses(ctx, &app); err != nil {
+		if stillOpenErr == nil {
+			r.refuseWildcardHost(&app, app.Spec.Route.Host)
+		}
+		if err := r.deleteOwnedRouteIngresses(ctx, &app); err != nil && stillOpenErr == nil {
 			return ctrl.Result{}, fmt.Errorf("withdrawing a wildcard route: %w", err)
 		}
 		r.writeStatusIfChanged(ctx, &app, statusAtEntry)
@@ -215,6 +238,10 @@ func (r *AppReconciler) Reconcile(ctx context.Context, req ctrl.Request) (_ ctrl
 	links, err := r.reconcileLinkPolicy(ctx, &app)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("reconciling link policy: %w", err)
+	}
+	if stillOpenErr != nil {
+		r.writeStatusIfChanged(ctx, &app, statusAtEntry)
+		return ctrl.Result{}, stillOpenErr
 	}
 	if sweepErr != nil {
 		return ctrl.Result{}, sweepErr
@@ -1366,11 +1393,14 @@ func (r *AppReconciler) withdrawIngress(ctx context.Context, app *kipperv1.App, 
 }
 
 func (r *AppReconciler) deleteOwnedRouteIngresses(ctx context.Context, app *kipperv1.App) error {
-	// Keep the guard until all publishing Ingresses have been removed.
-	for _, name := range []string{app.Name, PublicPathsIngressName(app.Name)} {
-		if err := r.withdrawIngress(ctx, app, name); err != nil {
-			return err
-		}
+	// Attempt every withdrawal even if one fails. Keep the guard until
+	// all Ingresses that publish the app are gone.
+	var stuck []error
+	for _, name := range []string{NoAuthPathsIngressName(app.Name), app.Name, PublicPathsIngressName(app.Name)} {
+		stuck = append(stuck, r.withdrawIngress(ctx, app, name))
+	}
+	if err := stderrors.Join(stuck...); err != nil {
+		return err
 	}
 	if err := r.deleteOwnedIngressNamed(ctx, app, InternalPathsIngressName(app.Name)); err != nil {
 		return err
@@ -1379,6 +1409,9 @@ func (r *AppReconciler) deleteOwnedRouteIngresses(ctx context.Context, app *kipp
 		return err
 	}
 	if err := r.deleteOwnedIngressNamed(ctx, app, RedirectClusterHostsIngressName(app.Name)); err != nil {
+		return err
+	}
+	if err := r.deleteOwnedMiddleware(ctx, app, noAuthHeadersName(app.Name)); err != nil {
 		return err
 	}
 	return r.reconcileInternalPathsMiddleware(ctx, app, false)
@@ -1390,21 +1423,19 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	// Derive the host through the same env source and helper the release
 	// ref-count uses, so reserve and release never disagree on an implicit
 	// host and free one that is still served.
-	host := ""
+	host, env := "", ""
 	if route != nil {
-		env, err := resolveNamespaceEnvironment(ctx, r.hostReader(), app.Namespace)
-		if err != nil {
+		var err error
+		if env, err = resolveNamespaceEnvironment(ctx, r.hostReader(), app.Namespace); err != nil {
 			return err
 		}
 		host = appRouteHost(app, r.Domain, env)
 	}
 
 	if route == nil || host == "" {
-		// Removing the route deletes its Ingresses while the project keeps its host claim.
-		if route == nil {
-			return r.deleteOwnedRouteIngresses(ctx, app)
-		}
-		return nil
+		// Removing the route or its host deletes its Ingresses while the project
+		// keeps its host claim.
+		return r.deleteOwnedRouteIngresses(ctx, app)
 	}
 
 	path := "/"
@@ -1464,6 +1495,8 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	if updateOnly {
 		ctx = withRouteUpdateOnly(ctx)
 	}
+	named := apimeta.FindStatusCondition(app.Status.Conditions, kipperv1.ConditionRouteReady)
+	sharedName := named != nil && named.Reason == reasonRouteNameShared
 
 	// Redirect-source hosts are resolved only after the canonical host holds
 	// its claim. A refused alias is skipped and reported on RouteReady,
@@ -1573,16 +1606,23 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	if len(routePaths) > 1 {
 		annotations[routerPriorityAnnotation] = prefixRulePriority(host, path)
 	}
+	noAuthPaths, noAuthProblems, err := r.ownNoAuthPaths(ctx, app, host, env)
+	if err != nil {
+		return err
+	}
 	if route.Closed {
 		delete(annotations, routerPriorityAnnotation)
-		routePaths = ingressPaths(closedPathRules(route), backend)
+		routePaths = ingressPaths(closedPathRules(route, noAuthPaths), backend)
 		if len(routePaths) == 0 {
 			apimeta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
 				Type:    kipperv1.ConditionRouteReady,
 				Status:  metav1.ConditionFalse,
 				Reason:  "ClosedWithoutPublicPaths",
-				Message: "closed route has no usable public paths; removing its Ingresses",
+				Message: "Removing the closed route's Ingresses because it has no usable public paths",
 			})
+			for _, problem := range noAuthProblems {
+				addRouteProblem(app, reasonNoAuthPathNotOpen, problem)
+			}
 			return r.deleteOwnedRouteIngresses(ctx, app)
 		}
 	}
@@ -1612,6 +1652,30 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 		},
 	}
 
+	// Withdraw changed exceptions before updating the route. Publish them
+	// only after the new access rules are in place.
+	var noAuth *networkingv1.Ingress
+	// A name conflict only risks bypassing authentication on a gated route.
+	if gated := route.BasicAuth || route.RequireAPIKey; len(noAuthPaths) > 0 && sharedName && gated {
+		noAuthProblems = append(noAuthProblems, "The route's name conflicts with another app or service, so no path skips authentication")
+	} else if len(noAuthPaths) > 0 {
+		noAuth = r.noAuthIngress(app, host, tlsEntry, backend, noAuthPaths, middlewareParts)
+	}
+	if err := r.withdrawChangedNoAuthPaths(ctx, app, noAuth); err != nil {
+		return err
+	}
+	openNoAuthPaths := func() error {
+		for _, problem := range noAuthProblems {
+			addRouteProblem(app, reasonNoAuthPathNotOpen, problem)
+		}
+		if err := r.publishNoAuthPaths(ctx, app, noAuth); err != nil {
+			addRouteProblem(app, reasonNoAuthPathNotOpen,
+				fmt.Sprintf("Could not open the paths without authentication: %v", err))
+			return err
+		}
+		return nil
+	}
+
 	// Withdraw the old host before moving its guard.
 	if err := r.withdrawSupersededPublication(ctx, app, host); err != nil {
 		if stderrors.Is(err, errHostChangeWaits) {
@@ -1638,7 +1702,7 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 			})
 			return err
 		}
-		return redirectHostsErr
+		return stderrors.Join(openNoAuthPaths(), redirectHostsErr)
 	}
 	// Keep the old path protected until the main Ingress moves. Its update
 	// triggers another pass to remove the old rules.
@@ -1669,7 +1733,7 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	if err := r.applyOwnedIngress(ctx, app, desired); err != nil {
 		return err
 	}
-	return redirectHostsErr
+	return stderrors.Join(openNoAuthPaths(), redirectHostsErr)
 }
 
 const instanceProxyPortOffset = 10000
@@ -2547,6 +2611,8 @@ func (r *AppReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(routeGuardChanged())).
 		Watches(&kipperv1.App{}, handler.EnqueueRequestsFromMapFunc(r.enqueueCallersOfLinkTarget)).
 		Watches(&kipperv1.App{}, handler.EnqueueRequestsFromMapFunc(r.enqueueLinkTargets)).
+		Watches(&kipperv1.App{}, handler.EnqueueRequestsFromMapFunc(r.enqueueNoAuthPeers),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		// Consent is the target project's decision, and withdrawing it has to
 		// actually close the paths it authorised rather than wait for something
 		// unrelated to touch each caller.

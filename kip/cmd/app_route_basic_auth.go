@@ -68,21 +68,26 @@ func init() {
 
 // These hooks let tests replace clients and simulate changes during prompts.
 var (
-	newBasicAuthDeployer       = basicAuthDeployer
+	newRouteDeployer           = routeDeployer
 	promptBasicAuthPassword    = promptHidden
 	confirmTurningBasicAuthOff = confirmBasicAuthOff
 )
 
-func basicAuthDeployer(cmd *cobra.Command, app string) (string, *deployer.Deployer, error) {
+func routeDeployer(cmd *cobra.Command, app string) (string, *deployer.Deployer, error) {
 	ns, k8sClient, err := resolveAppNamespace(cmd, app)
 	if err != nil {
 		return "", nil, err
 	}
-	return ns, &deployer.Deployer{Client: k8sClient.Clientset(), Dynamic: k8sClient.Dynamic()}, nil
+	cluster, err := loadCurrentClusterConfig()
+	if err != nil {
+		return "", nil, err
+	}
+	derived := derivedRouteHost(app, namespaceEnvironment(context.Background(), k8sClient.Clientset(), ns), cluster.Domain)
+	return ns, &deployer.Deployer{Client: k8sClient.Clientset(), Dynamic: k8sClient.Dynamic(), DerivedHost: derived}, nil
 }
 
 func runAppRouteBasicAuthList(cmd *cobra.Command, args []string) error {
-	ns, d, err := newBasicAuthDeployer(cmd, args[0])
+	ns, d, err := newRouteDeployer(cmd, args[0])
 	if err != nil {
 		return err
 	}
@@ -131,7 +136,7 @@ func writeBasicAuthUsers(out io.Writer, app string, enabled bool, users []string
 
 func runAppRouteBasicAuthAdd(cmd *cobra.Command, args []string) error {
 	app, username := args[0], args[1]
-	ns, d, err := newBasicAuthDeployer(cmd, app)
+	ns, d, err := newRouteDeployer(cmd, app)
 	if err != nil {
 		return err
 	}
@@ -203,7 +208,7 @@ func runAppRouteBasicAuthRemove(cmd *cobra.Command, args []string) error {
 	case !all && len(args) == 1:
 		return fmt.Errorf("name the user to remove, or pass --all to turn basic auth off")
 	}
-	ns, d, err := newBasicAuthDeployer(cmd, app)
+	ns, d, err := newRouteDeployer(cmd, app)
 	if err != nil {
 		return err
 	}

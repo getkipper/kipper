@@ -76,6 +76,7 @@ func TestExportThenApplyChangesNothing(t *testing.T) {
 			"redirectFrom":  []interface{}{"www.example.com"},
 			"internalPaths": []interface{}{"/actuator"},
 			"publicPaths":   []interface{}{"/actuator/health"},
+			"noAuthPaths":   []interface{}{"/billing/webhook"},
 		},
 	})
 	app.SetManagedFields([]metav1.ManagedFieldsEntry{resourceOwner("console-api", "cpuRequest", "cpuLimit", "memoryRequest", "memoryLimit")})

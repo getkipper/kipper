@@ -73,8 +73,9 @@ type Options struct {
 
 // Deployer creates Kipper App CRs for application deployments.
 type Deployer struct {
-	Client  kubernetes.Interface
-	Dynamic dynamic.Interface
+	Client      kubernetes.Interface
+	Dynamic     dynamic.Interface
+	DerivedHost string
 }
 
 // Deploy creates an App with defaults or merges fields selected by
