@@ -275,13 +275,19 @@ upgrades the control plane one minor at a time, and when the server or a worker 
 a newer release, because kip prevents k3s downgrades. It also stops while a worker is still
 joining. Workers follow the skew rules below.
 
-The server moves first. kip runs the k3s install script for the pinned release and
-restarts k3s, then waits up to five minutes for the server's node to report Ready on
-that release. Restarting k3s pauses the Kubernetes API, usually for under a minute,
-while running pods keep serving. A server whose node already reports the pinned
-release keeps running, and one whose binary was replaced by an interrupted attempt is
-restarted. The workers then follow as described below, and a failed step names the
-command to run again.
+kip upgrades the server first. If the server's node already reports the pinned
+release, kip leaves k3s running. Otherwise, kip runs the k3s install script for
+the pinned release and restarts k3s. kip also restarts k3s if an interrupted
+upgrade replaced the binary but the node still reports the old release.
+
+Restarting k3s pauses the Kubernetes API, usually for under a minute, while
+running pods keep serving. During the pause, apps that call the Kubernetes
+API directly may receive errors.
+
+Even if k3s was already up to date, kip waits up to five minutes for the server's
+node to report Ready on the pinned release before upgrading the workers as
+described below.
+If a step fails, kip tells you which command to run again.
 
 If your Ubuntu 26.04 nodes ran a version of k3s earlier than 1.36.8, reboot
 them one at a time after the upgrade. Reboot the server first with `kip node reboot`, then

@@ -11,15 +11,35 @@ func PinnedK3sVersion() string {
 	return k3sVersion
 }
 
-// serverInstallCommand builds the pinned k3s install command in server mode.
-// With forceRestart, the command restarts k3s even if its files are unchanged.
-func serverInstallCommand(forceRestart bool) string {
-	force := ""
-	if forceRestart {
-		force = "INSTALL_K3S_FORCE_RESTART=true "
+// serverInstallCommand builds a command to install the pinned k3s server release.
+// On a fresh install, the script starts k3s. If restart is true, the command
+// restarts k3s through systemd after the script succeeds, even if no files
+// changed. If the script download or installation fails, the server keeps running.
+//
+// Using systemd bypasses the installer's cleanup of Kubernetes and Flannel
+// iptables rules, which can disrupt app traffic until k3s restores them.
+func serverInstallCommand(restart bool) string {
+	pull, skipStart, then := "", "", ""
+	if restart {
+		pull = fmt.Sprintf(pullK3sImages, k3sVersion)
+		skipStart, then = "INSTALL_K3S_SKIP_START=true ", " && systemctl restart k3s"
 	}
-	return fmt.Sprintf("curl -sfL https://get.k3s.io | %sINSTALL_K3S_VERSION='%s' INSTALL_K3S_EXEC='server' sh -", force, k3sVersion)
+	return fmt.Sprintf(`s=$(mktemp) || exit 1
+trap 'rm -f "$s"' EXIT
+%scurl -sfL https://get.k3s.io -o "$s" && [ -s "$s" ] || { echo "failed to download the k3s install script"; exit 1; }
+%sINSTALL_K3S_VERSION='%s' INSTALL_K3S_EXEC='server' sh "$s"%s`, pull, skipStart, k3sVersion, then)
 }
+
+// pullK3sImages tries to cache the target release's load balancer and CoreDNS
+// images, and the pause image that every new pod needs, on the server before
+// restarting k3s. When k3s replaces those pods, waiting for downloads can
+// interrupt traffic on ports 80 and 443 or disrupt cluster DNS. The image list
+// download and each pull have time limits. Failures are safe to ignore because
+// k3s can pull missing images on demand.
+const pullK3sImages = `curl -sfL --max-time 30 'https://github.com/k3s-io/k3s/releases/download/%s/k3s-images.txt' -o "$s" &&
+grep -E '/(klipper-lb|mirrored-coredns-coredns|mirrored-pause):' "$s" | while read -r image; do timeout -k 5 120 k3s crictl pull "$image" < /dev/null > /dev/null 2>&1; done
+: > "$s"
+`
 
 // planServerK3sUpgrade reports whether a server running installed needs the
 // install script to reach pin. It returns an error when k3s is absent, newer

@@ -132,13 +132,15 @@ func checkK3sSkew(installed string, records []NodeRecord, versions map[string]no
 }
 
 // agentUpgradeCommand builds a command to install target in agent mode.
-// The command checks the recorded machine ID and accepts an installed version
-// of current or target, allowing retries after the binary has been replaced.
 // Callers must validate the arguments and ensure target is at least current
-// to prevent downgrades. The command loads the agent's environment file before
-// the installer rewrites it, preserving the join URL and token. It forces a
-// k3s-agent restart even if a previous attempt wrote the target files. Running
-// pods are preserved.
+// to prevent downgrades. The command checks the recorded machine ID and accepts
+// either current or target so retries work after a binary replacement.
+// It loads the agent's environment before the installer rewrites the file
+// to preserve the join URL and token.
+//
+// After a successful install, the command restarts k3s-agent through systemd
+// even if a previous attempt wrote the target files. This keeps pods running
+// and bypasses the installer's iptables cleanup.
 func agentUpgradeCommand(machineID, current, target string) string {
 	return fmt.Sprintf(`id=$(cat %[1]s 2>/dev/null)
 [ "$id" = %[2]s ] || { echo "this host is machine ${id:-unknown}, but the node records name machine %[2]s at this address. kip left it unchanged"; exit 1; }
@@ -150,8 +152,8 @@ set -a && . "$f" && set +a || exit 1
 [ -n "${K3S_URL:-}" ] || { echo "$f names no server (K3S_URL)"; exit 1; }
 s=$(mktemp) || exit 1
 trap 'rm -f "$s"' EXIT
-curl -sfL https://get.k3s.io -o "$s" || { echo "downloading the k3s install script failed"; exit 1; }
-INSTALL_K3S_VERSION=%[4]s INSTALL_K3S_EXEC=agent INSTALL_K3S_FORCE_RESTART=true sh "$s"`,
+curl -sfL https://get.k3s.io -o "$s" && [ -s "$s" ] || { echo "failed to download the k3s install script"; exit 1; }
+INSTALL_K3S_VERSION=%[4]s INSTALL_K3S_EXEC=agent INSTALL_K3S_SKIP_START=true sh "$s" && systemctl restart k3s-agent`,
 		leaseMachineIDFile, shellQuote(machineID), shellQuote(current), shellQuote(target), shellQuote(k3sAgentEnvFile))
 }
 

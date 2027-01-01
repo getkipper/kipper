@@ -247,9 +247,9 @@ func TestInstallK3sKeepsAnyExistingExternalAddressForm(t *testing.T) {
 	}
 }
 
-// The k3s script checks its binary, service and environment files for changes.
-// A config written by an interrupted run may match the next run's config while
-// k3s still uses older settings, so every re-run forces a restart.
+// The installer checks the binary, service, and environment files for changes.
+// An interrupted run can leave the new configuration on disk while k3s still
+// uses the old settings, so kip forces a restart on every rerun.
 func TestInstallK3sRestartsK3sOnARerun(t *testing.T) {
 	unchanged := renderK3sConfig("203.0.113.10", wireguardBackend, "", true)
 	for _, tc := range []struct {
@@ -266,8 +266,8 @@ func TestInstallK3sRestartsK3sOnARerun(t *testing.T) {
 
 		i := h.index("get.k3s.io")
 		require.NotEqual(t, -1, i, tc.name)
-		assert.Equal(t, tc.restart, strings.Contains(h.commands[i], "INSTALL_K3S_FORCE_RESTART=true"), tc.name)
-		assert.Equal(t, -1, h.index("systemctl restart k3s"), tc.name)
+		assert.Equal(t, tc.restart, strings.HasSuffix(h.commands[i], "&& systemctl restart k3s"), tc.name)
+		assert.Equal(t, tc.restart, strings.Contains(h.commands[i], "INSTALL_K3S_SKIP_START=true"), tc.name)
 	}
 }
 
