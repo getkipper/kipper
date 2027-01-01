@@ -539,7 +539,7 @@ Kipper works with any Docker image, but for production deployments we recommend 
 ### Run as a non-root user
 
 ```dockerfile
-FROM node:20-alpine
+FROM node:22-alpine
 
 # Create a non-root user
 RUN addgroup -S app && adduser -S app -G app
@@ -573,7 +573,7 @@ CMD ["java", "-jar", "app.jar"]
 
 ### Use minimal base images
 
-Prefer Alpine-based images (`node:20-alpine`, `eclipse-temurin:21-jre-alpine`) over full Debian images. Smaller images have fewer packages and a smaller attack surface.
+Prefer Alpine-based images (`node:22-alpine`, `eclipse-temurin:21-jre-alpine`) over full Debian images. Smaller images have fewer packages and a smaller attack surface.
 
 ### Supply secrets at runtime {#don-t-store-secrets-in-images}
 
