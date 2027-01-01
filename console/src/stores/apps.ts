@@ -26,6 +26,12 @@ export const useAppsStore = defineStore('apps', () => {
     loading.value = true
     error.value = null
     try {
+      // A page opened directly can get here before the layout has loaded the projects.
+      if (!projectsStore.projects.length) {
+        await projectsStore.loadProjects()
+        if (projectsStore.error) throw new Error(projectsStore.error)
+      }
+
       const namespaces = new Set<string>()
       for (const project of projectsStore.projects) {
         for (const env of project.environments) {
