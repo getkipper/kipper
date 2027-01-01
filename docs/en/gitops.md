@@ -107,9 +107,9 @@ Each app supports up to 64 links. Omitting an existing link removes it and requi
 `route` is the largest block an app can carry. Every field is optional, and the manifest is the only
 place several of them can be set at all. `kip app deploy` covers `group` and `path` through `--route`,
 plus `redirectFrom`, `rateLimit`, `noSecurityHeaders`, `internalPaths` and `publicPaths`.
-Use `kip app update --closed` to close a route, `kip app route set` for `host`, and
-`kip app route basic-auth` for `basicAuth` and its users. Set the remaining fields in the
-manifest or console.
+Use `kip app update --closed` to close a route, `kip app route set` for `host`,
+`kip app route basic-auth` for `basicAuth` and its users, and `kip app route no-auth` for
+`noAuthPaths`. Set the remaining fields in the manifest or console.
 
 | Field | What it does |
 |---|---|
@@ -124,8 +124,9 @@ manifest or console.
 | `cspAllowlist` | Extra origins to permit in the Content-Security-Policy header. |
 | `noSecurityHeaders` | Drops the security header middleware, for an app that sets its own. |
 | `internalPaths` | Path prefixes refused at the ingress with a 404, on every route the app has. The match is literal and case-sensitive; see [what the refusal reaches, and what it does not](/en/routing#what-the-refusal-reaches-and-what-it-does-not). |
-| `publicPaths` | Exact paths to publish on a closed route or allow through blocked prefixes. Each also matches its trailing-slash form. |
-| `closed` | Publishes only the route's `publicPaths`, for example to expose a webhook. See [closing a route](/en/routing#closing-a-route-except-for-one-path). |
+| `publicPaths` | Exact paths to publish on a closed route or allow through blocked prefixes. Each also matches its trailing-slash form. Any `basicAuth` and `requireApiKey` checks still apply unless the path also appears in `noAuthPaths`. |
+| `noAuthPaths` | Exact paths that skip `basicAuth` and `requireApiKey`, such as a signed webhook endpoint. See [paths without authentication](/en/routing#paths-without-authentication). |
+| `closed` | Publishes only the route's `publicPaths` and `noAuthPaths`, for example to expose a webhook. See [closing a route](/en/routing#closing-a-route-except-for-one-path). |
 | `noInstanceHeader` | Drops the header naming which pod answered. |
 
 ```yaml

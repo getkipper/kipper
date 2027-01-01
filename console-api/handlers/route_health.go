@@ -24,15 +24,15 @@ type RouteHealth struct {
 	Unpublished  bool   `json:"unpublished,omitempty"`
 }
 
-// unpublishedHealth confirms that a closed route has no usable public paths
-// and both its app and public-exception Ingresses are absent. Otherwise, callers
-// use live health because an existing Ingress may still serve traffic.
+// unpublishedHealth requires a closed route with no usable public paths and
+// confirmation that all Ingresses serving the app are gone. Otherwise callers
+// use live health because an Ingress may still serve traffic.
 func unpublishedHealth(ctx context.Context, kubeClient kubernetes.Interface, app *kipperv1.App) (RouteHealth, bool) {
 	route := app.Spec.Route
 	if route == nil || !route.Closed || len(controllers.ClosedRoutePaths(route)) > 0 || kubeClient == nil {
 		return RouteHealth{}, false
 	}
-	for _, name := range []string{app.Name, controllers.PublicPathsIngressName(app.Name)} {
+	for _, name := range []string{app.Name, controllers.PublicPathsIngressName(app.Name), controllers.NoAuthPathsIngressName(app.Name)} {
 		_, err := kubeClient.NetworkingV1().Ingresses(app.Namespace).Get(ctx, name, metav1.GetOptions{})
 		if !kerrors.IsNotFound(err) {
 			return RouteHealth{}, false

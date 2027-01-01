@@ -33,16 +33,16 @@ func basicAuthApp(uid string, basicAuth bool) *unstructured.Unstructured {
 	}}
 }
 
-// useBasicAuthDeployer points the basic-auth commands at fake clients holding
-// one app, docs, with the given UID.
-func useBasicAuthDeployer(t *testing.T, uid string, basicAuth bool) *deployer.Deployer {
+// useRouteDeployer points the route commands at fake clients holding
+// one app, docs, with the UID uid-1.
+func useRouteDeployer(t *testing.T, basicAuth bool) *deployer.Deployer {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "kipper.run", Version: "v1alpha1", Kind: "App"}, &unstructured.Unstructured{})
 	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Group: "kipper.run", Version: "v1alpha1", Kind: "AppList"}, &unstructured.UnstructuredList{})
-	d := &deployer.Deployer{Client: fake.NewClientset(), Dynamic: dynamicfake.NewSimpleDynamicClient(scheme, basicAuthApp(uid, basicAuth))}
-	newBasicAuthDeployer = func(*cobra.Command, string) (string, *deployer.Deployer, error) { return "shop", d, nil }
-	t.Cleanup(func() { newBasicAuthDeployer = basicAuthDeployer })
+	d := &deployer.Deployer{Client: fake.NewClientset(), Dynamic: dynamicfake.NewSimpleDynamicClient(scheme, basicAuthApp("uid-1", basicAuth))}
+	newRouteDeployer = func(*cobra.Command, string) (string, *deployer.Deployer, error) { return "shop", d, nil }
+	t.Cleanup(func() { newRouteDeployer = routeDeployer })
 	return d
 }
 
@@ -57,7 +57,7 @@ func replaceDocsApp(t *testing.T, d *deployer.Deployer, basicAuth bool) {
 }
 
 func TestBasicAuthAddRefusesAnAppCreatedAgainDuringThePasswordPrompt(t *testing.T) {
-	d := useBasicAuthDeployer(t, "uid-1", false)
+	d := useRouteDeployer(t, false)
 	promptBasicAuthPassword = func(string) (string, error) {
 		replaceDocsApp(t, d, false)
 		return "pass-one", nil
@@ -72,7 +72,7 @@ func TestBasicAuthAddRefusesAnAppCreatedAgainDuringThePasswordPrompt(t *testing.
 }
 
 func TestBasicAuthRemoveAllRefusesAnAppCreatedAgainDuringTheConfirmation(t *testing.T) {
-	d := useBasicAuthDeployer(t, "uid-1", true)
+	d := useRouteDeployer(t, true)
 	ctx := context.Background()
 	confirmTurningBasicAuthOff = func(io.Reader, bool, bool) error {
 		replaceDocsApp(t, d, true)

@@ -73,3 +73,9 @@ func TestRouteGatesNameAClosedRoute(t *testing.T) {
 
 	assert.Equal(t, []string{"closed", "public paths /hook"}, gates)
 }
+
+func TestRouteGatesNamePathsWithoutAuthentication(t *testing.T) {
+	gates := RouteGates(map[string]interface{}{"basicAuth": true, "publicPaths": []interface{}{"/health"}, "noAuthPaths": []interface{}{"/hook"}})
+
+	assert.Equal(t, []string{"basic auth", "public paths /health", "paths without authentication /hook"}, gates)
+}

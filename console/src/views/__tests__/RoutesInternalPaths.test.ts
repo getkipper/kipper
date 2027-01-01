@@ -6,6 +6,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import Routes from '../Routes.vue'
 import * as appsApi from '@/api/apps'
 import * as routesApi from '@/api/routes'
+import { useAuthStore } from '@/stores/auth'
 import { useProjectsStore } from '@/stores/projects'
 
 vi.mock('@/api/client', () => ({
@@ -45,8 +46,9 @@ function group(routeGuard: boolean, refused: string[], publicPaths: string[] = [
   }
 }
 
-async function mountRoutes(g: ReturnType<typeof group>) {
+async function mountRoutes(g: ReturnType<typeof group>, admin = false) {
   setActivePinia(createPinia())
+  if (admin) useAuthStore().role = 'admin'
   useProjectsStore().globalNamespace = 'shop-test'
   vi.mocked(routesApi.fetchRoutes).mockResolvedValue([g] as never)
   vi.mocked(appsApi.fetchApps).mockResolvedValue([] as never)
@@ -109,6 +111,33 @@ describe('what a route publishes', () => {
     expect(document.body.innerHTML).toContain('route-closed-empty')
   })
 
+  it('separates paths without authentication from those behind it', async () => {
+    const g = group(false, [], ['/domains-api/health'])
+    Object.assign(g.routes[0], {
+      basic_auth: true,
+      require_api_key: true,
+      no_auth_paths: [
+        { path: '/domains-api/hook', state: 'open' },
+        { path: '/domains-api/late', state: 'pending' },
+        { path: '/domains-api/old', state: 'closing' },
+      ],
+    })
+    await mountRoutes(g)
+
+    const text = (id: string) => Array.from(document.body.querySelector(`[data-testid="${id}"]`)!.children).map(e => e.textContent?.trim()).join(' ')
+    expect(text('route-public-paths')).toContain('Published behind basic auth and an API key: /domains-api/health')
+    expect(text('route-no-auth-paths')).toContain('Without authentication: /domains-api/hook /domains-api/late (not open yet) /domains-api/old (still open, removal pending)')
+  })
+
+  it('does not call a closed route empty while a path without authentication is configured', async () => {
+    const g = group(false, [], [], true, true)
+    Object.assign(g.routes[0], { no_auth_paths: [{ path: '/domains-api/hook', state: 'open' }] })
+    await mountRoutes(g)
+
+    expect(document.body.innerHTML).not.toContain('route-closed-empty')
+    expect(document.body.innerHTML).toContain('/domains-api/hook')
+  })
+
   it('labels a host whose routes publish nothing instead of showing it as provisioning', async () => {
     const g = group(false, [], [], true, true)
     g.health = { ingress_ready: false, tls_ready: false, message: 'closed', unpublished: true } as never
@@ -116,5 +145,52 @@ describe('what a route publishes', () => {
 
     expect(document.body.textContent).toContain('Nothing published')
     expect(document.body.textContent).not.toContain('Provisioning')
+  })
+})
+
+it('says when paths without authentication could not be checked', async () => {
+  document.body.innerHTML = ''
+  await mountRoutes(group(true, [], ['/hook'], false, true))
+  expect(document.body.innerHTML).not.toContain('route-no-auth-unread')
+
+  document.body.innerHTML = ''
+  const g = group(true, [], ['/hook'], false, true)
+  Object.assign(g.routes[0]!, { basic_auth: true, no_auth_paths: null, no_auth_unread: true })
+  await mountRoutes(g)
+  expect(document.body.innerHTML).toContain('route-no-auth-unread')
+})
+
+describe('a path that outlives its route', () => {
+  const leftover = {
+    path: '/', service: 'web', app: 'web', port: 8080, health: HEALTH, refused_paths: [], public_paths: [],
+    refusal_ready: false, closed: true, leftover: true, no_auth_paths: [{ path: '/hook', state: 'closing' }],
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('is shown but left out of a group edit', async () => {
+    const g = group(true, [])
+    g.routes.push(leftover)
+    const wrapper = await mountRoutes(g, true)
+    expect(document.body.textContent).toContain('no longer has a route on this host')
+    expect(document.body.textContent).toContain('(still open, removal pending)')
+
+    await wrapper.find('[title="Edit"]').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === 'Update route group')!.trigger('click')
+    await flushPromises()
+    expect(routesApi.updateRouteGroup).toHaveBeenCalledWith('shop-test', {
+      host: 'shop-webapp-test.example.com', mappings: [{ path: '/domains-api/', app: 'domain-service' }],
+    })
+  })
+
+  it('cannot be edited or deleted on its own', async () => {
+    const wrapper = await mountRoutes({ ...group(true, []), routes: [leftover] }, true)
+    expect(document.body.textContent).toContain('/hook')
+    expect(wrapper.find('[title="Edit"]').exists()).toBe(false)
+    expect(wrapper.find('[title="Delete route group"]').exists()).toBe(false)
   })
 })

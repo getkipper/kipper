@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/getkipper/kipper/controller/pkg/internalpath"
 	"github.com/getkipper/kipper/controller/pkg/labels"
 
 	"github.com/getkipper/kipper/kip/internal/deployer"
@@ -57,8 +59,8 @@ var appRouteRemoveCmd = &cobra.Command{
 and through links. Pods may restart to remove the instance proxy.
 
 Removal also deletes the route's settings, including authentication, internal
-and public paths, redirects, the CSP allowlist and rate limit. Adding a route
-later uses defaults rather than restoring these settings. The command lists
+and public paths, paths without authentication, redirects, the CSP allowlist,
+and the rate limit. A new route starts with default settings. The command lists
 the settings being removed and asks for confirmation. Pass --yes to confirm
 in scripts or skip the prompt.`,
 	Args: cobra.ExactArgs(1),
@@ -90,18 +92,26 @@ func runAppRouteShow(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	writeRouteWithHost(os.Stdout, app, derivedRouteHost(args[0], namespaceEnvironment(context.Background(), k8sClient.Clientset(), ns), cluster.Domain))
+	derived := derivedRouteHost(args[0], namespaceEnvironment(context.Background(), k8sClient.Clientset(), ns), cluster.Domain)
+	d := &deployer.Deployer{Client: k8sClient.Clientset(), Dynamic: k8sClient.Dynamic(), DerivedHost: derived}
+	noAuth, err := d.NoAuthPathStates(context.Background(), app)
+	if err != nil {
+		return err
+	}
+	writeRouteWithHost(os.Stdout, app, derived, noAuth)
 	return nil
 }
 
 func writeRoute(out io.Writer, app *unstructured.Unstructured) {
-	writeRouteWithHost(out, app, "")
+	writeRouteWithHost(out, app, "", nil)
 }
 
-func writeRouteWithHost(out io.Writer, app *unstructured.Unstructured, derivedHost string) {
+func writeRouteWithHost(out io.Writer, app *unstructured.Unstructured, derivedHost string, noAuth []internalpath.NoAuthPath) {
 	route, found, _ := unstructured.NestedMap(app.Object, "spec", "route")
 	if !found {
-		say(out, "\n  %s has no route. Add one with: kip app route set %s --host <host>\n\n", app.GetName(), app.GetName())
+		say(out, "\n  %s has no route. Add one with: kip app route set %s --host <host>\n", app.GetName(), app.GetName())
+		writeNoAuthPaths(out, noAuth)
+		say(out, "\n")
 		return
 	}
 	view := routeView{app: app, derivedHost: derivedHost}
@@ -116,28 +126,72 @@ func writeRouteWithHost(out io.Writer, app *unstructured.Unstructured, derivedHo
 	}
 	say(out, "  Path:   %s\n", path)
 	say(out, "  URL:    %s\n", view.url())
-	if closed, _ := route["closed"].(bool); closed {
-		// These paths reflect configuration; RouteReady below reports reconciliation status.
-		if public, _, _ := unstructured.NestedStringSlice(route, "publicPaths"); len(public) > 0 {
-			if base := strings.TrimSuffix(path, "/"); base != "" {
-				for i := range public {
-					public[i] = base + public[i]
-				}
+	public := gatedPublicPaths(path, route, noAuth)
+	closed, _ := route["closed"].(bool)
+	if closed {
+		// Keep configured paths separate from the live status reported by RouteReady.
+		published := slices.Clone(public)
+		for _, p := range noAuth {
+			if p.State != internalpath.NoAuthClosing {
+				published = append(published, p.Path)
 			}
-			say(out, "  Closed: configured to publish only %s\n", strings.Join(public, ", "))
+		}
+		if len(published) > 0 {
+			say(out, "  Closed: configured to publish only %s\n", strings.Join(published, ", "))
 		} else {
 			say(out, "  Closed: configured with no public paths\n")
 		}
 	}
+	auth := routeAuthentication(route)
+	// Avoid listing paths twice when showing their authentication requirements.
+	delete(route, "publicPaths")
+	delete(route, "noAuthPaths")
 	if gates := deployer.RouteGates(route); len(gates) > 0 {
 		say(out, "  Gates:  %s\n", strings.Join(gates, "; "))
 	}
+	if len(public) > 0 && auth != "" {
+		say(out, "  Public paths behind %s: %s\n", auth, strings.Join(public, ", "))
+	} else if len(public) > 0 && !closed {
+		say(out, "  Public paths: %s\n", strings.Join(public, ", "))
+	}
+	writeNoAuthPaths(out, noAuth)
 	for _, c := range deployer.AppConditions(app) {
 		if c.Type == "RouteReady" {
 			writeConditions(out, []deployer.Condition{c})
 		}
 	}
 	say(out, "\n")
+}
+
+// gatedPublicPaths returns full public paths, excluding configured authentication
+// exceptions even while they await publication. Closing exceptions count as public
+// only if they still appear in publicPaths.
+func gatedPublicPaths(path string, route map[string]interface{}, noAuth []internalpath.NoAuthPath) []string {
+	paths, _, _ := unstructured.NestedStringSlice(route, "publicPaths")
+	var out []string
+	for _, p := range paths {
+		p = internalpath.RouteBase(path) + p
+		if !slices.ContainsFunc(noAuth, func(n internalpath.NoAuthPath) bool {
+			return n.Path == p && n.State != internalpath.NoAuthClosing
+		}) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func writeNoAuthPaths(out io.Writer, noAuth []internalpath.NoAuthPath) {
+	if len(noAuth) == 0 {
+		return
+	}
+	labels := make([]string, len(noAuth))
+	for i, p := range noAuth {
+		labels[i] = p.Path
+		if p.State != internalpath.NoAuthOpen {
+			labels[i] += " (" + noAuthStateLabel(p.State) + ")"
+		}
+	}
+	say(out, "  Paths without authentication: %s\n", strings.Join(labels, ", "))
 }
 
 func runAppRouteSet(cmd *cobra.Command, args []string) error {
@@ -252,7 +306,7 @@ func runAppRouteRemove(cmd *cobra.Command, args []string) error {
 func waitForRouteWithdrawn(ctx context.Context, gone func(context.Context, string) bool, name string, every time.Duration) bool {
 	for {
 		if gone(ctx, name) && gone(ctx, name+".redirect-hosts") && gone(ctx, name+".redirect-cluster-hosts") &&
-			gone(ctx, name+"-internal-paths") && gone(ctx, name+"-public-paths") {
+			gone(ctx, name+"-internal-paths") && gone(ctx, name+"-public-paths") && gone(ctx, name+"-no-auth-paths") {
 			return true
 		}
 		select {

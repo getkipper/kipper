@@ -430,36 +430,36 @@ func TestRouteGuard_TheObjectItBuildsIsTheObjectTheConsoleChecksFor(t *testing.T
 	require.NoError(t, c.Get(ctx, types.NamespacedName{
 		Name: InternalPathsIngressName("my-app"), Namespace: "project-test"}, &guard))
 
-	assert.True(t, RefusalInstalled(&guard, nil, app, guardedHost, true),
+	assert.True(t, RefusalInstalled(&guard, nil, nil, app, guardedHost, true),
 		"the guard the reconciler just built must read as installed")
 
 	widened := app.DeepCopy()
 	widened.Spec.Route.InternalPaths = []string{"/ops"}
-	assert.False(t, RefusalInstalled(&guard, nil, widened, guardedHost, true),
+	assert.False(t, RefusalInstalled(&guard, nil, nil, widened, guardedHost, true),
 		"a guard built before the route was widened does not yet refuse what it now names")
 
-	assert.False(t, RefusalInstalled(&guard, nil, app, "elsewhere.example.com", true),
+	assert.False(t, RefusalInstalled(&guard, nil, nil, app, "elsewhere.example.com", true),
 		"nor does one serving a host this route no longer uses")
 
 	assert.False(t, RefusalInstalled(&networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{Name: InternalPathsIngressName("my-app"), Namespace: "project-test"},
-	}, nil, app, guardedHost, true),
+	}, nil, nil, app, guardedHost, true),
 		"and an object under the name that refuses nothing is not a refusal")
 
 	// A stale public exception outranks the deny rules.
 	stale := guard.DeepCopy()
 	stale.Name = PublicPathsIngressName("my-app")
-	assert.False(t, RefusalInstalled(&guard, stale, app, guardedHost, true),
+	assert.False(t, RefusalInstalled(&guard, stale, nil, app, guardedHost, true),
 		"a public exception left behind by an edit still serves what this reports as refused")
 
 	chainless := guard.DeepCopy()
 	chainless.Annotations[routerMiddlewaresAnnotation] = "traefik-rate-limit@kubernetescrd"
-	assert.False(t, RefusalInstalled(chainless, nil, app, guardedHost, true),
+	assert.False(t, RefusalInstalled(chainless, nil, nil, app, guardedHost, true),
 		"a refusing router with nothing refusing in its chain is not a refusal")
 
 	adopted := guard.DeepCopy()
 	adopted.OwnerReferences = nil
-	assert.False(t, RefusalInstalled(adopted, nil, app, guardedHost, true),
+	assert.False(t, RefusalInstalled(adopted, nil, nil, app, guardedHost, true),
 		"nor is an object this app does not control")
 }
 
@@ -554,19 +554,19 @@ func TestRouteGuard_WhatDoesNotCountAsARefusal(t *testing.T) {
 	require.Contains(t, impostor.Annotations[routerMiddlewaresAnnotation],
 		"project-test-my-app-internal-paths@kubernetescrd",
 		"the point of this case is that searching the chain finds it")
-	assert.False(t, RefusalInstalled(impostor, nil, app, guardedHost, true),
+	assert.False(t, RefusalInstalled(impostor, nil, nil, app, guardedHost, true),
 		"a chain naming something else that merely ends the same way refuses nothing")
 	assert.False(t, refusalEnforced(impostor, nil, app, guardedHost, true))
 
 	otherClass := guard.DeepCopy()
 	otherClass.Spec.IngressClassName = strPtr("nginx")
-	assert.False(t, RefusalInstalled(otherClass, nil, app, guardedHost, true),
+	assert.False(t, RefusalInstalled(otherClass, nil, nil, app, guardedHost, true),
 		"a guard assigned to another controller is not refusing anything")
 	assert.False(t, refusalEnforced(otherClass, nil, app, guardedHost, true))
 
 	classless := guard.DeepCopy()
 	classless.Spec.IngressClassName = nil
-	assert.False(t, RefusalInstalled(classless, nil, app, guardedHost, true))
+	assert.False(t, RefusalInstalled(classless, nil, nil, app, guardedHost, true))
 }
 
 func TestRouteGuard_ABroaderRefusalIsStillARefusal(t *testing.T) {
@@ -588,14 +588,14 @@ func TestRouteGuard_ABroaderRefusalIsStillARefusal(t *testing.T) {
 
 	assert.True(t, refusalEnforced(&guard, nil, narrowed, guardedHost, true),
 		"everything this route asks to refuse is refused, so it must not be taken offline")
-	assert.False(t, RefusalInstalled(&guard, nil, narrowed, guardedHost, true),
+	assert.False(t, RefusalInstalled(&guard, nil, nil, narrowed, guardedHost, true),
 		"the console still reports it as unconfirmed, because it is not what the route asks for")
 
 	// A missing public exception also keeps enforcement stricter than requested.
 	withException := app.DeepCopy()
 	withException.Spec.Route.PublicPaths = []string{"/ops/metrics"}
 	assert.True(t, refusalEnforced(&guard, nil, withException, guardedHost, true))
-	assert.False(t, RefusalInstalled(&guard, nil, withException, guardedHost, true))
+	assert.False(t, RefusalInstalled(&guard, nil, nil, withException, guardedHost, true))
 }
 
 func TestRouteGuard_AStaleExceptionIsNotEnforcement(t *testing.T) {
@@ -617,7 +617,7 @@ func TestRouteGuard_AStaleExceptionIsNotEnforcement(t *testing.T) {
 	withdrawn.Spec.Route.PublicPaths = nil
 	assert.False(t, refusalEnforced(&deny, &allow, withdrawn, guardedHost, true),
 		"the exception is still being served, so the refusal is not in force")
-	assert.False(t, RefusalInstalled(&deny, &allow, withdrawn, guardedHost, true))
+	assert.False(t, RefusalInstalled(&deny, &allow, nil, withdrawn, guardedHost, true))
 }
 
 func TestRouteGuard_AnUnreadableGuardIsNotAnAbsentOne(t *testing.T) {

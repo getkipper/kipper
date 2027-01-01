@@ -613,7 +613,7 @@ Kipper does not run image scanning automatically. Build scanning into your CI pi
 
 You can password-protect any app with HTTP basic auth. This is useful for staging environments, internal tools, or documentation sites that aren't ready for public access yet.
 
-Basic auth applies one access rule to the whole app. Applications that need user roles, sessions, or account management should implement those features in their own authentication flow.
+Basic auth applies one access rule to the whole app, except for the [paths you open without authentication](#paths-that-skip-basic-auth). Applications that need user roles, sessions, or account management should implement those features in their own authentication flow.
 
 ### Enabling via the console
 
@@ -635,6 +635,16 @@ kip app route basic-auth remove docs --all   # Turns basic auth off, making the 
 ```
 
 As in the console, removing the last user keeps the app locked, and only `--all` turns basic auth off. See [`kip app route basic-auth`](/en/cli-reference#kip-app-route-basic-auth).
+
+### Paths that skip basic auth
+
+If a webhook sender can't sign in, open only the path it calls. All other protected paths still require a password.
+
+```bash
+kip app route no-auth add docs /billing/webhook
+```
+
+The same list applies to the API key gate. Anyone can call the path, so the app must verify the sender, for example by checking the webhook's signature. See [Opening a path without authentication](/en/routing#paths-without-authentication).
 
 ### How it works
 

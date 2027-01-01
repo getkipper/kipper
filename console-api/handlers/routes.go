@@ -15,6 +15,7 @@ import (
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/console-api/controllers"
 	"github.com/getkipper/kipper/console-api/domain"
+	"github.com/getkipper/kipper/controller/pkg/internalpath"
 )
 
 // Routes serves the cluster-wide list of configured public routes.
@@ -36,15 +37,20 @@ type Routes struct {
 }
 
 type routeEntry struct {
-	Path         string      `json:"path"`
-	Service      string      `json:"service"`
-	Port         int32       `json:"port"`
-	App          string      `json:"app"`
-	Health       RouteHealth `json:"health"`
-	RefusedPaths []string    `json:"refused_paths"`
-	PublicPaths  []string    `json:"public_paths"`
-	Closed       bool        `json:"closed,omitempty"`
-	RefusalReady bool        `json:"refusal_ready"`
+	Path          string                    `json:"path"`
+	Service       string                    `json:"service"`
+	Port          int32                     `json:"port"`
+	App           string                    `json:"app"`
+	Health        RouteHealth               `json:"health"`
+	RefusedPaths  []string                  `json:"refused_paths"`
+	PublicPaths   []string                  `json:"public_paths"`
+	NoAuthPaths   []internalpath.NoAuthPath `json:"no_auth_paths"`
+	BasicAuth     bool                      `json:"basic_auth,omitempty"`
+	RequireAPIKey bool                      `json:"require_api_key,omitempty"`
+	Closed        bool                      `json:"closed,omitempty"`
+	RefusalReady  bool                      `json:"refusal_ready"`
+	NoAuthUnread  bool                      `json:"no_auth_unread,omitempty"`
+	Leftover      bool                      `json:"leftover,omitempty"`
 
 	stopped     bool
 	unpublished *RouteHealth
@@ -62,10 +68,10 @@ type routeGroupResponse struct {
 	Health      RouteHealth  `json:"health"`
 }
 
-// List returns every configured public route, grouped by host. Each group
-// contains one entry per app that maps a path on that host. Configuration
-// comes from App.Spec.Route; live cluster state (Ingress + TLS) comes from
-// the routeHealth helper.
+// List groups the caller's routes by host, with one entry per app and the
+// root path first. App.Spec.Route supplies the configuration and routeHealth
+// checks live Ingress and TLS status. If withdrawal failed, the response can
+// include a read-only entry for an app that no longer has a route.
 //
 // GET /api/v1/routes
 func (rt *Routes) List(w http.ResponseWriter, r *http.Request) {
@@ -104,21 +110,27 @@ func (rt *Routes) List(w http.ResponseWriter, r *http.Request) {
 	for i := range appList.Items {
 		app := &appList.Items[i]
 		route := app.Spec.Route
-		if route == nil {
-			continue
-		}
 		// Only show routes in projects the caller belongs to.
 		if !canAccessNamespace(r, app.Namespace) {
 			continue
 		}
 		labels := nsLabels[app.Namespace]
 
-		host := rt.resolveRouteHost(app, route, labels)
-		if host == "" {
-			// Spec.Route is set but no host can be derived. The
-			// reconciler won't create an Ingress either, so there
-			// is nothing to display.
-			continue
+		host := ""
+		if route != nil {
+			host = rt.resolveRouteHost(app, route, labels)
+		}
+		var noAuth *networkingv1.Ingress
+		leftover, readable := host == "", true
+		if leftover {
+			// Keep lingering unauthenticated paths visible after route removal.
+			if noAuth = rt.leftoverNoAuthIngress(ctx, app); noAuth == nil {
+				continue
+			}
+			host = noAuth.Spec.Rules[0].Host
+			route = &kipperv1.AppRoute{Closed: true}
+		} else {
+			noAuth, readable = rt.liveIngress(ctx, app.Namespace, controllers.NoAuthPathsIngressName(app.Name))
 		}
 
 		key := groupKey{app.Namespace, host}
@@ -143,24 +155,33 @@ func (rt *Routes) List(w http.ResponseWriter, r *http.Request) {
 		}
 
 		entry := routeEntry{
-			Path:         path,
-			Service:      app.Name,
-			Port:         app.Spec.Port,
-			App:          app.Name,
-			RefusedPaths: controllers.RefusedRoutePaths(route, guardOn),
-			PublicPaths:  controllers.ReopenedRoutePaths(route, guardOn),
-			Closed:       route.Closed,
-			RefusalReady: rt.refusalInstalled(ctx, app, host, guardOn),
-			stopped:      app.Spec.Stopped != nil,
+			Path:          path,
+			Service:       app.Name,
+			Port:          app.Spec.Port,
+			App:           app.Name,
+			RefusedPaths:  controllers.RefusedRoutePaths(route, guardOn),
+			PublicPaths:   controllers.ReopenedRoutePaths(route, guardOn),
+			BasicAuth:     route.BasicAuth,
+			RequireAPIKey: route.RequireAPIKey,
+			Closed:        route.Closed,
+			Leftover:      leftover,
+			NoAuthUnread:  !readable,
+			stopped:       app.Spec.Stopped != nil,
 		}
+		entry.NoAuthPaths = controllers.NoAuthPathStates(app, noAuth, host)
+		if !readable {
+			for i := range entry.NoAuthPaths {
+				entry.NoAuthPaths[i].State = internalpath.NoAuthUnknown
+			}
+		}
+		entry.RefusalReady = readable && rt.refusalInstalled(ctx, app, noAuth, host, guardOn)
 		if h, ok := unpublishedHealth(ctx, rt.Client, app); ok {
 			entry.unpublished = &h
 		}
 		group.Routes = append(group.Routes, entry)
 	}
 
-	// Sort path entries within each group for stable output; root path
-	// first, then alphabetical, so the primary app stays on top.
+	// Keep the primary app first and the remaining paths in lexical order.
 	for _, g := range grouped {
 		sort.SliceStable(g.Routes, func(i, j int) bool {
 			if g.Routes[i].Path == "/" {
@@ -193,32 +214,48 @@ func (rt *Routes) List(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, groups)
 }
 
-// refusalInstalled checks both guard Ingresses against the requested policy.
-// Stale public exceptions take priority over deny rules.
-func (rt *Routes) refusalInstalled(ctx context.Context, app *kipperv1.App, host string, guardOn bool) bool {
+// liveIngress returns (nil, true) for a missing Ingress and (nil, false)
+// when a read failure leaves the presence of stale exceptions unknown.
+func (rt *Routes) liveIngress(ctx context.Context, namespace, name string) (*networkingv1.Ingress, bool) {
 	if rt.Client == nil {
-		return false
+		return nil, false
 	}
-	// Treat read errors as unconfirmed protection: a stale exception may still exist.
-	read := func(name string) (*networkingv1.Ingress, bool) {
-		ing, err := rt.Client.NetworkingV1().Ingresses(app.Namespace).Get(ctx, name, metav1.GetOptions{})
-		if kerrors.IsNotFound(err) {
-			return nil, true
-		}
-		if err != nil {
-			return nil, false
-		}
-		return ing, true
+	ing, err := rt.Client.NetworkingV1().Ingresses(namespace).Get(ctx, name, metav1.GetOptions{})
+	if kerrors.IsNotFound(err) {
+		return nil, true
 	}
-	deny, ok := read(controllers.InternalPathsIngressName(app.Name))
+	if err != nil {
+		return nil, false
+	}
+	return ing, true
+}
+
+// refusalInstalled checks both guard Ingresses against the requested policy.
+// Stale public exceptions and paths without authentication take priority over
+// deny rules.
+func (rt *Routes) refusalInstalled(ctx context.Context, app *kipperv1.App, noAuth *networkingv1.Ingress, host string, guardOn bool) bool {
+	deny, ok := rt.liveIngress(ctx, app.Namespace, controllers.InternalPathsIngressName(app.Name))
 	if !ok {
 		return false
 	}
-	allow, ok := read(controllers.PublicPathsIngressName(app.Name))
+	allow, ok := rt.liveIngress(ctx, app.Namespace, controllers.PublicPathsIngressName(app.Name))
 	if !ok {
 		return false
 	}
-	return controllers.RefusalInstalled(deny, allow, app, host, guardOn)
+	return controllers.RefusalInstalled(deny, allow, noAuth, app, host, guardOn)
+}
+
+// leftoverNoAuthIngress returns the Ingress that still serves the app's paths
+// without authentication after a failed attempt to close them, or nil.
+func (rt *Routes) leftoverNoAuthIngress(ctx context.Context, app *kipperv1.App) *networkingv1.Ingress {
+	if !controllers.PathMayStillSkipAuth(app) {
+		return nil
+	}
+	live, _ := rt.liveIngress(ctx, app.Namespace, controllers.NoAuthPathsIngressName(app.Name))
+	if live == nil || !metav1.IsControlledBy(live, app) || len(live.Spec.Rules) == 0 {
+		return nil
+	}
+	return live
 }
 
 // resolveRouteHost returns the effective host for an app's route. When

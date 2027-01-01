@@ -94,11 +94,11 @@ func redirectToMiddleware(app *kipperv1.App, host string) *unstructured.Unstruct
 	}
 }
 
-// routeMiddlewaresInUse collects middleware references from the main,
-// redirect, and public path Ingresses.
+// routeMiddlewaresInUse collects middleware references from the app's
+// publishing and redirect Ingresses.
 func (r *AppReconciler) routeMiddlewaresInUse(ctx context.Context, app *kipperv1.App) ([]string, error) {
 	var used []string
-	for _, name := range []string{app.Name, RedirectHostsIngressName(app.Name), RedirectClusterHostsIngressName(app.Name), PublicPathsIngressName(app.Name)} {
+	for _, name := range []string{app.Name, RedirectHostsIngressName(app.Name), RedirectClusterHostsIngressName(app.Name), PublicPathsIngressName(app.Name), NoAuthPathsIngressName(app.Name)} {
 		live, err := r.liveIngress(ctx, app, name)
 		if err != nil {
 			return nil, err

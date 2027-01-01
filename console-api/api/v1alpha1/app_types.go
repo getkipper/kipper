@@ -388,8 +388,19 @@ type AppRoute struct {
 	// +optional
 	PublicPaths []string `json:"publicPaths,omitempty"`
 
-	// Closed publishes only the route's PublicPaths, matched exactly, so a host
-	// can serve one endpoint of the app, such as a webhook, and nothing else.
+	// NoAuthPaths are exact paths, e.g. /billing/webhook, that skip this route's
+	// basic auth and API key gate. The app must authenticate their senders itself.
+	// They are public paths as well, so they also answer on a closed route and
+	// under a blocked prefix. The trailing-slash form is also allowed.
+	// +kubebuilder:validation:MaxItems=20
+	// +kubebuilder:validation:items:MaxLength=256
+	// +kubebuilder:validation:items:Pattern=`^(/(\.{3,}|\.*[A-Za-z0-9_~-][A-Za-z0-9._~-]*))+$`
+	// +optional
+	NoAuthPaths []string `json:"noAuthPaths,omitempty"`
+
+	// Closed publishes only the route's PublicPaths and NoAuthPaths, matched
+	// exactly, so a host can serve one endpoint of the app, such as a webhook,
+	// and nothing else.
 	// +optional
 	Closed bool `json:"closed,omitempty"`
 }

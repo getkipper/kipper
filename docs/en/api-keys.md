@@ -6,19 +6,21 @@ Protect an app’s public route with API keys. Issue a key to each consumer, att
 
 - A **usage plan** defines limits: requests per second, burst size, and an optional quota per day, week, or month.
 - An **API key** belongs to one plan and may be scoped to specific apps. The key travels in the `X-API-Key` request header.
-- An app opts in with **Require API key** in its settings. From then on, only requests with a valid key for that app are served.
+- An app opts in with **Require API key** in its settings. Once the gate is active, requests need a valid key for that app except on paths you explicitly open without authentication.
 
 Plans and keys live per environment, like apps. A key issued in `shop-prod` opens nothing in `shop-test`.
 
 ## Gating an app
 
-Open the app in the console, go to **Settings**, and switch on **Require API key**. Requests without a valid key get `401`; requests over their plan's rate or quota get `429`.
+Open the app in the console, go to **Settings**, and switch on **Require API key**. On protected paths, requests without a valid key get `401`. Requests over their plan's rate or quota get `429`.
 
 After enabling the gate, wait for the amber notice in Settings to clear. The notice means Kipper is still applying the middleware and the route is not yet protected.
 
-The check runs in a small in-cluster service (`kipper-authz`) that Traefik consults on every request to a gated route. It fails closed: if the service is down or cannot prove its view of the keys is current, gated routes answer `503` instead of letting unverified traffic through. Ungated apps are never affected. The key header is stripped before the request reaches your app, so your logs and backends never see key material.
+The check runs in a small in-cluster service (`kipper-authz`) that Traefik consults for each request subject to the gate. The service fails closed. If it is down or cannot confirm that its key data is current, protected paths return `503` instead of letting unverified traffic through. Ungated apps are never affected. The key header is stripped before the request reaches your app, so your logs and backends never see key material.
 
 The gate sits at the ingress, so it covers requests arriving through the app's public URL. Another pod that calls your app directly over its internal cluster address skips the gate, the same as any in-cluster traffic (see [Namespace isolation](./security#namespace-isolation)). Treat the key check as your edge control, and use NetworkPolicies if you also need to restrict who can reach the app from inside the cluster.
+
+To let a sender without a key reach one endpoint, such as a signed webhook, add its path with `kip app route no-auth add <app> <path>`. Requests to that path skip the key check and don't count toward any usage plan. See [Opening a path without authentication](/en/routing#paths-without-authentication).
 
 ## Issuing keys
 
@@ -106,4 +108,4 @@ For aggregate per-app traffic (all requests, keyed or not), see [Observability](
 
 ## Failure behavior
 
-The gate is fail-closed by design. During an authz outage a gated route returns a clean `503` naming `kipper-authz`, and ungated routes keep serving. The service runs two replicas with a disruption budget, so a total outage is a rare, alertable event rather than a routine one. There is no fail-open switch: a route that asked for key enforcement never silently serves anonymous traffic.
+The gate is fail-closed by design. During an authz outage, protected paths return `503` with a message naming `kipper-authz`. Ungated routes keep serving requests. The service runs two replicas with a disruption budget, so a total outage is a rare, alertable event rather than a routine one. There is no fail-open switch. A route with key enforcement accepts anonymous requests only on the [paths you opened without authentication](/en/routing#paths-without-authentication).

@@ -27,8 +27,8 @@ func TestInternalPathSchemaMatchesTheValidator(t *testing.T) {
 			t.Errorf("the CRD carries %q, the validator uses %q", got, internalpath.SchemaPattern)
 		}
 	}
-	if found != 2 {
-		t.Fatalf("found %d path patterns in the CRD, want 2 (internalPaths and publicPaths)", found)
+	if found != 3 {
+		t.Fatalf("found %d path patterns in the CRD, want 3 (internalPaths, publicPaths and noAuthPaths)", found)
 	}
 }
 

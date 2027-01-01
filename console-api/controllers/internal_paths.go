@@ -27,7 +27,8 @@ import (
 // denyAuthAddress reaches the shared authz service across namespaces.
 const denyAuthAddress = "http://kipper-authz.kipper-system.svc.cluster.local:8080/deny"
 
-// Priority order: public exceptions > denied paths > ordinary app routes.
+// Paths without authentication take precedence over public exceptions,
+// followed by deny rules and then ordinary app routes.
 const (
 	refusePriority = "100000"
 	allowPriority  = "200000"
@@ -114,22 +115,23 @@ func refusalPathRules(routePath string, prefixes []string) []ingressPathRule {
 	return rules
 }
 
-// ClosedRoutePaths returns the valid exact-match paths the reconciler uses for
-// a closed route, including the route base and trailing-slash variants.
+// ClosedRoutePaths returns exact paths from PublicPaths and usable NoAuthPaths,
+// including the route base and trailing-slash variants. It does not check
+// whether another app owns a more specific route.
 func ClosedRoutePaths(route *kipperv1.AppRoute) []string {
 	return closedRoutePaths(route)
 }
 
 func closedRoutePaths(route *kipperv1.AppRoute) []string {
 	var paths []string
-	for _, rule := range closedPathRules(route) {
+	for _, rule := range closedPathRules(route, usableNoAuthPaths(route)) {
 		paths = append(paths, rule.path)
 	}
 	return paths
 }
 
-func closedPathRules(route *kipperv1.AppRoute) []ingressPathRule {
-	return reopenedPathRules(route.Path, internalpath.Clean(route.PublicPaths))
+func closedPathRules(route *kipperv1.AppRoute, noAuth []string) []ingressPathRule {
+	return reopenedPathRules(route.Path, internalpath.Clean(slices.Concat(route.PublicPaths, noAuth)))
 }
 
 // reopenedPathRules matches each public exception and its trailing-slash form
@@ -162,7 +164,7 @@ func unusablePaths(route *kipperv1.AppRoute) []string {
 		return nil
 	}
 	var bad []string
-	for _, declared := range [][]string{route.InternalPaths, route.PublicPaths} {
+	for _, declared := range [][]string{route.InternalPaths, route.PublicPaths, route.NoAuthPaths} {
 		kept := map[string]bool{}
 		for _, p := range internalpath.Clean(declared) {
 			kept[p] = true
@@ -207,11 +209,12 @@ func RouteGuardEnabled(ctx context.Context, c client.Reader) (bool, error) {
 	return pc.Spec.RouteGuard != nil && pc.Spec.RouteGuard.BlockInternalPaths, nil
 }
 
-// RefusalInstalled checks whether both guard Ingresses match the requested policy,
-// including ownership, host, class, priority, rules, and the deny middleware reference.
-// Middleware contents are checked separately by guardEnforcing.
-func RefusalInstalled(deny, allow *networkingv1.Ingress, app *kipperv1.App, host string, blockDefaults bool) bool {
-	return refusalHolds(deny, allow, app, host, blockDefaults, true)
+// RefusalInstalled reports whether the requested deny rules and public exceptions
+// match the live Ingresses and no stale authentication exception overrides them.
+// It checks ownership, host, class, priority, paths, and the deny middleware
+// reference. guardEnforcing checks the middleware contents separately.
+func RefusalInstalled(deny, allow, noAuth *networkingv1.Ingress, app *kipperv1.App, host string, blockDefaults bool) bool {
+	return refusalHolds(deny, allow, app, host, blockDefaults, true) && noAuthCovers(noAuth, app, host)
 }
 
 // refusalEnforced checks that every requested refusal is covered. Extra deny rules
@@ -345,14 +348,14 @@ func guardMatches(ing *networkingv1.Ingress, app *kipperv1.App, host string, wan
 	return true
 }
 
-// withdrawSupersededPublication removes the old host's main and public path
+// withdrawSupersededPublication removes the old host's publishing
 // Ingresses before moving the guard. This briefly interrupts the route but
 // keeps internal paths protected if publication fails. Public exceptions would
 // otherwise outrank redirects on the old host. The function returns an error
 // if removal is pending or route name checks prevent recreation.
 func (r *AppReconciler) withdrawSupersededPublication(ctx context.Context, app *kipperv1.App, host string) error {
 	withdrawn := false
-	for _, name := range []string{app.Name, PublicPathsIngressName(app.Name)} {
+	for _, name := range []string{NoAuthPathsIngressName(app.Name), app.Name, PublicPathsIngressName(app.Name)} {
 		existing, err := r.liveIngress(ctx, app, name)
 		if err != nil {
 			return err
@@ -392,7 +395,11 @@ func (r *AppReconciler) guardEnforcing(ctx context.Context, app *kipperv1.App, h
 	if err != nil {
 		return false
 	}
-	if !refusalEnforced(deny, allow, app, host, blockDefaults) {
+	noAuth, err := r.liveIngress(ctx, app, NoAuthPathsIngressName(app.Name))
+	if err != nil {
+		return false
+	}
+	if !refusalEnforced(deny, allow, app, host, blockDefaults) || !noAuthCovers(noAuth, app, host) {
 		return false
 	}
 	return r.denyMiddlewareIntact(ctx, app)
@@ -433,14 +440,17 @@ func RefusedRoutePaths(route *kipperv1.AppRoute, blockDefaults bool) []string {
 	return belowRoutePath(route, refusedPrefixes(route, blockDefaults))
 }
 
-// ReopenedRoutePaths returns configured public exceptions with the route base
-// prepended. Closed routes include all valid public paths; open routes include
-// only those covered by a refused prefix. Trailing-slash variants are omitted.
+// ReopenedRoutePaths returns public paths with the route base prepended.
+// Open routes include only exceptions to blocked prefixes. Closed routes
+// include all valid public paths. Both exclude usable NoAuthPaths and omit
+// trailing-slash variants.
 func ReopenedRoutePaths(route *kipperv1.AppRoute, blockDefaults bool) []string {
+	reopened := reopenedPaths(route, refusedPrefixes(route, blockDefaults))
 	if route != nil && route.Closed {
-		return belowRoutePath(route, internalpath.Clean(route.PublicPaths))
+		reopened = internalpath.Clean(route.PublicPaths)
 	}
-	return belowRoutePath(route, reopenedPaths(route, refusedPrefixes(route, blockDefaults)))
+	noAuth := usableNoAuthPaths(route)
+	return belowRoutePath(route, slices.DeleteFunc(reopened, func(p string) bool { return slices.Contains(noAuth, p) }))
 }
 
 func belowRoutePath(route *kipperv1.AppRoute, paths []string) []string {

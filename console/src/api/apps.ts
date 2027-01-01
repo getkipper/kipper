@@ -552,30 +552,53 @@ export async function fetchRouteDnsStatus(
   return data
 }
 
+/**
+ * Route settings for an app. Internal paths block case-sensitive prefixes.
+ * Public paths allow exact matches through those blocks. Only no_auth_paths
+ * bypass basic auth and the API key check. The read-only api_key_gate_pending
+ * flag means the route may still accept requests without a required key.
+ */
 export interface AppSettings {
   security_headers: boolean
   instance_header: boolean
   rate_limit: number
-  require_api_key: boolean
+  require_api_key?: boolean
   csp_allowlist: string[]
   redirects: Array<{ source: string; target: string; permanent: boolean }>
   basic_auth: boolean
-  // Literal, case-sensitive prefixes blocked at ingress.
-  internal_paths: string[]
-  // Exact paths allowed through blocked prefixes.
-  public_paths: string[]
-  // Set by the API only: the key gate is on but not yet confirmed in place, so
-  // the route may still be reachable without a key. Read-only for the console.
+  internal_paths?: string[]
+  public_paths?: string[]
+  no_auth_paths?: string[]
+  app_uid?: string
+  route_address?: string
+  path_lists_before?: { require_api_key: boolean; internal_paths: string[]; public_paths: string[]; no_auth_paths: string[] }
   api_key_gate_pending?: boolean
 }
 
+/**
+ * Returns the app's settings or defaults if it has no route. A missing app yields HTTP 404.
+ * The returned `route_address` combines the configured host and path, with "/" as the default path.
+ * It contains only the path for a derived host and is empty when there is no route.
+ */
 export async function fetchSettings(project: string, app: string): Promise<AppSettings> {
   const { data } = await client.get<AppSettings>(`/projects/${project}/apps/${app}/settings`)
   return data
 }
 
-export async function updateSettings(project: string, app: string, settings: AppSettings): Promise<void> {
-  await client.put(`/projects/${project}/apps/${app}/settings`, settings)
+/**
+ * Saves route settings and returns the resulting access policy. Omitted path
+ * lists and API key requirements keep their stored values. Basic auth changes
+ * use separate endpoints.
+ *
+ * Send the original lists in `path_lists_before` to merge additions and removals
+ * with concurrent edits. Otherwise, each supplied list replaces the stored list.
+ * If `require_api_key` matches the snapshot, the API keeps the current stored value.
+ * The response omits the snapshot. The API returns HTTP 409 if the route is missing
+ * or if the supplied `app_uid` or `route_address` differs from its current value.
+ */
+export async function updateSettings(project: string, app: string, settings: AppSettings): Promise<AppSettings> {
+  const { data } = await client.put<AppSettings>(`/projects/${project}/apps/${app}/settings`, settings)
+  return data
 }
 
 /** Readiness modes. Use auto for inference and none to disable readiness checks. */

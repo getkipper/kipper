@@ -623,12 +623,11 @@ func runAppUpdate(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("nothing to update. Pass one or more of --image, --profile, --memory, --cpu, their -request or -limit forms, --tuning auto, --redirect-from, --internal-path, --public-path, --closed, --health, a --health-* flag, or --liveness-path")
 	}
 
-	ns, k8sClient, err := resolveAppNamespace(cmd, appName)
+	ns, d, err := newRouteDeployer(cmd, appName)
 	if err != nil {
 		return err
 	}
 
-	d := &deployer.Deployer{Client: k8sClient.Clientset(), Dynamic: k8sClient.Dynamic()}
 	ctx := context.Background()
 
 	if profile != "" {
@@ -704,6 +703,10 @@ func runAppUpdate(cmd *cobra.Command, args []string) error {
 		} else {
 			fmt.Printf("\n  ✔  Route set to open\n")
 		}
+	}
+
+	if internalSet || publicSet || closedSet {
+		showNoAuthPaths(ctx, cmd.OutOrStdout(), d, ns, appName)
 	}
 
 	if image != "" {

@@ -59,10 +59,9 @@ func (r *AppReconciler) securityHeaders(app *kipperv1.App, name string, wholeDom
 	}
 }
 
-// canonicalHSTSCoversDomain reports whether the canonical host and all hosts
-// still using the app's security middleware on the main and public path
-// Ingresses qualify for domain-wide HSTS. A single response can enforce HTTPS
-// on a customer's subdomains for a year.
+// canonicalHSTSCoversDomain checks whether the canonical host and every host
+// still using the app's security middleware qualify for domain-wide HSTS.
+// A single response can enforce HTTPS on a customer's subdomains for a year.
 func (r *AppReconciler) canonicalHSTSCoversDomain(ctx context.Context, app *kipperv1.App) (bool, error) {
 	env, err := resolveNamespaceEnvironment(ctx, r.hostReader(), app.Namespace)
 	if err != nil {
@@ -71,7 +70,7 @@ func (r *AppReconciler) canonicalHSTSCoversDomain(ctx context.Context, app *kipp
 	if !hostnames.UnderDomain(appRouteHost(app, r.Domain, env), r.Domain) {
 		return false, nil
 	}
-	for _, name := range []string{app.Name, PublicPathsIngressName(app.Name)} {
+	for _, name := range []string{app.Name, PublicPathsIngressName(app.Name), NoAuthPathsIngressName(app.Name)} {
 		live, err := r.liveIngress(ctx, app, name)
 		if err != nil {
 			return false, err
