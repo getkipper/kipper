@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -22,6 +24,8 @@ import (
 	"github.com/getkipper/kipper/console-api/middleware"
 	"github.com/getkipper/kipper/console-api/security"
 	"github.com/getkipper/kipper/console-api/uisession"
+	"github.com/getkipper/kipper/controller/pkg/dexcfg"
+	"github.com/getkipper/kipper/controller/pkg/signinfactor"
 )
 
 func roleConfigMap(usersJSON string) *corev1.ConfigMap {
@@ -358,6 +362,81 @@ func TestUsers_Delete_AbortsWhenSessionRevocationFails(t *testing.T) {
 	}
 }
 
+func TestUsers_Delete_EndsASessionThatStartsMeanwhile(t *testing.T) {
+	client := fake.NewClientset(
+		kipperSystemNamespace(), dexNamespace(),
+		roleConfigMap(`{"admin@test.com":"admin","remove@test.com":"viewer"}`), dexConfigMap(), dexDeployment(),
+	)
+	sessions := uisession.NewRecordStore(fake.NewClientset(), uisession.SigningSecretNamespace)
+	started := false
+	client.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if !started && action.GetNamespace() == "kipper-system" {
+			started = true
+			if err := sessions.Create(context.Background(), "sid", "sub", "remove@test.com", "ui.example.com", time.Now(), time.Now().Add(time.Hour)); err != nil {
+				t.Errorf("starting a session: %v", err)
+			}
+		}
+		return false, nil, nil
+	})
+	handler := &Users{Client: client, RoleStore: middleware.NewRoleStore(client), UISessions: sessions}
+
+	r := chi.NewRouter()
+	r.Delete("/api/v1/users/{email}", handler.Delete)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("DELETE", "/api/v1/users/remove@test.com", nil))
+	if rec.Code != http.StatusNoContent || !started {
+		t.Fatalf("Status %d. Session started: %v. Response body: %s", rec.Code, started, rec.Body.String())
+	}
+	if sessions.Live(context.Background(), "sid") {
+		t.Error("the session must not outlive the user")
+	}
+}
+
+func TestUsers_ResetPassword_EndsServiceSessions(t *testing.T) {
+	client := fake.NewClientset(
+		kipperSystemNamespace(), dexNamespace(),
+		roleConfigMap(`{"admin@test.com":"admin","dev@test.com":"viewer"}`), dexConfigMap(), dexDeployment(),
+	)
+	records := fake.NewClientset()
+	sessions := uisession.NewRecordStore(records, uisession.SigningSecretNamespace)
+	handler := &Users{Client: client, RoleStore: middleware.NewRoleStore(client), UISessions: sessions}
+	r := chi.NewRouter()
+	r.Post("/api/v1/users/{email}/reset-password", handler.ResetPassword)
+	reset := func() int {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/users/dev@test.com/reset-password", nil))
+		return rec.Code
+	}
+	for sid, email := range map[string]string{"mine": "dev@test.com", "other": "admin@test.com"} {
+		if err := sessions.Create(context.Background(), sid, sid, email, "ui.example.com", time.Now(), time.Now().Add(time.Hour)); err != nil {
+			t.Fatalf("starting a session: %v", err)
+		}
+	}
+	if code := reset(); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	if sessions.Live(context.Background(), "mine") || !sessions.Live(context.Background(), "other") {
+		t.Error("only the sessions of the account with the new password end")
+	}
+
+	config := func() string {
+		t.Helper()
+		cm, err := client.CoreV1().ConfigMaps("dex").Get(context.Background(), "dex-config", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cm.Data["config.yaml"]
+	}
+	before := config()
+	records.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewServiceUnavailable("down")
+	})
+	if code := reset(); code != http.StatusInternalServerError || config() != before {
+		t.Errorf("status %d: without an answer the old password has to stay", code)
+	}
+}
+
 func TestUsers_Me(t *testing.T) {
 	cm := roleConfigMap(`{"admin@kipper.local":"admin"}`)
 	client := fake.NewClientset(kipperSystemNamespace(), cm)
@@ -478,4 +557,60 @@ func TestUsers_DeleteAlertsPreMutationRecipients(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("security email delivery not observed before deadline")
+}
+
+type recordedFactors struct {
+	moved  map[string]string
+	forgot []signinfactor.Account
+}
+
+func (f *recordedFactors) Move(_ context.Context, from, to signinfactor.Account) error {
+	f.moved[from.UserID] = to.UserID
+	return nil
+}
+
+func (f *recordedFactors) Forget(_ context.Context, account signinfactor.Account) error {
+	f.forgot = append(f.forgot, account)
+	return nil
+}
+
+func TestPasswordResetEndsSessionsAndKeepsTheFactor(t *testing.T) {
+	ctx := context.Background()
+	client := fake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "dex-config", Namespace: "dex"},
+		Data: map[string]string{"config.yaml": `issuer: https://dex.example.com/dex
+staticPasswords:
+- {email: admin@example.com, hash: OLD, username: admin}
+- {email: dev@example.com, hash: OLD, username: dev, userID: u1}
+`},
+	})
+	factors := &recordedFactors{moved: map[string]string{}}
+	u := &Users{Client: client, Factors: factors}
+
+	require.NoError(t, u.resetDexPassword(ctx, "admin@example.com", "a new password"))
+	require.NoError(t, u.resetDexPassword(ctx, "dev@example.com", "a new password"))
+	cm, err := client.CoreV1().ConfigMaps("dex").Get(ctx, "dex-config", metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.NotContains(t, cm.Data["config.yaml"], "OLD")
+	cfg, err := dexcfg.Load(cm.Data["config.yaml"])
+	require.NoError(t, err)
+	accounts, err := cfg.LocalAccounts()
+	require.NoError(t, err)
+	require.Len(t, accounts, 2)
+	assert.NotContains(t, []string{"", "u1"}, accounts[0].UserID)
+	assert.NotContains(t, []string{"", "u1"}, accounts[1].UserID, "Dex renews old sessions while the user ID stays the same")
+	assert.Equal(t, map[string]string{"": accounts[0].UserID, "u1": accounts[1].UserID}, factors.moved)
+	assert.Empty(t, factors.forgot)
+
+	require.NoError(t, u.removeDexUser(ctx, "dev@example.com"))
+	assert.Equal(t, []signinfactor.Account{accounts[1]}, factors.forgot)
+}
+
+func TestAddDexUserRefusesACaseVariant(t *testing.T) {
+	client := fake.NewClientset(dexNamespace(), dexConfigMap(), dexDeployment())
+	u := &Users{Client: client}
+	require.NoError(t, u.addDexUser(context.Background(), "bob@test.com", "Password123!"))
+	err := u.addDexUser(context.Background(), "Bob@test.com", "Password123!")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "already exists")
 }

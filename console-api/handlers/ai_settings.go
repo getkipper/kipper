@@ -11,6 +11,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
+
+	"github.com/getkipper/kipper/console-api/middleware"
 )
 
 const (
@@ -20,7 +22,8 @@ const (
 
 // AISettings handles cluster-wide AI configuration.
 type AISettings struct {
-	Client kubernetes.Interface
+	Client     kubernetes.Interface
+	VerifyCode func(ctx context.Context, claims *middleware.Claims, code string) error
 }
 
 type aiConfig struct {
@@ -28,6 +31,7 @@ type aiConfig struct {
 	APIKey    string `json:"api_key"`
 	Model     string `json:"model"`
 	OllamaURL string `json:"ollama_url"`
+	Code      string `json:"code,omitempty"`
 }
 
 type aiConfigResponse struct {
@@ -70,7 +74,9 @@ func (a *AISettings) Get(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, resp)
 }
 
-// Update saves the AI configuration.
+// Update saves the AI configuration after checking the caller's code if
+// VerifyCode is set. The Ollama URL controls where console-api sends requests,
+// so changing it could bypass sign-in protections.
 // PUT /api/v1/settings/ai
 func (a *AISettings) Update(w http.ResponseWriter, r *http.Request) {
 	var req aiConfig
@@ -81,6 +87,14 @@ func (a *AISettings) Update(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+
+	if a.VerifyCode != nil {
+		claims, _ := r.Context().Value(middleware.UserContextKey).(*middleware.Claims)
+		if err := a.VerifyCode(ctx, claims, req.Code); err != nil {
+			respondError(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
 
 	// If the API key looks masked, preserve the existing key
 	if req.APIKey != "" && (req.APIKey == "••••••••" || len(req.APIKey) > 8 && req.APIKey[8:11] == "...") {

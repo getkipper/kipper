@@ -12,10 +12,23 @@ import (
 	"strconv"
 	"sync/atomic"
 	"time"
+
+	"github.com/getkipper/kipper/controller/pkg/netguard"
 )
 
 // postTimeout bounds one post for a caller that gave no shorter deadline.
 const postTimeout = 10 * time.Second
+
+// Transport sends webhooks without following redirects. Its production dialer
+// blocks direct connections to nonpublic addresses such as cluster services.
+// Tests can substitute a transport that allows loopback connections.
+var Transport = guardedTransport()
+
+func guardedTransport() http.RoundTripper {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.DialContext = netguard.Dialer(postTimeout).DialContext
+	return t
+}
 
 // Post sends JSON to a webhook with a timeout of at most 10 seconds. URL
 // credentials use HTTP Basic authentication. Only a 2xx response succeeds.
@@ -42,7 +55,7 @@ func Post(ctx context.Context, webhook string, body []byte) error {
 
 	// RoundTrip avoids following redirects and wrapping errors with the
 	// webhook URL or redirect target.
-	resp, err := http.DefaultTransport.RoundTrip(req)
+	resp, err := Transport.RoundTrip(req)
 	if err != nil {
 		if written.Load() {
 			return Final(fmt.Errorf("the webhook did not confirm the message: %w", transportFailure(err)))

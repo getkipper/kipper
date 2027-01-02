@@ -10,12 +10,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/getkipper/kipper/controller/pkg/identity"
 )
@@ -37,6 +40,7 @@ const (
 
 	ConditionReady             = "Ready"
 	ConditionExternalCallbacks = "ExternalCallbacks"
+	ConditionTwoFactorSignIn   = "TwoFactorSignIn"
 
 	// ReasonNeedsAck is the ExternalCallbacks reason when SSO connectors will be
 	// rehosted and the operator has not acknowledged updating their callbacks.
@@ -79,6 +83,34 @@ func (c *Client) PatchSpec(ctx context.Context, spec map[string]any) error {
 	return nil
 }
 
+// RemoveCondition removes the given status condition and retries update
+// conflicts. The condition may already be absent.
+func (c *Client) RemoveCondition(ctx context.Context, condType string) error {
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		u, err := c.dyn.Resource(gvr).Get(ctx, SingletonName, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		conditions, _, err := unstructured.NestedSlice(u.Object, "status", "conditions")
+		if err != nil {
+			return err
+		}
+		kept := slices.DeleteFunc(conditions, func(c any) bool {
+			condition, _ := c.(map[string]any)
+			return condition["type"] == condType
+		})
+		if err := unstructured.SetNestedSlice(u.Object, kept, "status", "conditions"); err != nil {
+			return err
+		}
+		_, err = c.dyn.Resource(gvr).UpdateStatus(ctx, u, metav1.UpdateOptions{})
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("removing the %s condition: %w", condType, err)
+	}
+	return nil
+}
+
 // ClusterIdentity is the CLI-side view of the CR: only the fields the CLI reads.
 type ClusterIdentity struct {
 	Metadata Metadata `json:"metadata"`
@@ -102,6 +134,7 @@ type Spec struct {
 	// operator has confirmed updating; the reconciler honours it only for a
 	// transition targeting exactly that host.
 	AckSSOCallbacksFor string `json:"ackSSOCallbacksFor,omitempty"`
+	RequireTwoFactor   bool   `json:"requireTwoFactor,omitempty"`
 }
 
 // Gateway configures *.kipper.run gateway registration.

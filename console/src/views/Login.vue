@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import NoticeCallout from '@/components/NoticeCallout.vue'
 import { useAuthStore } from '@/stores/auth'
 import { hostOf, withSSOCode } from '@/utils/sso'
+import { signInAsksForCode } from '@/api/twofa'
 import axios from 'axios'
 
 const route = useRoute()
@@ -17,6 +18,7 @@ const loading = ref(false)
 const cookieBlockedHost = ref('')
 // Stop login redirects when the signed-in user lacks access to the target host.
 const forbiddenHost = ref('')
+const asksForCode = ref(false)
 
 const authClient = axios.create({ baseURL: '/' })
 
@@ -129,6 +131,13 @@ onMounted(async () => {
     error.value = ''
     await auth.refresh()
     await openServiceUI(next)
+    return
+  }
+
+  try {
+    asksForCode.value = await signInAsksForCode()
+  } catch {
+    // Signing in works without the setup link.
   }
 })
 </script>
@@ -168,6 +177,11 @@ onMounted(async () => {
       >
         Sign in
       </button>
+
+      <p v-if="asksForCode && !loading" class="mt-4 text-center text-xs text-slate-500 dark:text-slate-400">
+        To sign in with a Kipper password, enter a code from your authenticator app.
+        <RouterLink to="/two-factor-setup" class="text-kipper-600 underline underline-offset-2 dark:text-kipper-400">First sign-in or lost device?</RouterLink>
+      </p>
     </div>
   </div>
 </template>

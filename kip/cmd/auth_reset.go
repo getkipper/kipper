@@ -55,31 +55,32 @@ func hasLocalSession(store *auth.Store, domain string) bool {
 // adminClientsetOverSSH reads the server's k3s admin kubeconfig over SSH and
 // returns a client built from it. The kubeconfig stays in memory.
 func adminClientsetOverSSH(cluster *config.Cluster, sshKeyFlag string) (kubernetes.Interface, error) {
-	explicit, fallback := resolveSSHKey(sshKeyFlag, cluster)
-	provider, err := clusterProvider(cluster, cluster.Host, explicit, fallback)
-	if err != nil {
-		return nil, err
-	}
-	if err := provider.Connect(); err != nil {
-		return nil, fmt.Errorf("connecting to %s: %w", cluster.Host, err)
-	}
-	defer func() { _ = provider.Close() }()
-	kubeconfig, err := installer.FetchKubeconfig(provider.Client(), cluster.Host)
+	kubeconfig, err := adminKubeconfigOverSSH(cluster, sshKeyFlag)
 	if err != nil {
 		return nil, err
 	}
 	return clientsetFromKubeconfig(kubeconfig, cluster)
 }
 
+func adminKubeconfigOverSSH(cluster *config.Cluster, sshKeyFlag string) (string, error) {
+	explicit, fallback := resolveSSHKey(sshKeyFlag, cluster)
+	provider, err := clusterProvider(cluster, cluster.Host, explicit, fallback)
+	if err != nil {
+		return "", err
+	}
+	if err := provider.Connect(); err != nil {
+		return "", fmt.Errorf("connecting to %s: %w", cluster.Host, err)
+	}
+	defer func() { _ = provider.Close() }()
+	return installer.FetchKubeconfig(provider.Client(), cluster.Host)
+}
+
 // clientsetFromKubeconfig builds a client in memory for the cluster's host,
 // through this workstation's device tunnel when the command uses it.
 // Generic errors keep the server's admin credentials out of error messages.
 func clientsetFromKubeconfig(kubeconfig string, cluster *config.Cluster) (kubernetes.Interface, error) {
-	restConfig, err := adminRESTConfig(kubeconfig, cluster.Host)
+	restConfig, err := configFromKubeconfig(kubeconfig, cluster)
 	if err != nil {
-		return nil, err
-	}
-	if err := transport.ConfigureREST(cluster, restConfig); err != nil {
 		return nil, err
 	}
 	clientset, err := kubernetes.NewForConfig(restConfig)
@@ -87,6 +88,14 @@ func clientsetFromKubeconfig(kubeconfig string, cluster *config.Cluster) (kubern
 		return nil, errors.New("the server's admin kubeconfig could not be used")
 	}
 	return clientset, nil
+}
+
+func configFromKubeconfig(kubeconfig string, cluster *config.Cluster) (*rest.Config, error) {
+	restConfig, err := adminRESTConfig(kubeconfig, cluster.Host)
+	if err != nil {
+		return nil, err
+	}
+	return restConfig, transport.ConfigureREST(cluster, restConfig)
 }
 
 // adminRESTConfig uses the admin kubeconfig's embedded CA, client certificate

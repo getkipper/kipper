@@ -135,6 +135,17 @@ rules:
   - apiGroups: ["kipper.run"]
     resources: ["clusteridentities"]
     verbs: ["get", "list", "watch"]
+  # Dex stores factors in user identities. The sign-in request identifies
+  # the account for rate limiting, and session revocation requires deletion.
+  - apiGroups: ["dex.coreos.com"]
+    resources: ["useridentities"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  - apiGroups: ["dex.coreos.com"]
+    resources: ["authrequests"]
+    verbs: ["get", "list", "delete"]
+  - apiGroups: ["dex.coreos.com"]
+    resources: ["refreshtokens", "offlinesessionses", "authcodes"]
+    verbs: ["list", "delete"]
   - apiGroups: ["kipper.run"]
     resources: ["clusteridentities/status"]
     verbs: ["get", "update", "patch"]

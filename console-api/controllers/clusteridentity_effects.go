@@ -303,13 +303,19 @@ type oidcProber interface {
 	// IssuerServed reports whether the in-cluster Dex endpoint advertises
 	// wantIssuer in its discovery document and serves a non-empty JWKS.
 	IssuerServed(ctx context.Context, wantIssuer string) (bool, error)
+	// AsksForCodes probes the running Dex instance because it can start
+	// without an authenticator if it cannot load its settings.
+	AsksForCodes(ctx context.Context) (bool, error)
 }
 
 // httpOIDCProber probes Dex over the in-cluster Service.
-type httpOIDCProber struct{ client *http.Client }
+type httpOIDCProber struct {
+	client *http.Client
+	base   string
+}
 
 func (p httpOIDCProber) IssuerServed(ctx context.Context, wantIssuer string) (bool, error) {
-	disco, err := p.getJSON(ctx, dexInClusterBase+"/.well-known/openid-configuration")
+	disco, err := p.getJSON(ctx, p.dexBase()+"/.well-known/openid-configuration")
 	if err != nil {
 		return false, err
 	}
@@ -318,12 +324,35 @@ func (p httpOIDCProber) IssuerServed(ctx context.Context, wantIssuer string) (bo
 	}
 	// Fetch keys through the in-cluster path (the advertised jwks_uri is the
 	// public host). A non-empty key set proves Dex can sign and publish tokens.
-	keys, err := p.getJSON(ctx, dexInClusterBase+"/keys")
+	keys, err := p.getJSON(ctx, p.dexBase()+"/keys")
 	if err != nil {
 		return false, err
 	}
 	set, _ := keys["keys"].([]interface{})
 	return len(set) > 0, nil
+}
+
+// AsksForCodes probes the MFA page without a valid sign-in. Only HTTP 404
+// indicates a missing route. Other responses, including errors, count as
+// evidence that the route exists.
+func (p httpOIDCProber) AsksForCodes(ctx context.Context) (bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.dexBase()+"/mfa?req=none", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return false, err
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode != http.StatusNotFound, nil
+}
+
+func (p httpOIDCProber) dexBase() string {
+	if p.base != "" {
+		return p.base
+	}
+	return dexInClusterBase
 }
 
 func (p httpOIDCProber) getJSON(ctx context.Context, url string) (map[string]interface{}, error) {
@@ -355,7 +384,10 @@ func (p httpOIDCProber) getJSON(ctx context.Context, url string) (map[string]int
 // issuer (the Verifying render) so external clients still resolve the old hosts.
 func (r *ClusterIdentityReconciler) stepContracting(ctx context.Context, ci *kipperv1.ClusterIdentity, objs serving.Objects, carry serving.Carry) (phaseSignals, error) {
 	if !contractGraceElapsed(ci) {
-		holdSpec := r.servingSpec(ci)
+		holdSpec, err := r.transitionSpec(ci, carry)
+		if err != nil {
+			return phaseSignals{}, err
+		}
 		if holdSpec.Transition != nil {
 			holdSpec.Transition.Phase = serving.PhaseVerifying
 		}
@@ -433,7 +465,7 @@ func (r *ClusterIdentityReconciler) stepReverting(ctx context.Context, ci *kippe
 // acknowledgement the failed attempt consumed advance the generation without
 // changing the requested identity, and re-evaluating on those would reopen a
 // transition toward the very target that just failed.
-func (r *ClusterIdentityReconciler) handleDegraded(ctx context.Context, ci *kipperv1.ClusterIdentity) (ctrl.Result, error) {
+func (r *ClusterIdentityReconciler) handleDegraded(ctx context.Context, ci *kipperv1.ClusterIdentity, refresh time.Duration) (ctrl.Result, error) {
 	target := resolvedFromHostSet(serving.ResolveHosts(ci.Spec.Domain, overridesFromHosts(ci.Spec.Hosts)))
 	if !hostsEqual(target, ci.Status.Transition.To) {
 		ci.Status.Transition = nil
@@ -444,7 +476,7 @@ func (r *ClusterIdentityReconciler) handleDegraded(ctx context.Context, ci *kipp
 		}
 		return ctrl.Result{Requeue: true}, nil
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{RequeueAfter: refresh}, nil
 }
 
 // finishTransition records the new identity as steady and the previous one as the
@@ -463,7 +495,9 @@ func (r *ClusterIdentityReconciler) finishTransition(ctx context.Context, ci *ki
 	ci.Status.Transition = nil
 	ci.Status.ObservedGeneration = ci.Generation
 	setCondition(ci, condReady, metav1.ConditionTrue, "Steady", "serving the new identity")
-	return ctrl.Result{}, r.Status().Update(ctx, ci)
+	// Reconcile any deferred sign-in policy change now that the hosts are
+	// stable.
+	return ctrl.Result{RequeueAfter: dualServePollInterval}, r.Status().Update(ctx, ci)
 }
 
 // specIdentity snapshots the spec's identity (domain plus host overrides) as a

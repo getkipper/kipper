@@ -659,6 +659,10 @@ Your app never sees the authentication. Traefik handles it at the ingress level.
 - Credentials are sent base64-encoded (not encrypted) in the Authorization header. Always use HTTPS.
 - For proper user authentication with sessions, tokens, and roles, use Dex and the built-in auth system.
 
+## Two-factor sign-in
+
+Two-factor sign-in is off by default. Run `kip 2fa sign-in on` to require an authenticator app code whenever users sign in with a Kipper password in the console or `kip`. See [Two-factor sign-in](/en/authentication#two-factor-sign-in).
+
 ## Step-up 2FA for destructive operations
 
 Cluster migration, the operation that copies every secret and database to another cluster, requires a TOTP code from an enrolled authenticator app on top of the admin login, and the factor must be at least 7 days old. Enrollment itself needs a one-time code issued from the cluster host with `kip 2fa bootstrap`, so a stolen console login can never enroll its own device. Every migration event and every 2FA change alerts all admins out-of-band.

@@ -17,6 +17,7 @@ const next = 'https://grafana.example.com/explore'
 vi.mock('vue-router', () => ({
   useRoute: () => ({ query: { next } }),
   useRouter: () => ({ push: vi.fn() }),
+  RouterLink: { template: '<a><slot /></a>' },
 }))
 
 import Login from '../Login.vue'

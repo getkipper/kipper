@@ -57,8 +57,9 @@ const (
 
 // Condition types on status.conditions.
 const (
-	condIngressesReady = "IngressesReady"
-	condReady          = "Ready"
+	condIngressesReady  = "IngressesReady"
+	condTwoFactorSignIn = "TwoFactorSignIn"
+	condReady           = "Ready"
 )
 
 // ClusterIdentityReconciler keeps the cluster's serving identity — the three
@@ -75,7 +76,8 @@ const (
 // object would be wrong here, so there is no inner retry loop around the writes.
 type ClusterIdentityReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
 	// Prober performs the live in-cluster OIDC check during Verifying. Nil uses a
 	// default HTTP prober against the in-cluster Dex Service.
 	Prober oidcProber
@@ -84,7 +86,8 @@ type ClusterIdentityReconciler struct {
 	// authentication config over SSH) before the in-cluster Dex flip. Nil
 	// leaves the gate unenforced — production wires it in main.go; tests that
 	// do not exercise the staged check leave it nil.
-	Metrics MetricsReader
+	Metrics       MetricsReader
+	SignInFactors SignInFactors
 }
 
 // MetricsReader returns the API server's /metrics text.
@@ -118,7 +121,7 @@ func (r *ClusterIdentityReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&networkingv1.Ingress{}, handler.EnqueueRequestsFromMapFunc(mapServingIngress)).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(mapServingConfigMap)).
 		Watches(&appsv1.Deployment{}, handler.EnqueueRequestsFromMapFunc(mapServingDeployment)).
-		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(mapGrafanaNetworkPolicy)).
+		Watches(&networkingv1.NetworkPolicy{}, handler.EnqueueRequestsFromMapFunc(mapServingNetworkPolicy)).
 		Complete(r)
 }
 
@@ -133,13 +136,16 @@ func singletonRequest(match bool) []reconcile.Request {
 func mapServingIngress(_ context.Context, o client.Object) []reconcile.Request {
 	ns, name := o.GetNamespace(), o.GetName()
 	return singletonRequest(
-		(ns == kipperSystemNamespace && (name == "console" || name == consoleAPIDeploymentName)) ||
+		(ns == kipperSystemNamespace && (name == "console" || name == consoleAPIDeploymentName || name == serving.SignInCodesIngressName)) ||
 			(ns == dexNamespace && name == dexDeploymentName) ||
 			(ns == grafanaNamespace && o.GetLabels()[serving.GrafanaRouteLabel] == "true"))
 }
 
-func mapGrafanaNetworkPolicy(_ context.Context, o client.Object) []reconcile.Request {
-	return singletonRequest(o.GetNamespace() == grafanaNamespace && o.GetName() == platform.GrafanaNetworkPolicyName)
+func mapServingNetworkPolicy(_ context.Context, o client.Object) []reconcile.Request {
+	ns, name := o.GetNamespace(), o.GetName()
+	return singletonRequest(
+		(ns == grafanaNamespace && name == platform.GrafanaNetworkPolicyName) ||
+			(ns == dexNamespace && name == platform.DexNetworkPolicyName))
 }
 
 func mapServingConfigMap(_ context.Context, o client.Object) []reconcile.Request {
@@ -205,27 +211,29 @@ func (r *ClusterIdentityReconciler) reconcile(ctx context.Context, ci *kipperv1.
 
 // adopt records the spec's identity as steady without changing what is served.
 func (r *ClusterIdentityReconciler) adopt(ctx context.Context, ci *kipperv1.ClusterIdentity, targetHosts *kipperv1.ResolvedHosts) (ctrl.Result, error) {
-	if err := r.applySteady(ctx, ci); err != nil {
+	requeue, err := r.applySteady(ctx, ci)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 	ci.Status.ActiveHosts = targetHosts
 	ci.Status.Steady = specIdentity(ci)
 	ci.Status.ObservedGeneration = ci.Generation
 	setCondition(ci, condReady, metav1.ConditionTrue, "Adopted", "serving identity adopted from spec")
-	return ctrl.Result{}, r.Status().Update(ctx, ci)
+	return ctrl.Result{RequeueAfter: requeue}, r.Status().Update(ctx, ci)
 }
 
 // reconcileSteady re-applies the steady render to correct drift. It also keeps
 // status.steady current, so a transition opened by the next spec edit always
 // has the pre-edit identity to snapshot.
 func (r *ClusterIdentityReconciler) reconcileSteady(ctx context.Context, ci *kipperv1.ClusterIdentity) (ctrl.Result, error) {
-	if err := r.applySteady(ctx, ci); err != nil {
+	requeue, err := r.applySteady(ctx, ci)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 	ci.Status.Steady = specIdentity(ci)
 	ci.Status.ObservedGeneration = ci.Generation
 	setCondition(ci, condReady, metav1.ConditionTrue, "Steady", "serving the current identity")
-	return ctrl.Result{}, r.Status().Update(ctx, ci)
+	return ctrl.Result{RequeueAfter: requeue}, r.Status().Update(ctx, ci)
 }
 
 // initiateTransition opens a DualServe transition toward the target, writing it
@@ -251,8 +259,12 @@ func (r *ClusterIdentityReconciler) initiateTransition(ctx context.Context, ci *
 func (r *ClusterIdentityReconciler) driveTransition(ctx context.Context, ci *kipperv1.ClusterIdentity) (ctrl.Result, error) {
 	t := ci.Status.Transition
 
+	refresh, err := r.keepTwoFactorCurrent(ctx, ci)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	if t.Phase == phaseDegraded {
-		return r.handleDegraded(ctx, ci)
+		return r.handleDegraded(ctx, ci, refresh)
 	}
 
 	// A pre-flip domain edit makes the transition target stale. Reset toward the
@@ -268,7 +280,11 @@ func (r *ClusterIdentityReconciler) driveTransition(ctx context.Context, ci *kip
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	objs, err := serving.Render(r.servingSpec(ci), carry)
+	spec, err := r.transitionSpec(ci, carry)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	objs, err := serving.Render(spec, carry)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("rendering serving objects: %w", err)
 	}
@@ -293,7 +309,7 @@ func (r *ClusterIdentityReconciler) driveTransition(ctx context.Context, ci *kip
 			return ctrl.Result{}, err
 		}
 		if t.Phase == phaseAwaitingApproval {
-			return ctrl.Result{}, nil
+			return ctrl.Result{RequeueAfter: refresh}, nil
 		}
 		return ctrl.Result{RequeueAfter: dualServePollInterval}, nil
 	default:
@@ -312,6 +328,15 @@ func (r *ClusterIdentityReconciler) driveTransition(ctx context.Context, ci *kip
 		}
 		return ctrl.Result{Requeue: true}, nil
 	}
+}
+
+// transitionSpec preserves Dex's current two-factor policy until the host
+// transition finishes.
+func (r *ClusterIdentityReconciler) transitionSpec(ci *kipperv1.ClusterIdentity, carry serving.Carry) (serving.Spec, error) {
+	spec := r.servingSpec(ci)
+	var err error
+	spec.RequireTwoFactor, err = requiresTwoFactor(carry.ExistingDexConfig)
+	return spec, err
 }
 
 // servingSpec builds the render spec for the CR's current transition phase.
@@ -353,11 +378,16 @@ func (r *ClusterIdentityReconciler) servingSpec(ci *kipperv1.ClusterIdentity) se
 	return spec
 }
 
-// applySteady renders and applies the steady (no-transition) identity.
-func (r *ClusterIdentityReconciler) applySteady(ctx context.Context, ci *kipperv1.ClusterIdentity) error {
+// applySteady reconciles the identity outside a host transition. A nonzero
+// duration schedules another pass.
+func (r *ClusterIdentityReconciler) applySteady(ctx context.Context, ci *kipperv1.ClusterIdentity) (time.Duration, error) {
 	carry, err := r.dexCarry(ctx)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	requireTwoFactor, prepareErr := r.prepareTwoFactor(ctx, ci, carry.ExistingDexConfig)
+	if prepareErr != nil && !requireTwoFactor {
+		return 0, prepareErr
 	}
 	objs, err := serving.Render(serving.Spec{
 		Domain:          ci.Spec.Domain,
@@ -365,48 +395,68 @@ func (r *ClusterIdentityReconciler) applySteady(ctx context.Context, ci *kipperv
 		KipperRunDomain: kipperRunDomainOf(ci),
 		ClusterHost:     clusterHostOf(ci),
 		GatewayDisabled: gatewayDisabled(ci),
+
+		RequireTwoFactor: requireTwoFactor,
 	}, carry)
 	if err != nil {
-		return fmt.Errorf("rendering steady objects: %w", err)
+		return 0, fmt.Errorf("rendering steady objects: %w", err)
 	}
-	// Check the issuer guard before touching any Ingress: applyDexConfig refuses
-	// (with no write) when the rendered issuer differs from live, so a steady
-	// re-apply or a first adoption whose spec disagrees with the live issuer
-	// fails side-effect-free rather than repointing the Ingresses and then
-	// stranding the issuer.
+	// applyDexConfig rejects issuer changes before other Ingresses can point
+	// to the wrong issuer during adoption or reconciliation.
+	//
+	// Install the sign-in guard before Dex can ask for codes. If Dex already
+	// requires codes, repair the guard even when factor preparation fails.
+	if requireTwoFactor {
+		if err := r.applySignInGuard(ctx, objs.Ingresses); err != nil {
+			return 0, err
+		}
+	}
+	if prepareErr != nil {
+		return 0, prepareErr
+	}
 	if err := r.applyDexConfig(ctx, objs.DexConfigYAML, carry.ExistingDexConfig, false); err != nil {
-		return err
+		return 0, err
 	}
 	if err := r.applyIngresses(ctx, objs.Ingresses); err != nil {
-		return err
+		return 0, err
 	}
-	// Reconcile the env family in steady state too, not only while a transition
-	// is in flight. It is the same patch the transition applies, so drift — an
-	// upgraded Deployment missing the gateway pair, or a var a past transition
-	// blanked — heals on any reconcile instead of waiting for the next host
-	// change. mergeEnv no-ops when nothing differs, so a healthy cluster never
-	// rolls its pods for this.
-	return r.flipConsoleAPIEnv(ctx, objs.ConsoleAPIEnv)
+	// Repair missing or cleared gateway settings after upgrades or past
+	// transitions. mergeEnv avoids rolling healthy pods when values match.
+	if err := r.flipConsoleAPIEnv(ctx, objs.ConsoleAPIEnv); err != nil {
+		return 0, err
+	}
+	return r.finishTwoFactor(ctx, ci, requireTwoFactor, objs.DexConfigYAML)
 }
 
-// applyIngresses server-side applies each rendered Ingress under the shared
-// field manager. Re-applying the same set is a no-op; dropping a host from the
-// set prunes it, which is how contraction removes old hosts with no bespoke
-// delete logic.
+// applyIngresses uses server-side apply under the shared field manager.
+// Reapplying the same hosts is a no-op, and omitting old hosts removes them
+// during contraction.
 //
-// The security-headers Middleware each Ingress references goes on first.
-// Traefik drops a router whose middleware is missing, so applying an Ingress
-// into a namespace that has no Middleware yet 404s the host — which is what a
-// cluster installed before the Middleware existed would otherwise get the
-// moment this reconciler first re-applies its Ingresses.
+// Install security headers first. Traefik drops routes that reference missing
+// middleware, which would cause 404s on older clusters.
+//
+// Extend the sign-in guard before adding Dex hosts and narrow it after
+// removing them so every live host stays covered.
 func (r *ClusterIdentityReconciler) applyIngresses(ctx context.Context, ingresses []networkingv1.Ingress) error {
 	if err := r.applySecurityHeaders(ctx, ingresses); err != nil {
 		return err
 	}
+	narrowerGuard, err := r.extendSignInGuard(ctx, ingresses)
+	if err != nil {
+		return err
+	}
 	for i := range ingresses {
 		ing := ingresses[i]
+		if ing.Name == serving.SignInCodesIngressName {
+			continue
+		}
 		if err := r.serverSideApply(ctx, &ing); err != nil {
 			return fmt.Errorf("applying ingress %s/%s: %w", ing.Namespace, ing.Name, err)
+		}
+	}
+	if narrowerGuard != nil {
+		if err := r.serverSideApply(ctx, narrowerGuard); err != nil {
+			return fmt.Errorf("applying the sign-in guard: %w", err)
 		}
 	}
 	return nil
@@ -531,7 +581,11 @@ func (r *ClusterIdentityReconciler) restartDexIfChanged(ctx context.Context, con
 		}
 		return fmt.Errorf("getting dex deployment: %w", err)
 	}
-	if dep.Spec.Template.Annotations[dexConfigHashAnnotation] == hash {
+	sessionsChanged, err := setDexSessions(&dep, configYAML)
+	if err != nil {
+		return err
+	}
+	if !sessionsChanged && dep.Spec.Template.Annotations[dexConfigHashAnnotation] == hash {
 		return nil
 	}
 	if dep.Spec.Template.Annotations == nil {

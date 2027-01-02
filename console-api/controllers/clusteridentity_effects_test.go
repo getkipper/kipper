@@ -34,6 +34,11 @@ func i32(v int32) *int32 { return &v }
 type fakeProber struct {
 	served bool
 	err    error
+	asks   bool
+}
+
+func (f fakeProber) AsksForCodes(_ context.Context) (bool, error) {
+	return f.asks, f.err
 }
 
 func (f fakeProber) IssuerServed(_ context.Context, _ string) (bool, error) {
@@ -431,13 +436,16 @@ func TestFinishRecordsTransitionTargetNotLiveSpec(t *testing.T) {
 	objs := append([]client.Object{ci, dexConfigCM(flipped), dexDeployment(), consoleAPIDeployment("https://dex--acme.kipper.run/dex")}, dexSecrets()...)
 	r, c := reconcilerFor(objs...)
 
-	reconcileOnce(t, r)
+	result := reconcileOnce(t, r)
 
 	got := getCI(t, c)
 	if got.Status.Transition != nil && got.Status.Transition.Phase == phaseContracting {
 		// Contraction may need a second pass once the render applies.
-		reconcileOnce(t, r)
+		result = reconcileOnce(t, r)
 		got = getCI(t, c)
+	}
+	if result.RequeueAfter == 0 {
+		t.Fatal("a change that arrived during the transition needs another pass")
 	}
 	if got.Status.Steady == nil || got.Status.Steady.Domain != "acme.kipper.run" {
 		t.Fatalf("steady must record the transition's target identity, got %+v", got.Status.Steady)

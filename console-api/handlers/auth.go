@@ -77,6 +77,9 @@ type AuthHandler struct {
 	// Gates who may mint an SSO code and backs the session role check as
 	// defense-in-depth. Nil disables the UI-session path entirely.
 	RoleOf func(email string) string
+	// LiveRoleOf checks the current role without caching. A nil callback
+	// disables UI sessions.
+	LiveRoleOf func(ctx context.Context, email string) (string, error)
 	// MonitoringAccess reports whether email may use Grafana, and its role.
 	// Nil refuses every Grafana request.
 	MonitoringAccess func(email string) (role string, allowed bool)
@@ -585,7 +588,7 @@ func (a *AuthHandler) tryUISession(w http.ResponseWriter, r *http.Request) (stri
 
 // uiSessionFor validates a UI session or redeems an SSO code for a canonical host.
 func (a *AuthHandler) uiSessionFor(w http.ResponseWriter, r *http.Request, host string) (string, bool) {
-	if a.UISessionKeyring == nil || a.UISessions == nil || a.RoleOf == nil {
+	if a.UISessionKeyring == nil || a.UISessions == nil || a.RoleOf == nil || a.LiveRoleOf == nil {
 		return "", false
 	}
 	// The session cookie is __Host-prefixed and Secure; never accept a UI
@@ -617,6 +620,13 @@ func (a *AuthHandler) uiSessionFor(w http.ResponseWriter, r *http.Request, host 
 		authTime := now()
 		if cerr := a.UISessions.Create(r.Context(), v.SID, v.Sub, v.Email, host, authTime, authTime.Add(uisession.SessionAbsoluteTTL)); cerr != nil {
 			// Replay (AlreadyExists) or a store error — refuse, no oracle.
+			return "", false
+		}
+		// User removal deletes session records after removing the role.
+		// Check the live role after creating the record to catch
+		// concurrent removals. Keep the record on failure to prevent code
+		// reuse.
+		if role, rerr := a.LiveRoleOf(r.Context(), v.Email); rerr != nil || role == "" {
 			return "", false
 		}
 		tok, merr := uisession.MintSession(kr, v.Sub, v.Email, host, v.SID, authTime, authTime)

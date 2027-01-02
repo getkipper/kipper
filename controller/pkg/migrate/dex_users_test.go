@@ -9,6 +9,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"sigs.k8s.io/yaml"
+
+	"github.com/getkipper/kipper/controller/pkg/dexcfg"
 )
 
 const liveDexConfig = `issuer: https://dex--cluster.kipper.run/dex
@@ -206,4 +208,31 @@ func TestMergeDexConfig_LeavesOutConnectorsWithASecretReference(t *testing.T) {
 	assert.Equal(t, []string{"gitlab"}, report.ConnectorsAdded)
 	assert.Equal(t, []string{"github"}, report.ConnectorsSkipped)
 	assert.NotContains(t, string(merged), "KIPPER_GITHUB_CLIENT_SECRET")
+}
+
+func TestImportedAccountsGetTheirOwnUserID(t *testing.T) {
+	live := "staticPasswords:\n- {email: admin@new.example.com, hash: H, username: admin}\n- {email: dev@example.com, hash: H, username: dev, userID: u1}\n"
+	snapshot := "staticPasswords:\n- {email: admin@old.example.com, hash: H, username: admin}\n- {email: a@example.com, hash: H, username: a, userID: u1}\n- {email: b@example.com, hash: H, username: b, userID: u2}\n"
+	merged, _, err := MergeDexConfig([]byte(live), []byte(snapshot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := dexcfg.Load(string(merged))
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts, err := cfg.LocalAccounts()
+	if err != nil {
+		t.Fatalf("accounts share a user ID: %v", err)
+	}
+	ids := map[string]string{}
+	for _, a := range accounts {
+		ids[a.Email] = a.UserID
+	}
+	if ids["admin@new.example.com"] != "" || ids["dev@example.com"] != "u1" || ids["b@example.com"] != "u2" {
+		t.Fatalf("an ID that was free to keep has changed: %v", ids)
+	}
+	if email, _, err := cfg.AdminEmail(); err != nil || email != "admin@new.example.com" {
+		t.Fatalf("the cluster's own admin must stay the only one with that username, got %q, %v", email, err)
+	}
 }

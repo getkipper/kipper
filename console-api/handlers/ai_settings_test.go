@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/getkipper/kipper/console-api/middleware"
 )
 
 func TestAISettingsGetRawWithFake(t *testing.T) {
@@ -279,5 +283,43 @@ func TestAISettingsUpdateKeepsKeysItDoesNotOwn(t *testing.T) {
 	}
 	if got := string(secret.Data["somethingElse"]); got != "left alone" {
 		t.Errorf("somethingElse = %q, want it untouched", got)
+	}
+}
+
+func TestAISettingsUpdateRequiresTheSignInCode(t *testing.T) {
+	client := fake.NewClientset()
+	var gotCode string
+	calls := 0
+	handler := &AISettings{
+		Client: client,
+		VerifyCode: func(_ context.Context, _ *middleware.Claims, code string) error {
+			calls++
+			gotCode = code
+			if code != "good" {
+				return fmt.Errorf("invalid 2FA code")
+			}
+			return nil
+		},
+	}
+
+	put := func(code string) *httptest.ResponseRecorder {
+		body := fmt.Appendf(nil, `{"provider":"ollama","ollama_url":"http://ollama.ai.svc:11434","code":%q}`, code)
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/settings/ai", bytes.NewReader(body))
+		rec := httptest.NewRecorder()
+		handler.Update(rec, req)
+		return rec
+	}
+
+	if rec := put("wrong"); rec.Code != http.StatusForbidden {
+		t.Fatalf("a wrong code must be refused, got %d", rec.Code)
+	}
+	if _, err := client.CoreV1().Secrets(aiSecretNamespace).Get(context.Background(), aiSecretName, metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+		t.Fatal("a refused change must save nothing")
+	}
+	if rec := put("good"); rec.Code != http.StatusOK {
+		t.Fatalf("a valid code must pass, got %d", rec.Code)
+	}
+	if calls != 2 || gotCode != "good" {
+		t.Fatalf("the code was not checked as expected: calls=%d code=%q", calls, gotCode)
 	}
 }

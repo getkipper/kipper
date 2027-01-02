@@ -12,25 +12,24 @@ import (
 
 	"github.com/getkipper/kipper/console-api/middleware"
 	"github.com/getkipper/kipper/console-api/security"
+	"github.com/getkipper/kipper/controller/pkg/signinfactor"
 )
 
 // Handler exposes the 2FA lifecycle endpoints.
 type Handler struct {
-	Store *Store
-	// Issuer is the display name authenticator apps show, usually the
-	// cluster's console hostname.
-	Issuer string
-	// Security records factor lifecycle events. Enrolling or resetting a
-	// factor is a precursor to migration abuse, so both alert as loudly as a
-	// migration itself.
+	Store    *Store
+	Issuer   string
 	Security *security.Notifier
+	SignIn   *SignIn
 
-	limiter *rateLimiter
+	limiter        *rateLimiter
+	passwordChecks chan struct{}
 }
 
-// NewHandler wires the 2FA endpoints around a store.
+// NewHandler creates a handler with its own attempt limits. The issuer labels
+// the account in authenticator apps. A nil notifier disables security events.
 func NewHandler(store *Store, issuer string, notifier *security.Notifier) *Handler {
-	return &Handler{Store: store, Issuer: issuer, Security: notifier, limiter: newRateLimiter()}
+	return &Handler{Store: store, Issuer: issuer, Security: notifier, limiter: newRateLimiter(), passwordChecks: make(chan struct{}, maxPasswordChecks)}
 }
 
 func (h *Handler) emit(ctx context.Context, e security.Event) {
@@ -50,8 +49,8 @@ func identity(r *http.Request) (*middleware.Claims, string, error) {
 	return claims, key, nil
 }
 
-// EnrollHandler starts an enrollment. The bootstrap code — issued at host
-// level via `kip 2fa bootstrap` — is what authorises it, never the JWT alone.
+// EnrollHandler consumes a one-time bootstrap code issued by kip and returns
+// the pending enrollment secret. A token alone cannot authorize enrollment.
 // POST /api/v1/auth/2fa/enroll
 func (h *Handler) EnrollHandler(w http.ResponseWriter, r *http.Request) {
 	claims, key, err := identity(r)
@@ -71,8 +70,17 @@ func (h *Handler) EnrollHandler(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	if !h.limiter.allowed("bootstrap/" + key) {
-		respondError(w, http.StatusTooManyRequests, "too many failed attempts. Wait a few minutes")
+	// A page reload during setup should preserve an unused bootstrap code.
+	if conflict, err := h.Store.enrollmentConflict(ctx, key, claims.Subject); err != nil {
+		respondError(w, http.StatusInternalServerError, "failed to check the enrollment state")
+		return
+	} else if conflict != "" {
+		respondError(w, http.StatusConflict, conflict)
+		return
+	}
+
+	if wait := h.limiter.wait("bootstrap/" + key); wait > 0 {
+		respondError(w, http.StatusTooManyRequests, tooManyAttempts(wait))
 		return
 	}
 	if err := h.Store.consumeBootstrapCode(ctx, claims.Email, req.BootstrapCode); err != nil {
@@ -113,13 +121,14 @@ func (h *Handler) EnrollHandler(w http.ResponseWriter, r *http.Request) {
 	})
 
 	respondJSON(w, http.StatusOK, map[string]string{
-		"otpauth_uri": otpauthURI(h.Issuer, claims.Email, secret),
+		"otpauth_uri": signinfactor.OTPAuthURI(h.Issuer, claims.Email, secret),
 		"secret":      base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(secret),
 	})
 }
 
-// ConfirmHandler proves possession of the enrolled device and activates the
-// factor. The age-gate clock starts here — at possession — never at enroll.
+// ConfirmHandler activates the factor and returns recovery codes once. The
+// migration waiting period starts when the user proves possession so delaying
+// confirmation cannot shorten it.
 // POST /api/v1/auth/2fa/confirm
 func (h *Handler) ConfirmHandler(w http.ResponseWriter, r *http.Request) {
 	claims, key, err := identity(r)
@@ -141,7 +150,7 @@ func (h *Handler) ConfirmHandler(w http.ResponseWriter, r *http.Request) {
 
 	defer h.Store.lock(key)()
 
-	f, secret, err := h.Store.get(ctx, key)
+	f, secret, err := h.Store.find(ctx, key, claims.Subject)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			respondError(w, http.StatusNotFound, "no enrollment in progress")
@@ -151,7 +160,7 @@ func (h *Handler) ConfirmHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if f.State != factorStatePending {
-		respondError(w, http.StatusConflict, "the factor is already active. Use reset to rotate it")
+		respondError(w, http.StatusConflict, "This device is already active. Use Reset to replace it.")
 		return
 	}
 	if time.Since(f.CreatedAt) > pendingTTL {
@@ -161,10 +170,10 @@ func (h *Handler) ConfirmHandler(w http.ResponseWriter, r *http.Request) {
 
 	counter, ok := matchCode(f.Secret, req.Code, time.Now(), f.LastCounter)
 	if !ok {
-		// Single-attempt: a wrong code voids the whole enrollment, so
-		// nobody gets to guess at a pending factor — the recovery codes go
-		// to whoever confirms it. Restarting costs a fresh bootstrap code.
-		if delErr := h.Store.deletePending(ctx, key, secret); delErr != nil {
+		// Only the person who confirms enrollment receives recovery codes.
+		// Allow one attempt to prevent guessing. Restarting requires a new
+		// bootstrap code.
+		if delErr := h.Store.remove(ctx, secret); delErr != nil {
 			respondError(w, http.StatusConflict, delErr.Error())
 			return
 		}
@@ -173,10 +182,10 @@ func (h *Handler) ConfirmHandler(w http.ResponseWriter, r *http.Request) {
 			User:    claims.Email,
 			Summary: fmt.Sprintf("2FA confirmation failed for %s: the pending enrollment was voided", claims.Email),
 		})
-		respondError(w, http.StatusForbidden, "wrong code: the enrollment is void, start again with a new code from the host")
+		respondError(w, http.StatusForbidden, "Incorrect code. Setup was canceled. Ask an operator for a new setup code and start again.")
 		return
 	}
-	h.limiter.reset(key)
+	h.limiter.forgive(key)
 
 	plainCodes, hashes, err := newRecoveryCodes()
 	if err != nil {
@@ -198,10 +207,10 @@ func (h *Handler) ConfirmHandler(w http.ResponseWriter, r *http.Request) {
 	h.emit(ctx, security.Event{
 		Kind:    "twofa_enrolled",
 		User:    claims.Email,
-		Summary: fmt.Sprintf("2FA factor enrolled for %s: if this was not them, their account is compromised", claims.Email),
+		Summary: fmt.Sprintf("A device was enrolled for %s. If the user did not enroll it, their account is compromised.", claims.Email),
 		Fields: []security.Field{
 			{Key: "migration_eligible_at", Value: eligibleAt.Format(time.RFC3339)},
-			{Key: "action_if_unexpected", Value: "this factor can start a cluster migration once eligible: reset it and the account credentials now"},
+			{Key: "action_if_unexpected", Value: "Once eligible, this device can authorize a cluster migration. Reset the device and account credentials now."},
 		},
 	})
 
@@ -213,11 +222,11 @@ func (h *Handler) ConfirmHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// StatusHandler reports the caller's factor state and when it becomes
-// eligible to authorise a migration.
+// StatusHandler reports the caller's enrollment state, migration eligibility,
+// and sign-in policy when configured.
 // GET /api/v1/auth/2fa/status
 func (h *Handler) StatusHandler(w http.ResponseWriter, r *http.Request) {
-	_, key, err := identity(r)
+	claims, key, err := identity(r)
 	if err != nil {
 		respondError(w, http.StatusUnauthorized, err.Error())
 		return
@@ -231,8 +240,16 @@ func (h *Handler) StatusHandler(w http.ResponseWriter, r *http.Request) {
 		"state":        "absent",
 		"min_age_days": int(minAge.Hours() / 24),
 	}
+	if h.SignIn != nil {
+		required, err := h.SignIn.Required(ctx)
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "the sign-in settings could not be read")
+			return
+		}
+		resp["required_at_sign_in"] = required
+	}
 
-	f, _, err := h.Store.get(ctx, key)
+	f, _, err := h.Store.find(ctx, key, claims.Subject)
 	if err == nil {
 		switch f.State {
 		case factorStatePending:
@@ -256,13 +273,23 @@ func (h *Handler) StatusHandler(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, resp)
 }
 
-// ResetHandler rotates the factor: a valid current code or a recovery code
-// authorises replacing it with a fresh pending enrollment. The age clock
-// restarts — a rotated factor is a new factor, or rotation becomes the
-// age-gate bypass. Without either code, recovery is host-level: delete the
-// factor Secret, then re-enroll with a new bootstrap code.
+// ResetHandler accepts a current device code or recovery code and replaces the
+// factor with a pending enrollment. Confirmation restarts the migration
+// waiting period. Without either code, an operator must remove the factor and
+// issue a new bootstrap code.
 // POST /api/v1/auth/2fa/reset
 func (h *Handler) ResetHandler(w http.ResponseWriter, r *http.Request) {
+	h.reset(w, r, true)
+}
+
+// RecoverHandler starts device replacement before sign-in using a recovery
+// code. Users with a working device can sign in and use ResetHandler.
+// POST /auth/2fa/setup/recover
+func (h *Handler) RecoverHandler(w http.ResponseWriter, r *http.Request) {
+	h.reset(w, r, false)
+}
+
+func (h *Handler) reset(w http.ResponseWriter, r *http.Request, acceptDeviceCode bool) {
 	claims, key, err := identity(r)
 	if err != nil {
 		respondError(w, http.StatusUnauthorized, err.Error())
@@ -277,13 +304,17 @@ func (h *Handler) ResetHandler(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusBadRequest, "code or recovery_code is required")
 		return
 	}
+	if req.Code != "" && !acceptDeviceCode {
+		respondError(w, http.StatusBadRequest, "a recovery code is required")
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
 	defer h.Store.lock(key)()
 
-	f, secret, err := h.Store.get(ctx, key)
+	f, secret, err := h.Store.find(ctx, key, claims.Subject)
 	if err != nil {
 		if errors.IsNotFound(err) {
 			respondError(w, http.StatusNotFound, "no 2FA factor enrolled")
@@ -297,8 +328,13 @@ func (h *Handler) ResetHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.limiter.allowed(key) {
-		respondError(w, http.StatusTooManyRequests, "too many failed attempts. Wait a few minutes")
+	// Separate limits keep failed sign-in attempts from blocking recovery.
+	limitKey := key
+	if req.Code == "" {
+		limitKey = "recovery/" + key
+	}
+	if wait := h.limiter.wait(limitKey); wait > 0 {
+		respondError(w, http.StatusTooManyRequests, tooManyAttempts(wait))
 		return
 	}
 
@@ -317,7 +353,7 @@ func (h *Handler) ResetHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !authorised {
-		if h.limiter.recordFailure(key) {
+		if h.limiter.recordFailure(limitKey) {
 			h.emit(ctx, security.Event{
 				Kind:    "twofa_lockout",
 				User:    claims.Email,
@@ -327,8 +363,14 @@ func (h *Handler) ResetHandler(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusForbidden, "invalid code")
 		return
 	}
-	h.limiter.reset(key)
+	h.limiter.reset(limitKey)
 
+	if h.SignIn != nil {
+		if err := h.SignIn.EndSessionsOf(ctx, claims.Subject); err != nil {
+			respondError(w, http.StatusServiceUnavailable, "We couldn't end your sessions, so your device is still enrolled. Try again.")
+			return
+		}
+	}
 	newSecret, err := newTOTPSecret()
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err.Error())
@@ -357,20 +399,20 @@ func (h *Handler) ResetHandler(w http.ResponseWriter, r *http.Request) {
 	})
 
 	respondJSON(w, http.StatusOK, map[string]string{
-		"otpauth_uri": otpauthURI(h.Issuer, claims.Email, newSecret),
+		"otpauth_uri": signinfactor.OTPAuthURI(h.Issuer, claims.Email, newSecret),
 		"secret":      base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(newSecret),
 	})
 }
 
-// StatusFor reports a user's factor state for callers outside the HTTP
-// surface — the migration plan renders it as a blocker row with the
-// eligibility date.
+// StatusFor supplies the migration plan with the factor state and eligibility
+// date. Expired enrollments count as absent. Only active factors have a
+// nonzero eligibility date.
 func (h *Handler) StatusFor(ctx context.Context, claims *middleware.Claims) (state string, eligibleAt time.Time, eligible bool, err error) {
 	key, keyErr := userKey(claims)
 	if keyErr != nil {
 		return "", time.Time{}, false, keyErr
 	}
-	f, _, getErr := h.Store.get(ctx, key)
+	f, _, getErr := h.Store.find(ctx, key, claims.Subject)
 	if getErr != nil {
 		if errors.IsNotFound(getErr) {
 			return "absent", time.Time{}, false, nil
@@ -397,11 +439,24 @@ type ErrFactorNotEligible struct{ msg string }
 
 func (e ErrFactorNotEligible) Error() string { return e.msg }
 
-// VerifyStepUp checks a TOTP code for a destructive operation and atomically
-// claims its counter. Nothing is consumed on policy failures — only a
-// matched, claimed counter mutates state, and the compare-and-swap retry
-// ensures two concurrent requests can never both spend the same code.
+// VerifyStepUp checks migration eligibility and atomically consumes a valid
+// TOTP code. Policy failures return ErrFactorNotEligible without consuming the
+// code.
 func (h *Handler) VerifyStepUp(ctx context.Context, claims *middleware.Claims, code, operation string) error {
+	return h.verifyCode(ctx, claims, code, operation, MinFactorAge())
+}
+
+// VerifySignInChange consumes a valid TOTP code without the migration waiting
+// period. It skips verification when two-factor sign-in is off.
+func (h *Handler) VerifySignInChange(ctx context.Context, claims *middleware.Claims, code string) error {
+	required, err := h.SignIn.Required(ctx)
+	if err != nil || !required {
+		return err
+	}
+	return h.verifyCode(ctx, claims, code, "sign-in settings", 0)
+}
+
+func (h *Handler) verifyCode(ctx context.Context, claims *middleware.Claims, code, operation string, minAge time.Duration) error {
 	key, err := userKey(claims)
 	if err != nil {
 		return ErrFactorNotEligible{msg: err.Error()}
@@ -413,17 +468,16 @@ func (h *Handler) VerifyStepUp(ctx context.Context, claims *middleware.Claims, c
 	defer h.Store.lock(key)()
 
 	for attempt := 0; attempt < 3; attempt++ {
-		f, secret, err := h.Store.get(ctx, key)
+		f, secret, err := h.Store.find(ctx, key, claims.Subject)
 		if err != nil {
 			if errors.IsNotFound(err) {
-				return ErrFactorNotEligible{msg: "no 2FA factor enrolled: enroll one in Settings first"}
+				return ErrFactorNotEligible{msg: "There is no 2FA factor enrolled. Set one up in Settings first."}
 			}
 			return fmt.Errorf("reading 2FA factor: %w", err)
 		}
 		if f.State != factorStateActive {
-			return ErrFactorNotEligible{msg: "the 2FA enrollment is unconfirmed: finish it in Settings first"}
+			return ErrFactorNotEligible{msg: "Finish setting up two-factor authentication in Settings first."}
 		}
-		minAge := MinFactorAge()
 		if eligibleAt := f.EnrolledAt.Add(minAge); time.Now().Before(eligibleAt) {
 			h.emit(ctx, security.Event{
 				Kind:    "twofa_young_factor_refused",
@@ -438,8 +492,8 @@ func (h *Handler) VerifyStepUp(ctx context.Context, claims *middleware.Claims, c
 				eligibleAt.Format("2 January 2006 15:04 MST"), envMinAgeDays)}
 		}
 
-		if !h.limiter.allowed(key) {
-			return ErrFactorNotEligible{msg: "too many failed attempts. Wait a few minutes"}
+		if wait := h.limiter.wait(key); wait > 0 {
+			return ErrFactorNotEligible{msg: tooManyAttempts(wait)}
 		}
 		counter, ok := matchCode(f.Secret, code, time.Now(), f.LastCounter)
 		if !ok {
@@ -455,8 +509,8 @@ func (h *Handler) VerifyStepUp(ctx context.Context, claims *middleware.Claims, c
 
 		f.LastCounter = counter
 		if err := h.Store.update(ctx, secret, f); err != nil {
-			// A concurrent claim won the compare-and-swap. Re-read: if it
-			// spent this same counter, the re-verify rejects the code.
+			// Recheck the latest counter in case another request used
+			// this code.
 			continue
 		}
 		h.limiter.reset(key)

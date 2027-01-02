@@ -29,20 +29,12 @@ const (
 	factorSecretPrefix = "kipper-2fa-" //nolint:gosec // k8s Secret name prefix, not a credential
 	factorLabel        = "kipper.run/twofa"
 
-	// factorStatePending exists between enroll and confirm; only confirm
-	// promotes it. A pending factor authorises nothing.
 	factorStatePending = "pending"
-	// factorStateActive is a confirmed factor. Its enrolled_at timestamp is
-	// set at confirmation time — the age gate must count from the moment the
-	// human proved possession, or enrolling early and confirming late would
-	// skip the gate entirely.
-	factorStateActive = "active"
+	factorStateActive  = "active"
 
 	// pendingTTL bounds how long an unconfirmed enrollment stays claimable.
 	pendingTTL = 15 * time.Minute
 
-	// recoveryCodeCount is how many one-time recovery codes a confirmation
-	// issues.
 	recoveryCodeCount = 8
 
 	// envMinAgeDays overrides the factor age a migration requires. Host-level
@@ -52,7 +44,7 @@ const (
 	defaultMinAgeDays = 7
 )
 
-// factor is the stored state for one user's TOTP factor.
+// factor stores one user's TOTP state and bcrypt hashes of recovery codes.
 type factor struct {
 	State         string    `json:"state"`
 	Secret        []byte    `json:"secret"`
@@ -62,44 +54,39 @@ type factor struct {
 	CreatedAt     time.Time `json:"created_at"`
 	EnrolledAt    time.Time `json:"enrolled_at,omitempty"`
 	LastCounter   uint64    `json:"last_counter,omitempty"`
-	RecoveryCodes []string  `json:"recovery_codes,omitempty"` // bcrypt hashes
+	RecoveryCodes []string  `json:"recovery_codes,omitempty"`
 }
 
-// Store persists TOTP factors, one Kubernetes Secret per user. Separate
-// Secrets keep concurrent enrollments by different admins from clobbering
-// each other. Per-user transitions serialise on an in-process lock — the
-// console-api runs as a single replica, so this is the real mutual
-// exclusion — and are additionally compare-and-swapped on the Secret's
-// resourceVersion, which covers the brief two-pod overlap of a rolling
-// restart.
+// Store keeps each TOTP factor in a separate Kubernetes Secret so concurrent
+// enrollments for different users are independent. In-process locks serialize
+// changes per key. Secret versions also guard updates during rolling restarts.
 type Store struct {
 	Client kubernetes.Interface
-
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
 }
 
-// lock serialises all factor transitions for one user and returns the
-// unlock. Every read-verify-write sequence must hold it, or two concurrent
-// requests could both spend the same code.
+// The locks belong to the process because the API handlers and the
+// ClusterIdentity controller each have a Store.
+var (
+	locksMu sync.Mutex
+	locks   = map[string]*sync.Mutex{}
+)
+
+// lock serializes verification for one key and returns the unlock function.
+// Hold it across the read, check, and write to prevent code reuse.
 func (s *Store) lock(key string) func() {
-	s.mu.Lock()
-	if s.locks == nil {
-		s.locks = make(map[string]*sync.Mutex)
-	}
-	l, ok := s.locks[key]
+	locksMu.Lock()
+	l, ok := locks[key]
 	if !ok {
 		l = &sync.Mutex{}
-		s.locks[key] = l
+		locks[key] = l
 	}
-	s.mu.Unlock()
+	locksMu.Unlock()
 	l.Lock()
 	return l.Unlock
 }
 
-// userKey derives the stable storage identity from the JWT issuer and
-// subject. Email is display metadata only: it can change or collide across
-// connectors, while (iss, sub) is the identity Dex actually guarantees.
+// userKey derives the storage key from the token issuer and subject. Email
+// addresses can change or overlap across connectors.
 func userKey(claims *middleware.Claims) (string, error) {
 	if claims == nil || claims.Issuer == "" || claims.Subject == "" {
 		return "", fmt.Errorf("token carries no issuer or subject")
@@ -112,8 +99,8 @@ func factorSecretName(key string) string {
 	return factorSecretPrefix + key
 }
 
-// get loads a user's factor. Returns the Secret alongside so callers can
-// compare-and-swap updates against its resourceVersion.
+// get returns a factor and its Secret so callers can check the resource
+// version on update.
 func (s *Store) get(ctx context.Context, key string) (*factor, *corev1.Secret, error) {
 	secret, err := s.Client.CoreV1().Secrets(factorNamespace).Get(ctx, factorSecretName(key), metav1.GetOptions{})
 	if err != nil {
@@ -126,12 +113,68 @@ func (s *Store) get(ctx context.Context, key string) (*factor, *corev1.Secret, e
 	return &f, secret, nil
 }
 
-// createPending writes a fresh pending factor. Fails if any factor already
-// exists for the user: an active factor must never be replaced by enroll
-// (rotation goes through reset), and a live pending enrollment is only
-// replaced once it has expired.
+// find first checks the current key. A domain or user ID change can leave a
+// factor under an older key, so the fallback searches by subject, preferring
+// active factors and then the newest creation time.
+func (s *Store) find(ctx context.Context, key, subject string) (*factor, *corev1.Secret, error) {
+	f, secret, err := s.get(ctx, key)
+	if err != nil && !errors.IsNotFound(err) {
+		return nil, nil, err
+	}
+	if err == nil && f.Subject == subject {
+		return f, secret, nil
+	}
+	f, secret = nil, nil
+	list, err := s.Client.CoreV1().Secrets(factorNamespace).List(ctx, metav1.ListOptions{LabelSelector: factorLabel + "=true"})
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range list.Items {
+		var candidate factor
+		if json.Unmarshal(list.Items[i].Data["factor"], &candidate) != nil || candidate.Subject != subject {
+			continue
+		}
+		if f == nil || newerFactor(&candidate, f) {
+			f, secret = &candidate, &list.Items[i]
+		}
+	}
+	if f == nil {
+		return nil, nil, errors.NewNotFound(corev1.Resource("secrets"), factorSecretName(key))
+	}
+	return f, secret, nil
+}
+
+func newerFactor(a, b *factor) bool {
+	if (a.State == factorStateActive) != (b.State == factorStateActive) {
+		return a.State == factorStateActive
+	}
+	return a.CreatedAt.After(b.CreatedAt)
+}
+
+// enrollmentConflict returns an empty string if enrollment can start. This
+// preflight check lets EnrollHandler reject conflicts before consuming a
+// bootstrap code.
+func (s *Store) enrollmentConflict(ctx context.Context, key, subject string) (string, error) {
+	existing, _, err := s.find(ctx, key, subject)
+	if errors.IsNotFound(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if existing.State == factorStateActive {
+		return "a 2FA factor is already enrolled. Use reset to rotate it", nil
+	}
+	if time.Since(existing.CreatedAt) < pendingTTL {
+		return "an enrollment is already in progress. Confirm it or retry after it expires", nil
+	}
+	return "", nil
+}
+
+// createPending rechecks for conflicts and replaces only expired pending
+// enrollments. Active factors require a reset.
 func (s *Store) createPending(ctx context.Context, key string, f *factor) error {
-	existing, secret, err := s.get(ctx, key)
+	existing, secret, err := s.find(ctx, key, f.Subject)
 	if err == nil {
 		if existing.State == factorStateActive {
 			return fmt.Errorf("a 2FA factor is already enrolled. Use reset to rotate it")
@@ -139,8 +182,8 @@ func (s *Store) createPending(ctx context.Context, key string, f *factor) error 
 		if time.Since(existing.CreatedAt) < pendingTTL {
 			return fmt.Errorf("an enrollment is already in progress. Confirm it or retry after it expires")
 		}
-		// Expired pending enrollment: replace it via CAS so two concurrent
-		// enrolls cannot both claim the slot.
+		// A version check lets only one enrollment replace the expired
+		// record.
 		return s.update(ctx, secret, f)
 	}
 	if !errors.IsNotFound(err) {
@@ -168,9 +211,8 @@ func (s *Store) createPending(ctx context.Context, key string, f *factor) error 
 	return err
 }
 
-// update compare-and-swaps the factor payload onto the exact Secret revision
-// the caller read. A conflict means a concurrent transition won; callers
-// treat that as failure and re-read.
+// update writes the factor only if the Secret still has the version the caller
+// read. A conflict requires a fresh read.
 func (s *Store) update(ctx context.Context, secret *corev1.Secret, f *factor) error {
 	payload, err := json.Marshal(f) //nolint:gosec // persisting the TOTP secret into a Kubernetes Secret is the point of this store
 	if err != nil {
@@ -184,10 +226,10 @@ func (s *Store) update(ctx context.Context, secret *corev1.Secret, f *factor) er
 	return err
 }
 
-// deletePending removes a pending enrollment under its revision
-// precondition, so a concurrent confirmation cannot be voided retroactively.
-func (s *Store) deletePending(ctx context.Context, key string, secret *corev1.Secret) error {
-	err := s.Client.CoreV1().Secrets(factorNamespace).Delete(ctx, factorSecretName(key), metav1.DeleteOptions{
+// remove checks the Secret UID and version to protect a concurrent
+// confirmation from deletion.
+func (s *Store) remove(ctx context.Context, secret *corev1.Secret) error {
+	err := s.Client.CoreV1().Secrets(factorNamespace).Delete(ctx, secret.Name, metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: &secret.UID, ResourceVersion: &secret.ResourceVersion},
 	})
 	if errors.IsConflict(err) || errors.IsNotFound(err) {
@@ -205,9 +247,8 @@ func newTOTPSecret() ([]byte, error) {
 	return secret, nil
 }
 
-// newRecoveryCodes generates the one-time codes handed to the user and the
-// bcrypt hashes that get stored. 16 random bytes each — 128 bits, credential
-// strength independent of the rate limit.
+// newRecoveryCodes returns one-time codes for the user and bcrypt hashes for
+// storage. Each code has 128 bits of randomness independent of rate limits.
 func newRecoveryCodes() (plain []string, hashes []string, err error) {
 	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
 	for i := 0; i < recoveryCodeCount; i++ {
@@ -244,9 +285,8 @@ func consumeRecoveryCode(hashes []string, presented string) ([]string, bool) {
 	return append(remaining, hashes[matchedIdx+1:]...), true
 }
 
-// MinFactorAge returns how old a confirmed factor must be before it can
-// authorise a migration. Parsing fails closed: anything unparseable or
-// negative means the 7-day default, never zero.
+// MinFactorAge returns the minimum time since confirmation required for
+// migration. Missing, invalid, or negative settings use the seven-day default.
 func MinFactorAge() time.Duration {
 	raw := strings.TrimSpace(os.Getenv(envMinAgeDays))
 	if raw == "" {
@@ -260,11 +300,10 @@ func MinFactorAge() time.Duration {
 	return time.Duration(days) * 24 * time.Hour
 }
 
-// WarnIfWeakened logs a persistent startup warning when the host has lowered
-// the factor-age gate below the default. The override is legitimate host
-// policy, but it must never be silent.
+// WarnIfWeakened logs a startup warning when the host sets the minimum factor
+// age below the default.
 func WarnIfWeakened() {
 	if MinFactorAge() < defaultMinAgeDays*24*time.Hour {
-		log.Printf("SECURITY twofa: %s lowers the migration factor-age gate below %d days, freshly enrolled factors can start migrations sooner", envMinAgeDays, defaultMinAgeDays)
+		log.Printf("SECURITY twofa: %s lowers the migration factor-age gate below %d days. Freshly enrolled factors can start migrations sooner", envMinAgeDays, defaultMinAgeDays)
 	}
 }

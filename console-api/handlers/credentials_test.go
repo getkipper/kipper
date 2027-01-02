@@ -14,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/getkipper/kipper/console-api/internal/deliver"
 	"github.com/getkipper/kipper/controller/pkg/sharedcred"
 )
 
@@ -26,6 +27,9 @@ func TestMain(m *testing.M) {
 		Timeout:       5 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
+	// Webhook tests use loopback servers. The deliver package separately
+	// tests the production guard against nonpublic addresses.
+	deliver.Transport = http.DefaultTransport
 	os.Exit(m.Run())
 }
 

@@ -1525,7 +1525,10 @@ Manage two-factor authentication for console users. Destructive operations, mean
 ```bash
 kip 2fa bootstrap admin@example.com    # issue a one-time enrollment code
 kip 2fa remove admin@example.com       # remove a factor (lost phone, no recovery codes)
+kip 2fa sign-in on                     # ask for a code at every sign-in
 ```
+
+Without a session, for example after losing your own device, these commands connect to the server over SSH. `--ssh-key <key>` selects SSH and the key explicitly.
 
 ### kip 2fa bootstrap {#kip-2fa-bootstrap}
 
@@ -1542,11 +1545,27 @@ kip 2fa bootstrap admin@example.com
   Enter it in Console → Settings → Two-factor authentication to enroll.
 ```
 
-The user enters the code in **Console → Settings → Two-factor authentication**, scans the QR code with an authenticator app, and confirms. Issuing a new code for the same email replaces any unused one. Enrollment is gated on this code because it can only be issued with kubeconfig access; a stolen console login alone can never enroll a device.
+If two-factor sign-in is on, the user enters the code on the setup page linked in the output. Otherwise, they enter it in **Console → Settings → Two-factor authentication**. In either case, they scan the QR code with an authenticator app and confirm. Issuing a new code for the same email replaces any unused one. Issuing the required setup code takes kubeconfig access, so a stolen console login alone cannot enroll a device.
 
 ### kip 2fa remove {#kip-2fa-remove}
 
 Deletes a user's enrolled factor, leaving the account unenrolled. This is the recovery path when the phone is gone and no recovery codes are left. Re-enrollment needs a fresh bootstrap code, and the new factor waits the full eligibility period (7 days by default) before it can authorize a migration.
+
+### kip 2fa sign-in {#kip-2fa-sign-in}
+
+Two-factor sign-in requires an authenticator app code after a Kipper password in both the console and `kip`. It is off by default, and only `kip` can change it.
+
+```bash
+kip 2fa sign-in status   # on or off, and which accounts have a device
+kip 2fa sign-in on       # ask for a code at every sign-in
+kip 2fa sign-in off      # sign in with the password alone
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `--yes` | `false` | `on` only: skip the confirmation prompt |
+
+Before you enable two-factor sign-in, at least one admin with a Kipper password must enroll a device. The `on` command lists users who still need to enroll a device before they can sign in. It then waits for Dex to start asking for codes. If Dex is still not ready after three minutes, `kip` tries to turn the setting off again. See [Two-factor sign-in](/en/authentication#two-factor-sign-in).
 
 See [Cluster Migration](/en/migration#two-factor-authentication) for the full 2FA and migration security model.
 

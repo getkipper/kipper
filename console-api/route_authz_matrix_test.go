@@ -367,7 +367,12 @@ func matrixRouter(t *testing.T, email, globalRole string, projectRole kipperv1.P
 	// the claim, and resolving reads the namespace and the project through the
 	// same reader. In production that reader is the manager's client, which
 	// sees both kinds.
-	crClient := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(project, namespace.DeepCopy()).Build()
+	// Dex's sign-in pages answer 404 while two-factor sign-in is off.
+	identity := &kipperv1.ClusterIdentity{
+		ObjectMeta: metav1.ObjectMeta{Name: "cluster"},
+		Spec:       kipperv1.ClusterIdentitySpec{RequireTwoFactor: true},
+	}
+	crClient := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(project, namespace.DeepCopy(), identity).Build()
 
 	ctx, stopSweepers := context.WithCancel(context.Background())
 	t.Cleanup(stopSweepers)

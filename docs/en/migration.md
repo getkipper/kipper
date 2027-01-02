@@ -108,6 +108,8 @@ kip 2fa bootstrap admin@example.com
 
 Then re-enroll. The new factor waits the full period again.
 
+The same device can also protect sign-in. See [Two-factor sign-in](/en/authentication#two-factor-sign-in).
+
 ## Step-by-step guide
 
 ### 1. Prepare the target cluster

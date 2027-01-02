@@ -35,7 +35,7 @@ func reconcilerFor(objs ...client.Object) (*ClusterIdentityReconciler, client.Cl
 		Build()
 	// The default prober reports the new issuer as live so verification passes;
 	// tests that exercise the live-probe gate override r.Prober.
-	return &ClusterIdentityReconciler{Client: c, Scheme: testScheme(), Prober: fakeProber{served: true}}, c
+	return &ClusterIdentityReconciler{Client: c, APIReader: c, Scheme: testScheme(), Prober: fakeProber{served: true}}, c
 }
 
 func reconcileOnce(t *testing.T, r *ClusterIdentityReconciler) ctrl.Result {

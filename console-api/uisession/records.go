@@ -2,8 +2,6 @@ package uisession
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"sync"
 	"time"
@@ -12,6 +10,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/getkipper/kipper/controller/pkg/uisessions"
 )
 
 // A session record is the authoritative liveness switch: a session is valid
@@ -25,8 +25,6 @@ import (
 // sessions ride the record cache then fail closed).
 const (
 	recordNamePrefix = "kipper-ui-session-"
-	subjectHashLabel = "kipper.run/ui-session-sub"
-	emailHashLabel   = "kipper.run/ui-session-email"
 	// recordCacheTTL bounds how long a deleted record can still read as live.
 	recordCacheTTL = 30 * time.Second
 )
@@ -53,11 +51,6 @@ func NewRecordStore(client kubernetes.Interface, namespace string) *RecordStore 
 	return &RecordStore{client: client, namespace: namespace, now: time.Now, cache: map[string]cacheEntry{}}
 }
 
-func hashLabel(v string) string {
-	sum := sha256.Sum256([]byte(v))
-	return hex.EncodeToString(sum[:])[:32]
-}
-
 func recordName(sid string) string { return recordNamePrefix + sid }
 
 // Create records a new session under sid. It returns ErrReplay when a record
@@ -69,8 +62,8 @@ func (s *RecordStore) Create(ctx context.Context, sid, sub, email, host string, 
 			Namespace: s.namespace,
 			Labels: map[string]string{
 				"app.kubernetes.io/managed-by": "kipper",
-				subjectHashLabel:               hashLabel(sub),
-				emailHashLabel:                 hashLabel(email),
+				uisessions.SubjectLabel:        uisessions.Hash(sub),
+				uisessions.EmailLabel:          uisessions.Hash(email),
 			},
 		},
 		Type: corev1.SecretTypeOpaque,
@@ -132,45 +125,23 @@ func (s *RecordStore) getCache(sid string) (bool, bool) {
 	return e.live, true
 }
 
-// DeleteBySubject removes every session record for a Dex subject or an email
-// (records carry both hashes, so either key works — user removal knows the
-// email, logout knows the subject). It also drops the cache so a revocation is
-// not masked by a still-live positive cache.
+// DeleteBySubject revokes sessions by Dex subject at logout or by email on
+// user removal. It clears the local cache after successful deletion.
 func (s *RecordStore) DeleteBySubject(ctx context.Context, subOrEmail string) error {
-	h := hashLabel(subOrEmail)
-	for _, sel := range []string{subjectHashLabel + "=" + h, emailHashLabel + "=" + h} {
-		if err := s.deleteMatching(ctx, sel); err != nil {
-			return err
-		}
-	}
-	s.clearCache()
-	return nil
-}
-
-// DeleteAll removes every session record — the bulk-revocation companion to
-// ResetKeyring.
-func (s *RecordStore) DeleteAll(ctx context.Context) error {
-	if err := s.deleteMatching(ctx, "app.kubernetes.io/managed-by=kipper,"+subjectHashLabel); err != nil {
+	if err := uisessions.DeleteFor(ctx, s.client, s.namespace, subOrEmail); err != nil {
 		return err
 	}
 	s.clearCache()
 	return nil
 }
 
-// deleteMatching lists records by selector and deletes each. List+Delete is
-// used over DeleteCollection so the store needs only the list and delete verbs
-// that console-api already holds, not the rarer deletecollection verb.
-func (s *RecordStore) deleteMatching(ctx context.Context, selector string) error {
-	list, err := s.client.CoreV1().Secrets(s.namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
-	if err != nil {
-		return fmt.Errorf("uisession: listing records: %w", err)
+// DeleteAll removes all session records and clears the local cache as part of
+// bulk revocation with ResetKeyring.
+func (s *RecordStore) DeleteAll(ctx context.Context) error {
+	if err := uisessions.DeleteMatching(ctx, s.client, s.namespace, "app.kubernetes.io/managed-by=kipper,"+uisessions.SubjectLabel); err != nil {
+		return err
 	}
-	for i := range list.Items {
-		name := list.Items[i].Name
-		if err := s.client.CoreV1().Secrets(s.namespace).Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("uisession: deleting record %s: %w", name, err)
-		}
-	}
+	s.clearCache()
 	return nil
 }
 

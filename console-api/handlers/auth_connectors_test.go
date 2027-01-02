@@ -25,6 +25,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/yaml"
 
+	"github.com/getkipper/kipper/console-api/middleware"
 	"github.com/getkipper/kipper/controller/pkg/dexsecrets"
 )
 
@@ -562,4 +563,28 @@ func TestRetireConnectorSecretsRemovesADisabledConnectorsSecret(t *testing.T) {
 	<-done
 
 	assert.Equal(t, "gl-secret", connectorSecretValue(t, client, "gitlab"))
+}
+
+func TestAuthConnectors_Update_NeedsTheCode(t *testing.T) {
+	client := fake.NewClientset(dexNamespace(), dexConfigMapForConnectors(baseDexConfig), dexDeploymentForConnectors())
+	ac := &AuthConnectors{Client: client, VerifyCode: func(_ context.Context, claims *middleware.Claims, code string) error {
+		if claims.Email != "admin@example.com" || code != "123456" {
+			return errors.New("invalid code")
+		}
+		return nil
+	}}
+	put := func(code string) int {
+		body := `{"type":"gitlab","enabled":true,"client_id":"id","client_secret":"s","base_url":"https://git.example.com","code":"` + code + `"}`
+		req := httptest.NewRequest("PUT", "/api/v1/settings/auth", strings.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), middleware.UserContextKey, &middleware.Claims{Email: "admin@example.com"}))
+		rec := httptest.NewRecorder()
+		ac.Update(rec, req)
+		return rec.Code
+	}
+
+	assert.Equal(t, http.StatusForbidden, put(""))
+	for _, action := range client.Actions() {
+		assert.Equal(t, "get", action.GetVerb(), "a refused change must write nothing")
+	}
+	assert.Equal(t, http.StatusOK, put("123456"))
 }

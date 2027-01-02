@@ -452,6 +452,7 @@ Kipper makes this step optional because a change of address, common on home conn
 <span id="kip-2fa"></span>
 <span id="kip-2fa-bootstrap"></span>
 <span id="kip-2fa-remove"></span>
+<span id="kip-2fa-sign-in"></span>
 <span id="kip-registry"></span>
 <span id="kip-credentials"></span>
 <span id="granting-a-project"></span>
