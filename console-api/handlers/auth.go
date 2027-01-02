@@ -415,9 +415,10 @@ func (a *AuthHandler) Check(w http.ResponseWriter, r *http.Request) {
 	a.redirectToLogin(w, r)
 }
 
-// CheckGrafana requires a host-bound UI session and monitoring access, then
-// supplies Grafana's identity and role headers. Share links cannot authorize Grafana.
-// GET /auth/check/grafana
+// CheckGrafana handles GET /auth/check/grafana. It requires a UI session for
+// the Grafana host and monitoring access. Share links cannot grant access.
+// On success, it sets Grafana's identity and role headers to the user's email
+// and the Editor role, even for cluster admins.
 func (a *AuthHandler) CheckGrafana(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if a.GrafanaHosts == nil || a.MonitoringAccess == nil {
@@ -436,20 +437,17 @@ func (a *AuthHandler) CheckGrafana(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if email == "" {
-		// An SSO code was redeemed; the redirect is already written.
+		// uiSessionFor already sent the redirect after redeeming the SSO code.
 		return
 	}
-	role, allowed := a.MonitoringAccess(email)
-	if !allowed {
+	if _, allowed := a.MonitoringAccess(email); !allowed {
 		http.Error(w, "Access denied. Ask a cluster admin for monitoring access.", http.StatusForbidden)
 		return
 	}
-	grafanaRole := "Editor"
-	if role == middleware.RoleAdmin {
-		grafanaRole = "Admin"
-	}
 	w.Header().Set("X-WEBAUTH-USER", email)
-	w.Header().Set("X-WEBAUTH-ROLE", grafanaRole)
+	// Grafana's Admin role would let users configure data sources to
+	// send requests to other services inside the cluster.
+	w.Header().Set("X-WEBAUTH-ROLE", "Editor")
 	w.WriteHeader(http.StatusOK)
 }
 

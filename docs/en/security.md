@@ -499,7 +499,7 @@ Direct Kubernetes access uses the operator’s own Kubernetes role bindings. A k
 
 ### Grafana access {#grafana-access}
 
-Grafana requires a Kipper session for its hostname and monitoring access. Cluster admins receive Grafana's Admin role; other users with monitoring access receive its Editor role. Both can see every project's logs and metrics. Service-UI share links cannot grant Grafana access.
+Grafana requires monitoring access and a Kipper session for the Grafana hostname. Everyone with monitoring access, including cluster admins, receives Grafana's Editor role and can see every project's logs and metrics. Kipper manages Grafana's data sources and settings, so it never grants Grafana's Admin role through this sign-in process. Service-UI share links cannot grant Grafana access.
 
 The public route removes client-supplied identity and authorization headers before Kipper authenticates the request. Kipper then supplies the verified user and role, and the route removes cookies before forwarding to Grafana. This prevents a Grafana session from replacing the Kipper access check. The route also blocks Grafana's `/login` path, and Grafana checks cross-site requests even without a login cookie.
 

@@ -66,7 +66,7 @@ func assertNoIdentity(t *testing.T, w *httptest.ResponseRecorder) {
 	assert.Empty(t, w.Header().Get("X-WEBAUTH-ROLE"))
 }
 
-func TestCheckGrafana_AdminIsGrafanaAdmin(t *testing.T) {
+func TestCheckGrafana_AdminIsEditor(t *testing.T) {
 	f := grafanaHandler(time.Date(2026, 9, 30, 12, 0, 0, 0, time.UTC))
 	r := uiRequest(grafanaHost, "/d/abc")
 	r.AddCookie(f.seatGrafanaSession(t, grafanaHost, "ops@example.com"))
@@ -75,7 +75,7 @@ func TestCheckGrafana_AdminIsGrafanaAdmin(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "ops@example.com", w.Header().Get("X-WEBAUTH-USER"))
-	assert.Equal(t, "Admin", w.Header().Get("X-WEBAUTH-ROLE"))
+	assert.Equal(t, "Editor", w.Header().Get("X-WEBAUTH-ROLE"))
 	assert.Equal(t, "no-store", w.Header().Get("Cache-Control"))
 }
 
