@@ -23,7 +23,7 @@ Cluster admins have access automatically. To give another user access, enable **
 kip user monitoring grant dev@example.com
 ```
 
-**Monitoring access covers every project's metrics and logs**, regardless of project membership. These users receive Grafana's Editor role and can use Explore, read logs, and create and edit dashboards. Cluster admins receive Grafana's Admin role.
+**Monitoring access covers every project's metrics and logs**, regardless of project membership. Everyone with access, including cluster admins, receives Grafana's Editor role. As an Editor, you can use Explore, read logs, and create and edit dashboards. Kipper manages the data sources.
 
 To remove a user's grant, clear **Monitoring** or run:
 
