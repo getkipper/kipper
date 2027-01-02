@@ -1,17 +1,16 @@
 // Package nsowner resolves namespace ownership from the project label and
-// Project status records. UID-bearing claims distinguish namespace replacements;
-// legacy namespace-name records remain supported. Cleanup also checks competing
-// claims through ClaimedElsewhere.
+// project status. UID claims distinguish a namespace from a replacement with
+// the same name. System namespaces always require a matching UID claim.
 //
-// During the compatibility rollout, fallbackToLabel still accepts an existing
-// project named by the label when records do not match. Older reconcilers can
-// erase new claims during status updates, so requiring claims immediately would
-// interrupt access. A forged label remains effective in this mode.
+// For other namespaces, fallbackToLabel accepts an existing project named by
+// the label even if its UID claims and legacy name records disagree. Older
+// reconcilers can erase claims during status updates, so requiring claims
+// immediately would interrupt access. This fallback also accepts forged labels.
 //
-// Retiring the fallback requires an explicit migration decision. Resolution checks
-// only the labeled project; cleanup also checks other projects' claims. Before
-// enforcing records, resolve that difference or retire legacy name-only records.
-// Initial adoption of unclaimed namespaces remains a reconciler responsibility.
+// Retiring the fallback requires an explicit migration decision. Resolution
+// checks only the labeled project, while cleanup checks competing claims with
+// [ClaimedElsewhere]. Reconcile those checks or retire legacy name records
+// before enforcing ownership records. The reconciler handles initial adoption.
 package nsowner
 
 import (
@@ -26,16 +25,17 @@ import (
 
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 	"github.com/getkipper/kipper/controller/pkg/labels"
+	"github.com/getkipper/kipper/controller/pkg/platform"
 )
 
-// Reader is what resolving needs: the namespace and the project it points at.
+// Reader retrieves namespaces and the projects named by their labels.
 type Reader interface {
 	Get(ctx context.Context, key crclient.ObjectKey, obj crclient.Object, opts ...crclient.GetOption) error
 }
 
-// Of resolves ownership under the current compatibility policy. Missing
-// namespaces, labels or Projects return ok=false; read failures return an error.
-// See fallbackToLabel for namespaces whose ownership records do not match.
+// Of returns the owning project under the package's compatibility policy.
+// A nil reader, missing namespace, missing label or project, or insufficient
+// ownership evidence returns ok=false. Other read failures return an error.
 func Of(ctx context.Context, reader Reader, namespace string) (project string, ok bool, err error) {
 	if reader == nil {
 		return "", false, nil
@@ -51,8 +51,8 @@ func Of(ctx context.Context, reader Reader, namespace string) (project string, o
 	return OfNamespace(ctx, reader, &ns)
 }
 
-// OfNamespace resolves ownership using an already-read namespace, avoiding
-// a duplicate API lookup.
+// OfNamespace applies [Of] to a namespace the caller already read, saving
+// a lookup. A nil namespace returns ok=false without an error.
 func OfNamespace(ctx context.Context, reader Reader, ns *corev1.Namespace) (project string, ok bool, err error) {
 	if reader == nil || ns == nil {
 		return "", false, nil
@@ -74,18 +74,21 @@ func OfNamespace(ctx context.Context, reader Reader, ns *corev1.Namespace) (proj
 	if HoldsObject(p.Status, ns.Name, ns.UID) {
 		return candidate, true, nil
 	}
-	if fallbackToLabel {
+	if fallbackToLabel && !platform.IsSystemNamespace(ns.Name) {
 		return candidate, true, nil
 	}
 	return "", false, nil
 }
 
-// HoldsObject checks UID claims before the legacy namespace-name record.
-// A claim for another UID overrides that name record, distinguishing a
-// recreated namespace from the object the project acquired.
+// HoldsObject reports whether the project recorded a claim for this name
+// and UID. For non-system namespaces, a legacy name record also counts if
+// no UID claim exists for that name. This distinguishes recreated namespaces.
 func HoldsObject(status kipperv1.ProjectStatus, namespace string, uid types.UID) bool {
 	if Claimed(status.NamespaceClaims, namespace, uid) {
 		return true
+	}
+	if platform.IsSystemNamespace(namespace) {
+		return false
 	}
 	for _, claim := range status.NamespaceClaims {
 		if claim.Name == namespace {
@@ -112,23 +115,20 @@ func ClaimedElsewhere(projects []kipperv1.Project, self, namespace string, uid t
 	return false
 }
 
-// EverHeld accepts an exact UID claim or a legacy namespace-name record,
-// including a name now carried by a recreated object. Cleanup must also check
-// the project label and ClaimedElsewhere to protect another project's holder.
+// EverHeld accepts an exact UID claim. For non-system namespaces it also
+// accepts a legacy name record, even after the namespace was recreated.
+// Cleanup must check the project label and [ClaimedElsewhere] as well to
+// protect the current owner.
 func EverHeld(status kipperv1.ProjectStatus, namespace string, uid types.UID) bool {
 	if Claimed(status.NamespaceClaims, namespace, uid) {
 		return true
 	}
-	return slices.Contains(status.Namespaces, namespace)
+	return !platform.IsSystemNamespace(namespace) && slices.Contains(status.Namespaces, namespace)
 }
 
-// Claimed reports whether these claims cover this exact object.
-//
-// This is the evidence the label is a hint towards, and it is what release 2
-// answers from alone. It is separate from Of so that it stays under test on its
-// own terms while Of still carries the compatibility fallback above, and it is
-// exported because the reconciler decides from the same rule which namespaces
-// it may delete. There is one definition of what a claim covers.
+// Claimed reports whether a single claim matches both the name and UID.
+// Resolution and cleanup share this independently testable rule so they
+// can rely on UID claims alone once the compatibility fallback is retired.
 func Claimed(claims []kipperv1.NamespaceClaim, namespace string, uid types.UID) bool {
 	for _, claim := range claims {
 		if claim.Name == namespace && claim.UID == uid {
@@ -139,11 +139,11 @@ func Claimed(claims []kipperv1.NamespaceClaim, namespace string, uid types.UID) 
 }
 
 // fallbackToLabel preserves access while ownership records are populated.
-// Removing it denies access to namespaces missing from both records; migration
+// Removing it would deny access where both records are missing. Migration
 // must also address the cross-project check described by ClaimedElsewhere.
 const fallbackToLabel = true
 
-// OwnsNamespace is Owns for a caller that has already read the namespace.
+// OwnsNamespace checks ownership using [OfNamespace] and propagates read errors.
 func OwnsNamespace(ctx context.Context, reader Reader, project string, ns *corev1.Namespace) (bool, error) {
 	owner, ok, err := OfNamespace(ctx, reader, ns)
 	if err != nil || !ok {
@@ -152,10 +152,8 @@ func OwnsNamespace(ctx context.Context, reader Reader, project string, ns *corev
 	return owner == project, nil
 }
 
-// Owns reports whether a named project owns a namespace.
-//
-// The same question as Of, asked by the callers that already know which project
-// they mean and only need it confirmed.
+// Owns checks whether [Of] identifies the given project as the owner.
+// It returns false for unresolved ownership and propagates read errors.
 func Owns(ctx context.Context, reader Reader, project, namespace string) (bool, error) {
 	owner, ok, err := Of(ctx, reader, namespace)
 	if err != nil || !ok {

@@ -12,6 +12,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/getkipper/kipper/console-api/middleware"
 )
 
 // Pods provides handlers for listing running pods of an app.
@@ -73,10 +75,7 @@ type containerHealth struct {
 	Message         string           `json:"message,omitempty"`
 	ExitCode        *int32           `json:"exit_code,omitempty"`
 	LastTermination *terminationInfo `json:"last_termination,omitempty"`
-	// Log is the tail of what the container last printed. Kubernetes reports
-	// "Error, exit 1" for anything a process exits non-zero on, so the reason
-	// is almost always here rather than in the status beside it.
-	Log string `json:"log,omitempty"`
+	Log             string           `json:"log,omitempty"`
 }
 
 // podHealth is one pod's phase and the state of every container in it.
@@ -105,7 +104,9 @@ func schedulingMessage(pod *corev1.Pod) string {
 
 // Health reports current and last-terminated container state for every pod
 // selected by the app label, including non-running pods. This complements the
-// running-pod list used by shell and log pickers.
+// running-pod list used by shell and log pickers. Callers with pods.logs.read
+// can also receive up to 20 lines (64 KiB) of logs per stopped, waiting,
+// or restarted container. Unavailable logs are omitted.
 // GET /api/v1/projects/{name}/apps/{app}/health
 func (p *Pods) Health(w http.ResponseWriter, r *http.Request) {
 	namespace := chi.URLParam(r, "name")
@@ -122,6 +123,7 @@ func (p *Pods) Health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	access, _ := middleware.ProjectAccessFromContext(r.Context())
 	health := workloadHealth{Pods: []podHealth{}}
 	for _, pod := range pods.Items {
 		entry := podHealth{
@@ -131,8 +133,10 @@ func (p *Pods) Health(w http.ResponseWriter, r *http.Request) {
 			InitContainers: containerHealthFor(pod.Status.InitContainerStatuses),
 			Containers:     containerHealthFor(pod.Status.ContainerStatuses),
 		}
-		p.attachFailureLogs(ctx, pod.Name, namespace, entry.InitContainers)
-		p.attachFailureLogs(ctx, pod.Name, namespace, entry.Containers)
+		if access.Allows("pods.logs.read") {
+			p.attachFailureLogs(ctx, pod.Name, namespace, entry.InitContainers)
+			p.attachFailureLogs(ctx, pod.Name, namespace, entry.Containers)
+		}
 		health.Pods = append(health.Pods, entry)
 	}
 
@@ -184,24 +188,17 @@ func containerHealthFor(statuses []corev1.ContainerStatus) []containerHealth {
 // for a stack trace's cause, short enough that a page of them is still a page.
 const failureLogLines = 20
 
-// attachFailureLogs fetches the tail of what each failing container printed.
-//
-// A status of "Error, exit 1" is what Kubernetes reports for every non-zero
-// exit, so on its own it names no cause. The cause was in the log the whole
-// time: a duplicate database index, a missing environment variable, a port
-// already bound. Reporting the status without it tells an operator that
-// something is wrong and leaves them exactly where they started.
-//
-// Only failing containers are read, and a log that cannot be fetched is left
-// empty rather than failing the response: the states beside it are still worth
-// having, and a pod too young to have logs is the common case.
+// attachFailureLogs adds recent output for containers that stopped, are
+// waiting, or have restarted. A generic exit status can hide the cause,
+// such as a duplicate database index, a missing environment variable, or
+// a port already in use. Keep the status even if logs are unavailable,
+// as is common for new pods.
 func (p *Pods) attachFailureLogs(ctx context.Context, pod, namespace string, containers []containerHealth) {
 	for i := range containers {
 		if containers[i].State == "running" && containers[i].Restarts == 0 {
 			continue
 		}
-		// A container between restarts has its useful output in the previous
-		// instance; the current one has only just started.
+		// After a restart, the previous instance has the output from the failure.
 		previous := containers[i].LastTermination != nil
 		containers[i].Log = p.tailContainerLog(ctx, pod, namespace, containers[i].Name, previous)
 	}

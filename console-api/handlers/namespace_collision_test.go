@@ -106,6 +106,17 @@ func TestNamespacesResolveTheWayTheReconcilerCreatesThem(t *testing.T) {
 	assert.Equal(t, "shop-prod", controllers.ResolveNamespace("shop", "prod"))
 }
 
+func TestAProjectCannotReserveASystemNamespace(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, kipperv1.AddToScheme(scheme))
+	p := &Projects{Client: fake.NewClientset(), CRClient: crfake.NewClientBuilder().WithScheme(scheme).Build()}
+
+	err := p.refuseNamespaceCollision(context.Background(), "kipper", []string{"ai"})
+	var collision *namespaceCollisionError
+	require.ErrorAs(t, err, &collision)
+	assert.Contains(t, err.Error(), "keeps for its own components")
+}
+
 // The check reads the other project's environments as the reconciler will build
 // them. A project written with an empty list still gets a namespace, and a check
 // that cannot see it approves a name that namespace already occupies — which the

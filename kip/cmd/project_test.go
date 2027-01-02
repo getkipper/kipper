@@ -257,6 +257,13 @@ func TestTheCLICheckSeesAnEnvironmentTheReconcilerWillDefault(t *testing.T) {
 	assert.Contains(t, err.Error(), "shop-test")
 }
 
+func TestTheCLIRefusesASystemNamespace(t *testing.T) {
+	err := refuseNamespaceCollision(context.Background(), fakeProjectDynamic(), "kipper", []string{"ai"})
+	if err == nil || !strings.Contains(err.Error(), "its own components") {
+		t.Errorf("kipper-ai must be refused, got: %v", err)
+	}
+}
+
 // A check that could not run is not a check that passed. Continuing on a listing
 // error would write a project onto a name nothing verified, and a project cannot
 // be renamed afterwards — whereas the command in front of the operator can just

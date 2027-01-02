@@ -14,6 +14,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/kubernetes"
+
+	"github.com/getkipper/kipper/controller/pkg/platform"
 )
 
 // ResourceUsage serves live CPU and memory usage for any pod (or set of
@@ -42,23 +44,6 @@ type ResourceUsage struct {
 	// client. nil → built lazily from PrometheusBaseURL.
 	PromQueryRange   PromQueryRangeFunc
 	PromQueryInstant PromQueryInstantFunc
-}
-
-// systemNamespaces is the set of namespaces whose pods count as
-// "platform" rather than "apps" for the dashboard cluster summary.
-// Membership is by exact match — apps live in user-created project
-// namespaces, which never overlap with these.
-var systemNamespaces = map[string]bool{
-	"monitoring":      true,
-	"kipper-system":   true,
-	"longhorn-system": true,
-	"dex":             true,
-	"zot":             true,
-	"kube-system":     true,
-	"traefik":         true,
-	"cert-manager":    true,
-	"keda":            true,
-	"velero":          true,
 }
 
 // ContainerUsage is one container's current footprint plus the limits and
@@ -546,12 +531,11 @@ type ClusterSummaryResponse struct {
 	Allocatable      AllocatableBucket    `json:"allocatable"`
 }
 
-// Summary serves GET /api/v1/resources/usage/summary. It buckets every
-// pod into system or apps by namespace and returns aggregate usage
-// alongside the cluster's allocatable capacity from node.Status.
-// Metrics-server unavailable degrades to MetricsAvailable=false, leaving
-// allocatable populated so the gauges still render with the right
-// denominator even if usage shows 0%.
+// Summary serves GET /api/v1/resources/usage/summary. It groups pod metrics
+// into system and app usage by namespace name, regardless of project
+// ownership. It reports total allocatable CPU and memory across nodes.
+// If metrics are unavailable, MetricsAvailable is false and the gauges
+// still use cluster capacity as the denominator even when usage shows 0%.
 func (h *ResourceUsage) Summary(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
@@ -602,7 +586,7 @@ func (h *ResourceUsage) Summary(w http.ResponseWriter, r *http.Request) {
 			mem += parseMemoryToBytes(c.Memory)
 			cpu += parseCPUToMillis(c.CPU)
 		}
-		if systemNamespaces[item.Namespace] {
+		if platform.IsSystemNamespace(item.Namespace) {
 			resp.System.MemoryBytes += mem
 			resp.System.CPUMillis += cpu
 			resp.System.PodCount++

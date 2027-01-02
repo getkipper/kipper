@@ -49,22 +49,20 @@ var errProjectReplaced = goerrors.New("the project was replaced while this pass 
 // past the CRD's CEL rule (which is a transition rule and so skips create).
 const conditionEnvLimitExceeded = "EnvironmentLimitExceeded"
 
-// conditionNamespaceConflict flags a project whose namespace is already claimed
-// by a different project. Namespace names are not unique across projects —
-// project "shop" environment "prod" and project "shop-prod" environment
-// "default" both resolve to "shop-prod" — and adopting one another project owns
-// puts this project's member RoleBindings in their namespace and relabels it,
-// so each reconcile hands the other's members access. The namespace is left
-// alone and the conflict is reported instead.
+// conditionNamespaceConflict flags namespaces the reconciler leaves untouched.
+// For example, shop's prod environment and shop-prod's default environment
+// both use shop-prod. Relabeling it and installing both projects' RoleBindings
+// could give both sets of members access to the same workloads.
 const conditionNamespaceConflict = "NamespaceConflict"
 
-// The two reasons a namespace is refused need different repairs, so they are
-// different reasons. Another project holding it is fixed by renaming one of
-// them; nothing holding it is fixed by a person deciding whose it is. Sharing
-// one reason sent an operator looking for a project that was not there.
+// Distinct reasons help operators choose a different name for a collision
+// or reservation and investigate ownership for an unlabeled namespace.
+// A shared reason sent operators looking for a competing project even when
+// none existed.
 const (
 	reasonNamespaceOwnedByAnotherProject = "NamespaceOwnedByAnotherProject"
 	reasonNamespaceNotLabelled           = "NamespaceNotLabelled"
+	reasonNamespaceReserved              = "NamespaceReserved"
 )
 
 // ProjectReconciler reconciles a Project CR.
@@ -767,11 +765,11 @@ func (r *ProjectReconciler) reconcileNamespace(ctx context.Context, project *kip
 	var existing corev1.Namespace
 	err := r.APIReader.Get(ctx, types.NamespacedName{Name: ns}, &existing)
 	if errors.IsNotFound(err) {
-		// Checked before creating, not only before adopting. Two projects that
-		// resolve to one name and find it absent would otherwise both create
-		// it, and whichever lost the race would carry on as though it had not:
-		// ownership decided by scheduling, which is the thing the collision
-		// refusal exists to prevent.
+		// Reserve system names even before installation. Check competing
+		// projects before creation too, so scheduling cannot decide ownership.
+		if platform.IsSystemNamespace(ns) {
+			return "", &namespaceConflictError{namespace: ns, claimant: project.Name, system: true}
+		}
 		if err := r.claimable(ctx, project, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
 			return "", err
 		}
@@ -784,30 +782,24 @@ func (r *ProjectReconciler) reconcileNamespace(ctx context.Context, project *kip
 		return "", err
 	}
 
-	// Whose namespace this is, decided from what projects recorded taking
-	// rather than from the label on the object.
-	//
-	// The rule is one sentence: a project adopts a namespace no project claims,
-	// whatever created it and whenever it appears, and never takes one another
-	// project claims. Not "only what this reconcile created", which locks a
-	// project out of namespaces a restore or `kip` made; not "seeded once while
-	// the project has no claims", which refuses an environment added later. Both
-	// were tried and both were wrong.
+	// Check competing claims independently of the label. A restore, kip,
+	// or a later environment addition can supply a namespace this project
+	// has yet to claim, even after it has claimed other namespaces.
 	if err := r.claimable(ctx, project, &existing); err != nil {
 		return "", err
 	}
 
-	// A namespace is this project's to reconcile when this reconcile created it
-	// or it is already labelled for this project. Anything else is somebody
-	// else's, and adopting it relabels it, then hands this project's members
-	// RoleBindings over whatever is already running there.
-	//
-	// An absent label is not permission. It means Kipper did not create this
-	// namespace, so its contents belong to whoever did — a namespace made with
-	// kubectl that happens to match a new project's name would otherwise have
-	// its workloads and secrets exposed to that project's members.
+	// Require the project label even when no other project claims the name.
+	// Relabeling a namespace created with kubectl could give project members
+	// access to unrelated workloads and secrets through RoleBindings.
 	if owner := existing.Labels[kipperlabels.Project]; owner != project.Name {
 		return "", &namespaceConflictError{namespace: ns, owner: owner, claimant: project.Name}
+	}
+
+	// A stale label can survive a change of ownership. Only a claim for
+	// this UID lets a project keep a reserved namespace.
+	if platform.IsSystemNamespace(ns) && !nsowner.Claimed(project.Status.NamespaceClaims, ns, existing.UID) {
+		return "", &namespaceConflictError{namespace: ns, claimant: project.Name, system: true}
 	}
 
 	// Update labels and annotations
@@ -996,43 +988,39 @@ func (r *ProjectReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return b.Complete(r)
 }
 
-// namespaceConflictError says a namespace is already claimed by another project.
-// It is a distinct type so the reconcile can report it as a condition an
-// operator can act on rather than as an ordinary retryable failure: retrying
-// changes nothing, because the resolved name will collide until one of the two
-// projects is renamed.
+// namespaceConflictError identifies conflicts that need operator action.
+// The reconciler reports them as a condition because retries alone cannot
+// resolve a name collision, establish ownership, or lift a reservation.
 type namespaceConflictError struct {
 	namespace string
 	owner     string
 	claimant  string
+	system    bool
 }
 
 func (e *namespaceConflictError) Error() string {
+	if e.system {
+		return fmt.Sprintf("Kipper reserves namespace %q for its own components, so project %q "+
+			"cannot use it. Choose a different project or environment name", e.namespace, e.claimant)
+	}
 	if e.owner == "" {
-		return fmt.Sprintf("namespace %q already exists and was not created by Kipper, so project %q "+
-			"will not take it over; whatever is running there would become visible to this project's "+
-			"members. Rename the project, or remove the namespace if it is genuinely unused",
+		return fmt.Sprintf("namespace %q has no project label, which can mean it was not created by Kipper. Project %q "+
+			"cannot adopt it because that would expose its workloads to the project's "+
+			"members. Choose a different project name or remove the namespace if it is unused",
 			e.namespace, e.claimant)
 	}
-	return fmt.Sprintf("namespace %q already belongs to project %q, so project %q cannot use it; "+
-		"the two projects resolve to the same namespace name and one of them has to be renamed",
+	return fmt.Sprintf("namespace %q already belongs to project %q, so project %q cannot use it. "+
+		"Check the namespace label, claims, and project names. Choose a different name for one project",
 		e.namespace, e.owner, e.claimant)
 }
 
-// RefusedNamespaces reads the namespaces back out of a NamespaceConflict
-// message.
+// RefusedNamespaces returns refused namespace names in message order.
+// It parses the quoted namespace and the list after "same position: " because
+// a quoted project name can also name its default namespace. Searching all
+// the prose could falsely report that namespace as refused.
 //
-// It sits next to the code that writes that message because the format is what
-// defines it: the names come out of the quoted slots rather than out of the
-// prose. A message names the project that wanted the namespace as well as the
-// namespace itself, and a project's default environment resolves to a namespace
-// carrying the project's own name, so anything matching against the whole
-// message answers about the claimant and reports a refusal of something that
-// was never refused.
-//
-// A message written by an older build quotes nothing, so nothing is read out of
-// it and the caller waits for its claim instead of being told the reason early.
-// That is the slower answer rather than the wrong one.
+// Older messages without quoted names or a list yield nil, so callers wait
+// for a claim instead of reporting a potentially incorrect refusal early.
 func RefusedNamespaces(message string) []string {
 	var out []string
 	if _, rest, ok := strings.Cut(message, `namespace "`); ok {
@@ -1048,23 +1036,21 @@ func RefusedNamespaces(message string) []string {
 	return out
 }
 
-// setNamespaceConflictCondition records a collision, or clears it once the
-// projects no longer overlap.
-// setNamespaceConflictCondition reports every namespace this pass could not
-// take. Reporting only the last one turns fixing a project with two colliding
-// environments into a game of whack-a-mole: rename one, wait a reconcile, learn
-// about the next.
+// setNamespaceConflictCondition lists all conflicts so operators can fix
+// them in one pass. It clears the condition when no conflicts remain.
 func (r *ProjectReconciler) setNamespaceConflictCondition(project *kipperv1.Project, conflicts []*namespaceConflictError) {
 	if len(conflicts) == 0 {
 		apimeta.RemoveStatusCondition(&project.Status.Conditions, conditionNamespaceConflict)
 		return
 	}
 	message := conflicts[0].Error()
-	// The reason describes the first conflict, which is the one the message
-	// leads with. A pass that hits both kinds reports the first and names the
-	// rest, and the operator sees the second kind once the first is dealt with.
+	// Match the reason to the first conflict detailed in the message.
+	// Once it clears, the next conflict determines the reason.
 	reason := reasonNamespaceOwnedByAnotherProject
-	if conflicts[0].owner == "" {
+	switch {
+	case conflicts[0].system:
+		reason = reasonNamespaceReserved
+	case conflicts[0].owner == "":
 		reason = reasonNamespaceNotLabelled
 	}
 	if len(conflicts) > 1 {
@@ -1121,9 +1107,8 @@ func (r *ProjectReconciler) claimable(ctx context.Context, project *kipperv1.Pro
 		return &namespaceConflictError{namespace: ns.Name, owner: rivalClaim, claimant: project.Name}
 	}
 
-	// Nobody holds it. If this project already does, it is ours and the
-	// derivation below does not matter: a collision resolved once stays
-	// resolved rather than reopening every reconcile.
+	// An existing UID claim settles ownership even if another project
+	// now resolves to the same name.
 	for _, claim := range project.Status.NamespaceClaims {
 		if claim.Name == ns.Name && claim.UID == ns.UID {
 			return nil
@@ -1131,10 +1116,9 @@ func (r *ProjectReconciler) claimable(ctx context.Context, project *kipperv1.Pro
 	}
 
 	if rivalDerives != "" {
-		// Adopt a settled collision using both the namespace's project label and
-		// the project's ownership record. EverHeld permits adoption of a recreated
-		// namespace through the legacy name record; a new namespace has no UID and
-		// must pass the competing-project check.
+		// A matching label and legacy name record can establish ownership
+		// after a non-system namespace is recreated. A new namespace has
+		// no UID yet, so competing declarations still block creation.
 		settled := ns.UID != "" &&
 			ns.Labels[kipperlabels.Project] == project.Name &&
 			nsowner.EverHeld(project.Status, ns.Name, ns.UID)

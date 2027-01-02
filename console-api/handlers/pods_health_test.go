@@ -11,6 +11,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/getkipper/kipper/console-api/middleware"
 )
 
 // healthRouter wires the real route so the test drives what production serves,
@@ -23,6 +25,11 @@ func healthRouter(p *Pods) *chi.Mux {
 
 func getHealth(t *testing.T, objects ...*corev1.Pod) workloadHealth {
 	t.Helper()
+	return getHealthAs(t, middleware.ProjectAccess{Role: middleware.ProjectRoleViewer}, objects...)
+}
+
+func getHealthAs(t *testing.T, access middleware.ProjectAccess, objects ...*corev1.Pod) workloadHealth {
+	t.Helper()
 	client := fake.NewSimpleClientset()
 	for _, pod := range objects {
 		if _, err := client.CoreV1().Pods(pod.Namespace).Create(t.Context(), pod, metav1.CreateOptions{}); err != nil {
@@ -31,6 +38,7 @@ func getHealth(t *testing.T, objects ...*corev1.Pod) workloadHealth {
 	}
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/shop-test/apps/checkout/health", nil)
+	req = req.WithContext(middleware.WithProjectAccess(req.Context(), access))
 	healthRouter(&Pods{Client: client}).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
@@ -273,5 +281,23 @@ func TestHealthSaysWhyAPodCannotBePlaced(t *testing.T) {
 	}
 	if messages["checkout-vwx"] != "" {
 		t.Errorf("a placed pod has nothing to explain, got %q", messages["checkout-vwx"])
+	}
+}
+
+func TestHealthCarriesLogsOnlyForACallerWhoMayReadThem(t *testing.T) {
+	pod := appPod("checkout-abc", corev1.PodRunning)
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "checkout", RestartCount: 1, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	}}
+	admin := middleware.ProjectAccess{Role: middleware.ProjectRoleOwner, IsAdmin: true}
+	for _, system := range []bool{false, true} {
+		admin.System = system
+		container := getHealthAs(t, admin, pod).Pods[0].Containers[0]
+		if container.Restarts != 1 {
+			t.Errorf("system=%v: the state is missing: %+v", system, container)
+		}
+		if hasLog := container.Log != ""; hasLog == system {
+			t.Errorf("system=%v: log = %q", system, container.Log)
+		}
 	}
 }

@@ -31,9 +31,10 @@ func ProjectResolverWired() bool { return projectResolver != nil }
 // package that needs the value rather than the answer.
 func ProjectResolver() *middleware.ProjectAccessResolver { return projectResolver }
 
-// enforceCapability reports whether the caller holds the capability on the
-// project that owns the namespace. It writes a 401/403 and returns false when
-// access is denied. Cluster admins pass for any namespace.
+// enforceCapability checks the requested namespace capability when a resolver
+// is configured. It returns false after writing 401 for missing credentials
+// or 403 for denied access. Even admins are limited to workloads.read in
+// system namespaces that no project owns.
 func enforceCapability(w http.ResponseWriter, r *http.Request, namespace string, required capability.Name) bool {
 	if projectResolver == nil {
 		return true

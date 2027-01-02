@@ -56,8 +56,6 @@ func TestANamespaceAnotherProjectOwnsIsNotAdopted(t *testing.T) {
 		"the label was overwritten, so the other project's namespace now answers to this one")
 }
 
-// A project reconciling its own namespace again is the ordinary case and must
-// keep working, including when the namespace carries no project label yet.
 func TestAProjectStillReconcilesItsOwnNamespace(t *testing.T) {
 	scheme := testScheme()
 	project := &kipperv1.Project{
@@ -82,16 +80,14 @@ func TestAProjectStillReconcilesItsOwnNamespace(t *testing.T) {
 	assert.Equal(t, "shop", after.Labels[kipperlabels.Project])
 }
 
-// A namespace Kipper did not create is not free for the taking. An absent
-// ownership label means somebody else made it, and adopting it would hand this
-// project's members RoleBindings over whatever is already running there.
 func TestAnUnlabelledNamespaceIsNotAdopted(t *testing.T) {
 	scheme := testScheme()
 	project := &kipperv1.Project{
 		ObjectMeta: metav1.ObjectMeta{Name: "shop"},
 		Spec:       kipperv1.ProjectSpec{Environments: []kipperv1.ProjectEnvironment{{Name: "default"}}},
 	}
-	// Made with kubectl, and it happens to match a new project's name.
+	// A namespace created with kubectl can match a new project's name.
+	// Adopting it would grant members access through project RoleBindings.
 	foreign := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shop"}}
 
 	client := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(foreign, project).Build()
@@ -300,5 +296,46 @@ func TestPruningKeepsTheDefaultNamespaceWhicheverWayItIsSpelled(t *testing.T) {
 			err := r.Get(context.Background(), types.NamespacedName{Name: "shop-old"}, &ns)
 			assert.True(t, errors.IsNotFound(err), "an environment no longer declared is still pruned")
 		})
+	}
+}
+
+func TestAProjectIsNotGivenASystemNamespaceThatIsStillFree(t *testing.T) {
+	project := &kipperv1.Project{
+		ObjectMeta: metav1.ObjectMeta{Name: "kipper"},
+		Spec:       kipperv1.ProjectSpec{Environments: []kipperv1.ProjectEnvironment{{Name: "ai"}}},
+	}
+	c := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(project).Build()
+	r := &ProjectReconciler{Client: c, APIReader: c}
+
+	_, err := r.reconcileNamespace(context.Background(), project, "kipper-ai", "ai", []string{"ai"}, 0)
+	var conflict *namespaceConflictError
+	require.ErrorAs(t, err, &conflict)
+	assert.Equal(t, []string{"kipper-ai"}, RefusedNamespaces(err.Error()))
+	assert.Contains(t, err.Error(), "its own components")
+	r.setNamespaceConflictCondition(project, []*namespaceConflictError{conflict})
+	assert.Equal(t, reasonNamespaceReserved, project.Status.Conditions[0].Reason)
+	assert.True(t, errors.IsNotFound(c.Get(context.Background(), types.NamespacedName{Name: "kipper-ai"}, &corev1.Namespace{})))
+}
+
+func TestAProjectDoesNotClaimASystemNamespaceOverALeftoverLabel(t *testing.T) {
+	existing := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
+		Name: "monitoring", UID: "current", Labels: map[string]string{kipperlabels.Project: "monitoring"}}}
+	for _, held := range []bool{false, true} {
+		project := &kipperv1.Project{
+			ObjectMeta: metav1.ObjectMeta{Name: "monitoring"},
+			Spec:       kipperv1.ProjectSpec{Environments: []kipperv1.ProjectEnvironment{{Name: "default"}}},
+		}
+		if held {
+			project.Status.NamespaceClaims = []kipperv1.NamespaceClaim{{Name: "monitoring", UID: "current"}}
+		}
+		c := crfake.NewClientBuilder().WithScheme(testScheme()).WithObjects(existing.DeepCopy(), project).Build()
+		r := &ProjectReconciler{Client: c, APIReader: c}
+		_, err := r.reconcileNamespace(context.Background(), project, "monitoring", "default", []string{"default"}, 0)
+		if held {
+			assert.NoError(t, err, "a project keeps the namespace it claimed")
+			continue
+		}
+		var conflict *namespaceConflictError
+		assert.ErrorAs(t, err, &conflict)
 	}
 }
