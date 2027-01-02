@@ -18,10 +18,8 @@ import (
 	kipperv1 "github.com/getkipper/kipper/console-api/api/v1alpha1"
 )
 
-// nodeWithIP builds a node as the clusters actually report one: an IPv4 pod CIDR
-// plus whatever address the test cares about. The pod CIDR is what decides
-// whether public egress can be expressed at all, so leaving it off would test a
-// cluster that does not exist.
+// nodeWithIP gives the node an IPv4 pod CIDR so tests can vary the node
+// address without disabling public egress.
 func nodeWithIP(name, ipType, ip string) *corev1.Node {
 	n := nodeWithPodCIDRs(name, "10.42.0.0/24")
 	n.Status.Addresses = []corev1.NodeAddress{{Type: corev1.NodeAddressType(ipType), Address: ip}}
@@ -39,18 +37,16 @@ func TestReconcileEgressPolicy_DenyEgressWithMetadataAndNodeBlocked(t *testing.T
 	scheme := testScheme()
 	node := nodeWithIP("worker-1", "ExternalIP", "203.0.113.9")
 	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
-	r := &ProjectReconciler{Client: c, Scheme: scheme, APIReader: c}
 
-	require.NoError(t, r.reconcileEgressPolicy(context.Background(), "project-test"))
+	require.NoError(t, reconcileEgressPolicy(context.Background(), c, "project-test"))
 
 	var np networkingv1.NetworkPolicy
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: workloadEgressPolicyName, Namespace: "project-test"}, &np))
 
-	// Egress-only: ingress must stay open for Traefik/KEDA/Prometheus.
+	// Traefik, KEDA, and Prometheus need inbound access to workloads.
 	require.Equal(t, []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}, np.Spec.PolicyTypes)
 	assert.Empty(t, np.Spec.PodSelector.MatchLabels, "the policy must select every pod")
 
-	// Find the public-egress rule and check its except list.
 	var excepts []string
 	sameNamespaceAllowed := false
 	for _, rule := range np.Spec.Egress {
@@ -78,8 +74,7 @@ func TestEgressExceptCIDRs_NodeIPsAndIPv6(t *testing.T) {
 			nodeWithIP("n1", "InternalIP", "10.1.2.3"),
 			nodeWithIP("n2", "ExternalIP", "203.0.113.10"),
 		).Build()
-		r := &ProjectReconciler{Client: c, Scheme: scheme, APIReader: c}
-		excepts, publicEgressOK, err := r.egressExceptCIDRs(context.Background())
+		excepts, publicEgressOK, err := egressExceptCIDRs(context.Background(), c)
 		require.NoError(t, err)
 		assert.True(t, publicEgressOK)
 		assert.Contains(t, excepts, "10.1.2.3/32")
@@ -87,9 +82,8 @@ func TestEgressExceptCIDRs_NodeIPsAndIPv6(t *testing.T) {
 		assert.Contains(t, excepts, "169.254.0.0/16")
 	})
 
-	// Every node on ordinary hosting has a public IPv6 address while its pods are
-	// IPv4-only. Reading that as dual-stack dropped the public-egress rule and cut
-	// every tenant workload off from the internet.
+	// Treating a node's public IPv6 address as evidence of dual-stack pods
+	// previously cut off internet access for all tenant workloads.
 	t.Run("a node with an IPv6 address but IPv4-only pods keeps public egress", func(t *testing.T) {
 		node := nodeWithPodCIDRs("n1", "10.42.0.0/24")
 		node.Status.Addresses = []corev1.NodeAddress{
@@ -97,8 +91,7 @@ func TestEgressExceptCIDRs_NodeIPsAndIPv6(t *testing.T) {
 			{Type: corev1.NodeInternalIP, Address: "2001:db8::1"},
 		}
 		c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
-		r := &ProjectReconciler{Client: c, Scheme: scheme, APIReader: c}
-		excepts, publicEgressOK, err := r.egressExceptCIDRs(context.Background())
+		excepts, publicEgressOK, err := egressExceptCIDRs(context.Background(), c)
 		require.NoError(t, err)
 		assert.True(t, publicEgressOK, "an IPv4-only pod network can express public egress")
 		assert.Contains(t, excepts, "203.0.113.10/32")
@@ -107,31 +100,26 @@ func TestEgressExceptCIDRs_NodeIPsAndIPv6(t *testing.T) {
 		}
 	})
 
-	// A dual-stack POD network is the real unsupported case: the pods hold IPv6
-	// addresses the single IPv4 ipBlock cannot describe.
+	// The single IPv4 ipBlock cannot cover IPv6 pod addresses.
 	t.Run("a dual-stack pod network cannot express public egress", func(t *testing.T) {
 		c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(
 			nodeWithPodCIDRs("n1", "10.42.0.0/24", "2001:db8:42::/64"),
 		).Build()
-		r := &ProjectReconciler{Client: c, Scheme: scheme, APIReader: c}
-		_, publicEgressOK, err := r.egressExceptCIDRs(context.Background())
+		_, publicEgressOK, err := egressExceptCIDRs(context.Background(), c)
 		require.Error(t, err, "an unusable pod network must be reported so the reconcile retries")
 		assert.False(t, publicEgressOK)
 	})
 }
 
 func TestReconcileEgressPolicy_DualStackDeniesAllExternalEgress(t *testing.T) {
-	// A dual-stack POD network is unsupported, so the policy must still install
-	// and deny ALL external egress (no public ipBlock rule) rather than leave the
-	// namespace unrestricted — fail-closed, not fail-open. The error is surfaced
-	// after the baseline is in place so the reconcile retries.
+	// Even when dual-stack pods force a retry, the namespace needs a policy
+	// that denies external egress until the controller can allow it safely.
 	scheme := testScheme()
 	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(
 		nodeWithPodCIDRs("n1", "10.42.0.0/24", "2001:db8:42::/64"),
 	).Build()
-	r := &ProjectReconciler{Client: c, Scheme: scheme, APIReader: c}
 
-	require.Error(t, r.reconcileEgressPolicy(context.Background(), "project-test"),
+	require.Error(t, reconcileEgressPolicy(context.Background(), c, "project-test"),
 		"an unusable pod network must be reported so the reconcile retries")
 
 	var np networkingv1.NetworkPolicy
@@ -145,18 +133,15 @@ func TestReconcileEgressPolicy_DualStackDeniesAllExternalEgress(t *testing.T) {
 }
 
 func TestReconcileEgressPolicy_UpdatesExistingOnNodeChange(t *testing.T) {
-	// Drift repair: when a node is added, re-reconciling must update the
-	// existing policy's except-list to include the new node IP.
+	// An existing policy would otherwise allow traffic to a new node's public IP.
 	scheme := testScheme()
 	c := crfake.NewClientBuilder().WithScheme(scheme).WithObjects(
 		nodeWithIP("n1", "InternalIP", "10.0.0.1"),
 	).Build()
-	r := &ProjectReconciler{Client: c, Scheme: scheme, APIReader: c}
-	require.NoError(t, r.reconcileEgressPolicy(context.Background(), "project-test"))
+	require.NoError(t, reconcileEgressPolicy(context.Background(), c, "project-test"))
 
-	// A new node appears; re-reconcile.
 	require.NoError(t, c.Create(context.Background(), nodeWithIP("n2", "ExternalIP", "203.0.113.50")))
-	require.NoError(t, r.reconcileEgressPolicy(context.Background(), "project-test"))
+	require.NoError(t, reconcileEgressPolicy(context.Background(), c, "project-test"))
 
 	var np networkingv1.NetworkPolicy
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: workloadEgressPolicyName, Namespace: "project-test"}, &np))
@@ -172,12 +157,8 @@ func TestReconcileEgressPolicy_UpdatesExistingOnNodeChange(t *testing.T) {
 }
 
 func TestProjectReconcile_IsolatesEveryNamespaceEvenOnIPv6Cluster(t *testing.T) {
-	// F1 invariant: a full Project reconcile on a cluster whose pod network is
-	// dual-stack (unsupported) must still leave every created namespace with an
-	// egress policy — never a usable namespace with unrestricted egress. The node
-	// carries a dual-stack POD CIDR, which is the unsupported condition; a node
-	// with merely an IPv6 address is the ordinary supported case and is covered
-	// in TestEgressExceptCIDRs_NodeIPsAndIPv6.
+	// Dual-stack pod CIDRs trigger a retry. A node's own IPv6 address alone
+	// is safe, as TestEgressExceptCIDRs_NodeIPsAndIPv6 verifies.
 	scheme := testScheme()
 	project := &kipperv1.Project{
 		ObjectMeta: metav1.ObjectMeta{Name: "demo", Finalizers: []string{projectFinalizer}},
@@ -190,8 +171,8 @@ func TestProjectReconcile_IsolatesEveryNamespaceEvenOnIPv6Cluster(t *testing.T) 
 		Build()
 	r := &ProjectReconciler{Client: c, Scheme: scheme, APIReader: c}
 
-	// The reconcile surfaces the unusable pod network, and the namespace it had
-	// reached is isolated before that error returns.
+	// Reconciliation stops at the first environment, so its namespace
+	// needs an egress policy before the controller returns the error.
 	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "demo"}})
 	require.Error(t, err, "an unusable pod network must be reported so the reconcile retries")
 
@@ -204,9 +185,8 @@ func TestProjectReconcile_IsolatesEveryNamespaceEvenOnIPv6Cluster(t *testing.T) 
 }
 
 func TestReconcileEgressPolicy_NodeListFailureStillInstallsFailClosedBaseline(t *testing.T) {
-	// If the node set can't be read, the namespace must NOT be left without a
-	// policy: the deny baseline (DNS + same-namespace, no public egress) is
-	// installed and the error is surfaced so the reconcile retries.
+	// Without node IPs to exclude, only DNS and traffic within the namespace
+	// are safe to allow while the controller retries.
 	scheme := testScheme()
 	c := crfake.NewClientBuilder().WithScheme(scheme).
 		WithInterceptorFuncs(interceptor.Funcs{
@@ -217,9 +197,8 @@ func TestReconcileEgressPolicy_NodeListFailureStillInstallsFailClosedBaseline(t 
 				return cl.List(ctx, list, opts...)
 			},
 		}).Build()
-	r := &ProjectReconciler{Client: c, Scheme: scheme, APIReader: c}
 
-	err := r.reconcileEgressPolicy(context.Background(), "project-test")
+	err := reconcileEgressPolicy(context.Background(), c, "project-test")
 	require.Error(t, err, "the node-list failure must surface so the reconcile retries")
 
 	var np networkingv1.NetworkPolicy
