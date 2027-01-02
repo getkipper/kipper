@@ -453,25 +453,32 @@ Existing app and service routes that conflict with each other remain published a
 
 ### Network isolation between namespaces
 
-Kipper installs a NetworkPolicy called `kipper-workload-egress` in every project namespace, before
-the namespace is usable. It denies egress by default and then permits three things: DNS, pods in the
-same namespace, and the public internet with the cluster's own internal and node ranges excluded.
+Kipper installs the `kipper-workload-egress` NetworkPolicy in each project namespace before the
+project can use it. Kipper also installs it in the `default` namespace, where apps run when you
+deploy them without a project.
 
-The practical effect is that a pod in `blog-test` cannot open a connection to a service in
-`blog-prod`, or in any other project's namespace, even knowing its DNS name. Test reaching a prod
-database is the case this closes, and it does not need separate clusters.
+The policy denies outgoing traffic by default. It allows cluster DNS queries, connections to pods
+in the same namespace, and public internet access on any port. The internet access rule excludes
+internal address ranges and node IPs.
 
-Two limits worth knowing:
+For example, even if a pod in `blog-test` knows the DNS name of a service in `blog-prod` or
+another project's namespace, the policy blocks the connection. This keeps test workloads from
+reaching production databases without requiring separate clusters.
 
-- **Ingress is deliberately unrestricted.** Traefik has to reach your pods to serve them, and KEDA
-  and the metrics stack have to scrape them. The boundary is on what a workload can call out to,
-  not on what can call in.
-- **The public-egress rule depends on the cluster knowing its own address ranges.** When those
-  cannot be read, the namespace still gets the deny baseline of DNS and same-namespace traffic, and
-  public egress is left out rather than opened.
+- **The policy leaves incoming traffic unrestricted.** Traefik needs to reach your pods to serve
+  requests, and KEDA and the metrics stack need to scrape them.
+- **Public internet access requires an IPv4-only pod network.** If Kipper cannot list the nodes
+  or verify that every node reports only IPv4 pod address ranges, the policy allows only cluster
+  DNS and traffic within the namespace.
 
-Cross-namespace access that you *want* is arranged explicitly with [app links](/en/routing#linking-apps),
-which open a path between two named workloads rather than between whole namespaces.
+The policy in `default` also applies to pods you created there with `kubectl`. If one of these pods
+needs access to the Kubernetes API or to resources in another namespace, add a NetworkPolicy that
+allows that traffic.
+
+Use [app links](/en/routing#linking-apps) to allow connections between two named workloads across
+namespaces without opening access to the entire namespace. For a cross-namespace link, both namespaces must
+belong to projects. Apps deployed without a project in `default` can therefore link only to other
+apps in `default`.
 
 ::: tip Per-project resource quotas
 On shared clusters, assign each project a tier: every environment namespace then carries a ResourceQuota capping total CPU and memory, so one busy project can never crowd out the others. Projects without a tier run uncapped, which is fine for a single-team cluster. See [Project quotas](/en/resource-management#project-quotas) for tiers, per-environment overrides, and what happens when a namespace hits its ceiling.

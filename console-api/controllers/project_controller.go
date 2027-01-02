@@ -226,9 +226,9 @@ func (r *ProjectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, fmt.Errorf("reconciling namespace %s: %w", pl.ns, err)
 		}
 
-		// Isolate the namespace before it is handed to members or workloads, so
-		// it is never usable without its egress policy in place.
-		if err := r.reconcileEgressPolicy(ctx, pl.ns); err != nil {
+		// Install the policy before publishing the claim or granting members
+		// access so workloads start with egress restrictions in place.
+		if err := reconcileEgressPolicy(ctx, r.Client, pl.ns); err != nil {
 			return ctrl.Result{}, fmt.Errorf("reconciling egress policy in %s: %w", pl.ns, err)
 		}
 
