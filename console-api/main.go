@@ -1191,6 +1191,7 @@ func startControllerManager(ctx context.Context, cfg *rest.Config, direct crclie
 		{"Volume", (&controllers.VolumeReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Recorder: mgr.GetEventRecorderFor("volume-controller")}).SetupWithManager},    //nolint:staticcheck // VolumeReconciler consumes record.EventRecorder. Migration to GetEventRecorder/events.EventRecorder is a separate change.
 		{"Project", (&controllers.ProjectReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), APIReader: mgr.GetAPIReader(), Recorder: mgr.GetEventRecorderFor("project-controller")}).SetupWithManager}, //nolint:staticcheck // ProjectReconciler consumes record.EventRecorder; migration to GetEventRecorder/events.EventRecorder is a separate change
 		{"DefaultNamespace", (&controllers.DefaultNamespaceReconciler{Client: mgr.GetClient()}).SetupWithManager},
+		{"GrafanaEgress", (&controllers.GrafanaEgressReconciler{Client: mgr.GetClient()}).SetupWithManager},
 		{"Build", (&controllers.BuildReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), APIReader: mgr.GetAPIReader()}).SetupWithManager},
 		{"PlatformConfig", (&controllers.PlatformConfigReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager},
 		{"PodOOM", (&controllers.PodOOMReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager},

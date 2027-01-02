@@ -33,10 +33,16 @@ func egressExceptCIDRs(ctx context.Context, reader client.Reader) (excepts []str
 	if err := reader.List(ctx, &nodes); err != nil {
 		return nil, false, fmt.Errorf("listing nodes for egress policy: %w", err)
 	}
-	inputs := make([]podnet.Node, 0, len(nodes.Items))
-	for i := range nodes.Items {
-		n := podnet.Node{Name: nodes.Items[i].Name, PodCIDRs: nodes.Items[i].Spec.PodCIDRs}
-		for _, addr := range nodes.Items[i].Status.Addresses {
+	return nodeEgressExcepts(nodes.Items)
+}
+
+// nodeEgressExcepts returns sorted IPv4 exclusions from a single node list.
+// On error, callers must omit the public egress rule.
+func nodeEgressExcepts(nodes []corev1.Node) (excepts []string, publicEgressOK bool, err error) {
+	inputs := make([]podnet.Node, 0, len(nodes))
+	for i := range nodes {
+		n := podnet.Node{Name: nodes[i].Name, PodCIDRs: nodes[i].Spec.PodCIDRs}
+		for _, addr := range nodes[i].Status.Addresses {
 			if addr.Type == corev1.NodeInternalIP || addr.Type == corev1.NodeExternalIP {
 				n.Addresses = append(n.Addresses, addr.Address)
 			}
@@ -60,37 +66,15 @@ func egressExceptCIDRs(ctx context.Context, reader client.Reader) (excepts []str
 func reconcileEgressPolicy(ctx context.Context, c client.Client, ns string) error {
 	excepts, publicEgressOK, listErr := egressExceptCIDRs(ctx, c)
 
-	udp := corev1.ProtocolUDP
-	tcp := corev1.ProtocolTCP
-	port53 := intstr.FromInt32(53)
-
 	egress := []networkingv1.NetworkPolicyEgressRule{
-		// Match CoreDNS pods directly because the DNS service IP can fall
-		// within an excluded private range.
-		{
-			To: []networkingv1.NetworkPolicyPeer{{
-				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"}},
-				PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
-			}},
-			Ports: []networkingv1.NetworkPolicyPort{
-				{Protocol: &udp, Port: &port53},
-				{Protocol: &tcp, Port: &port53},
-			},
-		},
+		dnsEgressRule(),
 		// A pod selector alone lets apps reach bound services in this namespace.
 		{
 			To: []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}},
 		},
 	}
 	if listErr == nil && publicEgressOK {
-		// Allow external services on any port while excluding internal ranges,
-		// cloud metadata, and node IPv4 addresses. A public API server load balancer
-		// IP is excluded only if a node lists it as an InternalIP or ExternalIP.
-		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
-			To: []networkingv1.NetworkPolicyPeer{{
-				IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: excepts},
-			}},
-		})
+		egress = append(egress, publicEgressRule(excepts))
 	}
 
 	desired := &networkingv1.NetworkPolicy{
@@ -123,6 +107,36 @@ func reconcileEgressPolicy(ctx context.Context, c client.Client, ns string) erro
 		}
 	}
 	return listErr
+}
+
+// dnsEgressRule allows DNS queries to CoreDNS. It matches the pods because the
+// DNS service IP can fall within an excluded private range.
+func dnsEgressRule() networkingv1.NetworkPolicyEgressRule {
+	udp := corev1.ProtocolUDP
+	tcp := corev1.ProtocolTCP
+	port53 := intstr.FromInt32(53)
+	return networkingv1.NetworkPolicyEgressRule{
+		To: []networkingv1.NetworkPolicyPeer{{
+			NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"}},
+			PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
+		}},
+		Ports: []networkingv1.NetworkPolicyPort{
+			{Protocol: &udp, Port: &port53},
+			{Protocol: &tcp, Port: &port53},
+		},
+	}
+}
+
+// publicEgressRule allows IPv4 traffic on any port outside the supplied CIDRs.
+// Callers exclude internal ranges, cloud metadata, pod networks, and node IPs.
+// A public API load balancer outside those ranges remains reachable unless
+// a node reports its address as an InternalIP or ExternalIP.
+func publicEgressRule(excepts []string) networkingv1.NetworkPolicyEgressRule {
+	return networkingv1.NetworkPolicyEgressRule{
+		To: []networkingv1.NetworkPolicyPeer{{
+			IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: excepts},
+		}},
+	}
 }
 
 // enqueueProjectsForNode queues all projects to refresh their node IP exclusions.
