@@ -258,12 +258,13 @@ func reportsARoutableAddress(out string) bool {
 	return false
 }
 
-// buildEgressExcepts returns the CIDRs a build pod must not reach: the
-// standard internal ranges (RFC1918 covers the default 10.42/16 pod and
-// 10.43/16 service CIDRs, link-local blocks cloud IMDS, CGNAT) plus every
-// IPv4 node address as a /32. It reads the nodes once, so the pod CIDRs the
-// decision rests on and the addresses that end up in the policy describe the
-// same set of nodes.
+// buildEgressExcepts returns the CIDRs excluded from public build traffic.
+// RFC 1918 ranges cover the default pod and service networks (10.42.0.0/16
+// and 10.43.0.0/16). The exclusions also cover link-local addresses, including
+// cloud instance metadata, and the shared address space used for CGNAT.
+// The policy also excludes every node's pod CIDRs and IPv4 addresses (/32s).
+// A single node list keeps these exclusions consistent with the check for
+// an IPv4-only pod network.
 func buildEgressExcepts(client CommandRunner) ([]string, error) {
 	out, err := client.Run("kubectl get nodes -o json")
 	if err != nil {
@@ -272,11 +273,10 @@ func buildEgressExcepts(client CommandRunner) ([]string, error) {
 	return egressExcepts(out)
 }
 
-// egressExcepts derives the except-list from a `kubectl get nodes -o json`
-// snapshot. The rule itself lives in controller/pkg/podnet, shared with the
-// tenant egress policy the console-api reconciler installs: both allow public
-// egress through one IPv4 ipBlock and both need the same answer about the pod
-// network, and asking it separately got it wrong in both places.
+// egressExcepts parses the JSON output of kubectl get nodes -o json.
+// Build and tenant policies share podnet's IPv4 check because using node
+// addresses to infer the pod address family caused both to reject valid
+// IPv4-only pod networks.
 func egressExcepts(nodesJSON string) ([]string, error) {
 	var nodes struct {
 		Items []struct {

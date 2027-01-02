@@ -1,6 +1,7 @@
 package podnet
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -135,5 +136,18 @@ func TestEgressExceptsDoesNotAliasTheInternalRanges(t *testing.T) {
 	}
 	if third[0] == "0.0.0.0/0" {
 		t.Error("mutating a returned slice reached the package's internal ranges")
+	}
+}
+
+func TestEgressExceptsExcludesPodRangesOutsideThePrivateRanges(t *testing.T) {
+	// A pod range outside the fixed exclusions would match the public rule.
+	got, err := EgressExcepts([]Node{
+		{Name: "a", PodCIDRs: []string{"198.18.0.0/24"}, Addresses: []string{"203.0.113.10"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(got, "198.18.0.0/24") {
+		t.Errorf("the public rule would allow access to pods on node a with exclusions %v", got)
 	}
 }
