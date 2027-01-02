@@ -8,9 +8,12 @@ import (
 	"testing"
 )
 
-// TestMain allows loopback webhook servers for behavioral tests. The
-// production guard is tested separately.
+var productionTransport http.RoundTripper
+
+// TestMain allows loopback webhook servers for behavioral tests and saves
+// the production transport for separate address checks.
 func TestMain(m *testing.M) {
+	productionTransport = Transport
 	Transport = http.DefaultTransport
 	os.Exit(m.Run())
 }
@@ -28,5 +31,21 @@ func TestGuardedTransportRefusesANonPublicTarget(t *testing.T) {
 	}
 	if _, err := guardedTransport().RoundTrip(req); err == nil {
 		t.Fatal("a post to a loopback address must be refused")
+	}
+}
+
+func TestPostRefusesANonPublicWebhook(t *testing.T) {
+	received := false
+	internal := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { received = true }))
+	defer internal.Close()
+	substitute := Transport
+	Transport = productionTransport
+	defer func() { Transport = substitute }()
+
+	if productionTransport.(*http.Transport).Proxy != nil {
+		t.Error("a proxy would connect on Kipper's behalf and skip the address check")
+	}
+	if err := Post(t.Context(), internal.URL, []byte(`{}`)); err == nil || received {
+		t.Errorf("Post reached a loopback address: error %v, received %v", err, received)
 	}
 }

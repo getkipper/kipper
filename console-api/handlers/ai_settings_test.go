@@ -323,3 +323,16 @@ func TestAISettingsUpdateRequiresTheSignInCode(t *testing.T) {
 		t.Fatalf("the code was not checked as expected: calls=%d code=%q", calls, gotCode)
 	}
 }
+
+func TestAISettingsUpdateTakesAShortKey(t *testing.T) {
+	for _, key := range []string{"123456789", "1234567890"} {
+		client := fake.NewClientset()
+		rec := httptest.NewRecorder()
+		body := fmt.Appendf(nil, `{"provider":"openai","api_key":%q}`, key)
+		(&AISettings{Client: client}).Update(rec, httptest.NewRequest(http.MethodPut, "/api/v1/settings/ai", bytes.NewReader(body)))
+		saved, err := client.CoreV1().Secrets(aiSecretNamespace).Get(context.Background(), aiSecretName, metav1.GetOptions{})
+		if err != nil || string(saved.Data["api_key"]) != key {
+			t.Errorf("a key of %d characters was not saved: status %d, %v", len(key), rec.Code, err)
+		}
+	}
+}

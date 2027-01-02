@@ -211,12 +211,14 @@ func TestFindRequest(t *testing.T) {
 	claims := map[string]interface{}{"userID": "u1", "email": "a@example.com"}
 	s := newStore(
 		dexObject("AuthRequest", "local1", map[string]interface{}{"loggedIn": true, "connectorID": "local", "claims": claims}),
+		dexObject("AuthRequest", "done1", map[string]interface{}{"loggedIn": true, "mfa_validated": true, "connectorID": "local", "claims": claims}),
 		dexObject("AuthRequest", "sso1", map[string]interface{}{"loggedIn": true, "connectorID": "github", "claims": claims}),
 		dexObject("AuthRequest", "early1", map[string]interface{}{"loggedIn": false, "connectorID": "local", "claims": claims}),
 	)
 	account := Account{UserID: "u1", Email: "a@example.com"}
 	for id, want := range map[string]Request{
 		"local1": {LoggedIn: true, Local: true, Account: account},
+		"done1":  {LoggedIn: true, Local: true, Confirmed: true, Account: account},
 		"sso1":   {LoggedIn: true, Account: account},
 		"early1": {Local: true, Account: account},
 	} {

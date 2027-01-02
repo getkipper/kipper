@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -63,7 +64,6 @@ func (a *AISettings) Get(w http.ResponseWriter, r *http.Request) {
 		OllamaURL: string(secret.Data["ollama_url"]),
 	}
 
-	// Mask the API key — show first 8 and last 4 chars
 	key := string(secret.Data["api_key"])
 	if len(key) > 12 {
 		resp.APIKey = key[:8] + "..." + key[len(key)-4:]
@@ -96,8 +96,8 @@ func (a *AISettings) Update(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// If the API key looks masked, preserve the existing key
-	if req.APIKey != "" && (req.APIKey == "••••••••" || len(req.APIKey) > 8 && req.APIKey[8:11] == "...") {
+	// The console can send the masked value from Get when only other settings change.
+	if req.APIKey != "" && (req.APIKey == "••••••••" || len(req.APIKey) > 8 && strings.HasPrefix(req.APIKey[8:], "...")) {
 		existing, err := a.Client.CoreV1().Secrets(aiSecretNamespace).Get(ctx, aiSecretName, metav1.GetOptions{})
 		if err == nil {
 			req.APIKey = string(existing.Data["api_key"])

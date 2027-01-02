@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -613,4 +614,123 @@ func TestAddDexUserRefusesACaseVariant(t *testing.T) {
 	err := u.addDexUser(context.Background(), "Bob@test.com", "Password123!")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "already exists")
+}
+
+// spelledUsers serves the user routes over the given Dex entries and roles.
+func spelledUsers(t *testing.T, accounts, roles string) (send func(method, path, body string) int, state func() string) {
+	t.Helper()
+	config := dexConfigMap()
+	config.Data["config.yaml"] = "issuer: https://dex.test\nstaticPasswords: " + accounts + "\n"
+	client := fake.NewClientset(kipperSystemNamespace(), dexNamespace(), config, roleConfigMap(roles), dexDeployment())
+	handler := &Users{Client: client, RoleStore: middleware.NewRoleStore(client)}
+	r := chi.NewRouter()
+	r.Put("/{email}/role", handler.UpdateRole)
+	r.Put("/{email}/monitoring", handler.GrantMonitoring)
+	r.Delete("/{email}/monitoring", handler.RevokeMonitoring)
+	r.Post("/{email}/reset-password", handler.ResetPassword)
+	r.Delete("/{email}", handler.Delete)
+	send = func(method, path, body string) int {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(method, "/"+path, strings.NewReader(body)))
+		return rec.Code
+	}
+	state = func() string {
+		t.Helper()
+		dex, err := client.CoreV1().ConfigMaps("dex").Get(t.Context(), "dex-config", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		users, err := client.CoreV1().ConfigMaps("kipper-system").Get(t.Context(), "kipper-users", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return dex.Data["config.yaml"] + fmt.Sprint(users.Data)
+	}
+	return send, state
+}
+
+func TestUsers_AnotherSpellingIsRefused(t *testing.T) {
+	const roles = `{"admin@test.com":"admin","dev@test.com":"admin","sso@test.com":"admin"}`
+	send, state := spelledUsers(t, "[{email: dev@test.com, hash: old, username: dev, userID: u1}]", roles)
+	before := state()
+	for _, email := range []string{"DEV@test.com", "SSO@test.com"} {
+		for _, request := range [][3]string{
+			{"PUT", "/role", `{"role":"viewer"}`}, {"PUT", "/monitoring"}, {"DELETE", "/monitoring"},
+			{"POST", "/reset-password"}, {"DELETE", ""},
+		} {
+			if status := send(request[0], email+request[1], request[2]); status != http.StatusNotFound {
+				t.Errorf("%s %s%s = %d, want 404", request[0], email, request[1], status)
+			}
+		}
+	}
+	if state() != before {
+		t.Errorf("a refused request changed something:\n%s\n%s", before, state())
+	}
+}
+
+func TestUsers_TwoSpellingsStayTwoUsers(t *testing.T) {
+	// Dev signs in through a provider, while dev uses a local password.
+	const (
+		accounts = "[{email: dev@test.com, hash: old, username: dev, userID: u1}]"
+		roles    = `{"Dev@test.com":"admin","admin@test.com":"admin","dev@test.com":"deployer"}`
+	)
+	send, state := spelledUsers(t, accounts, roles)
+	before := state()
+	if status := send("POST", "Dev@test.com/reset-password", ""); status != http.StatusNotFound || state() != before {
+		t.Errorf("status %d: the reset must not reach the other user's password", status)
+	}
+	if status := send("PUT", "Dev@test.com/role", `{"role":"viewer"}`); status != http.StatusOK ||
+		!strings.Contains(state(), `"Dev@test.com":"viewer"`) || !strings.Contains(state(), `"dev@test.com":"deployer"`) {
+		t.Errorf("status %d: the demotion went to the wrong user: %s", status, state())
+	}
+	for _, want := range []int{http.StatusNoContent, http.StatusNotFound} {
+		if status := send("DELETE", "Dev@test.com", ""); status != want {
+			t.Errorf("delete = %d, want %d", status, want)
+		}
+	}
+	if left := state(); strings.Contains(left, "Dev@test.com") || !strings.Contains(left, "email: dev@test.com") ||
+		!strings.Contains(left, `"dev@test.com":"deployer"`) {
+		t.Errorf("deleting one user reached the other: %s", left)
+	}
+}
+
+func TestUsers_DeleteCanBeRepeatedAfterDexForgotTheAccount(t *testing.T) {
+	send, state := spelledUsers(t, "[]", `{"admin@test.com":"admin","dev@test.com":"viewer"}`)
+	for range 2 {
+		if status := send("DELETE", "dev@test.com", ""); status != http.StatusNoContent {
+			t.Fatalf("status %d", status)
+		}
+	}
+	if strings.Contains(state(), "dev@test.com") {
+		t.Error("the role is still there")
+	}
+}
+
+func TestUsers_ResetPassword_SparesAnAccountCreatedMeanwhile(t *testing.T) {
+	config := dexConfigMap()
+	client := fake.NewClientset(kipperSystemNamespace(), dexNamespace(), config,
+		roleConfigMap(`{"Dev@test.com":"viewer","admin@test.com":"admin"}`), dexDeployment())
+	created := config.DeepCopy()
+	created.Data["config.yaml"] = "issuer: https://dex.test\nstaticPasswords: [{email: dev@test.com, hash: theirs, username: dev, userID: u1}]\n"
+	reads := 0
+	client.PrependReactor("get", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == "dex" {
+			if reads++; reads == 2 {
+				return false, nil, client.Tracker().Update(action.GetResource(), created, "dex")
+			}
+		}
+		return false, nil, nil
+	})
+	r := chi.NewRouter()
+	r.Post("/{email}", (&Users{Client: client, RoleStore: middleware.NewRoleStore(client)}).ResetPassword)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("POST", "/Dev@test.com", nil))
+
+	after, err := client.CoreV1().ConfigMaps("dex").Get(t.Context(), "dex-config", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code == http.StatusOK || !strings.Contains(after.Data["config.yaml"], "hash: theirs") {
+		t.Errorf("status %d: the reset changed the other user's password: %s", rec.Code, after.Data["config.yaml"])
+	}
 }

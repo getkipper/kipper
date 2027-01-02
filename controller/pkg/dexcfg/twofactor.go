@@ -158,42 +158,57 @@ func (c *Config) LocalAccounts() ([]signinfactor.Account, error) {
 	return accounts, nil
 }
 
-// LocalAccount looks up a password account and its bcrypt hash by email,
-// ignoring case. Empty and unknown addresses return found=false.
+// LocalAccount returns the password account and bcrypt hash for the first
+// exact email match or, failing that, the last case-insensitive match.
+// Empty and unknown addresses return found=false.
 func (c *Config) LocalAccount(email string) (account signinfactor.Account, hash string, found bool) {
-	seq := mapValue(c.root, "staticPasswords")
-	if seq == nil || email == "" {
+	entry := c.passwordEntry(email)
+	if entry == nil {
 		return signinfactor.Account{}, "", false
 	}
-	for _, entry := range seq.Content {
-		stored := scalarValue(mapValue(entry, "email"))
-		if strings.EqualFold(stored, email) {
-			return signinfactor.Account{UserID: scalarValue(mapValue(entry, "userID")), Email: stored},
-				scalarValue(mapValue(entry, "hash")), true
-		}
-	}
-	return signinfactor.Account{}, "", false
+	return entryAccount(entry), scalarValue(mapValue(entry, "hash")), true
 }
 
-// ReplaceCredentials updates the bcrypt hash and user ID in the configuration
-// and returns the previous account. The caller handles session cleanup. An
-// unknown address returns found=false.
+// ReplaceCredentials uses the same email matching rules as [Config.LocalAccount].
+// It updates the bcrypt hash and user ID in memory and returns the previous
+// account. Empty and unknown addresses return found=false without changes.
+// The caller handles session cleanup.
 func (c *Config) ReplaceCredentials(email, hash, userID string) (previous signinfactor.Account, found bool) {
-	seq := mapValue(c.root, "staticPasswords")
-	if seq == nil {
+	entry := c.passwordEntry(email)
+	if entry == nil {
 		return signinfactor.Account{}, false
 	}
+	previous = entryAccount(entry)
+	setScalar(entry, "hash", hash)
+	setScalar(entry, "userID", userID)
+	return previous, true
+}
+
+// passwordEntry prefers the exact address so accounts that differ only in
+// case remain distinct. Otherwise it uses the last case-insensitive match
+// or returns nil if the address is empty or unknown.
+func (c *Config) passwordEntry(email string) *yaml.Node {
+	seq := mapValue(c.root, "staticPasswords")
+	if seq == nil || email == "" {
+		return nil
+	}
+	var found *yaml.Node
 	for _, entry := range seq.Content {
-		// Match email case-insensitively to avoid shadowing an existing
-		// Dex account.
-		if stored := scalarValue(mapValue(entry, "email")); strings.EqualFold(stored, email) {
-			previous = signinfactor.Account{UserID: scalarValue(mapValue(entry, "userID")), Email: stored}
-			setScalar(entry, "hash", hash)
-			setScalar(entry, "userID", userID)
-			return previous, true
+		stored := scalarValue(mapValue(entry, "email"))
+		if stored == email {
+			return entry
+		}
+		if strings.EqualFold(stored, email) {
+			found = entry
 		}
 	}
-	return signinfactor.Account{}, false
+	return found
+}
+
+func entryAccount(entry *yaml.Node) signinfactor.Account {
+	return signinfactor.Account{
+		UserID: scalarValue(mapValue(entry, "userID")), Email: scalarValue(mapValue(entry, "email")),
+	}
 }
 
 func (c *Config) setRefreshLifetimes(absolute, idle string) {

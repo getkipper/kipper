@@ -267,9 +267,23 @@ func TestRememberCodeNeedsDexsRecordOfIt(t *testing.T) {
 	key, err := userKey(h.SignIn.claims(account))
 	require.NoError(t, err)
 
-	require.Error(t, h.SignIn.rememberCode(ctx, account, key), "the identity is gone")
+	for _, confirmed := range []bool{false, true} {
+		require.Error(t, h.SignIn.rememberCode(ctx, account, key, confirmed), "the identity is gone")
+	}
 	require.NoError(t, h.SignIn.Prepare(ctx, []signinfactor.Account{account}))
-	require.Error(t, h.SignIn.rememberCode(ctx, account, key), "Dex holds the code from before")
+	require.Error(t, h.SignIn.rememberCode(ctx, account, key, false), "Dex holds the code from before")
+	require.NoError(t, h.SignIn.rememberCode(ctx, account, key, true), "the code of a confirmed sign-in is recorded already")
+
+	// A retry must save the counter if the first write failed after Dex accepted the code.
+	f, stored, err := h.Store.get(ctx, key)
+	require.NoError(t, err)
+	recorded := f.LastCounter
+	f.LastCounter--
+	require.NoError(t, h.Store.update(ctx, stored, f))
+	require.NoError(t, h.SignIn.rememberCode(ctx, account, key, true))
+	f, _, err = h.Store.get(ctx, key)
+	require.NoError(t, err)
+	assert.Equal(t, recorded, f.LastCounter, "sending the code again must record it")
 }
 
 func TestEndSessionsIncludesServiceUIs(t *testing.T) {
