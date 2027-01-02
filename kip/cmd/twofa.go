@@ -2,15 +2,20 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"io"
 	"time"
 
 	"github.com/spf13/cobra"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 
+	"github.com/getkipper/kipper/controller/pkg/signinfactor"
 	"github.com/getkipper/kipper/controller/pkg/twofa"
+	"github.com/getkipper/kipper/controller/pkg/uisessions"
+	"github.com/getkipper/kipper/kip/internal/clusteridentity"
 )
 
 var twofaCmd = &cobra.Command{
@@ -21,21 +26,22 @@ var twofaCmd = &cobra.Command{
 var twofaBootstrapCmd = &cobra.Command{
 	Use:   "bootstrap [email]",
 	Short: "Issue a one-time 2FA enrollment code for a console user",
-	Long: `Issues a one-time code that authorizes a console user to enroll their
-2FA factor. The user enters it in Console → Settings → Two-factor
-authentication, scans the QR code, and confirms.
+	Long: `Issue a one-time code so a console user can set up two-factor authentication.
+If two-factor sign-in is on, the user enters the code on the setup page
+linked from the login page. Otherwise, they enter it in Console → Settings
+→ Two-factor authentication. They then scan the QR code and confirm.
 
-Enrollment is gated on this code because it can only be issued with
-kubeconfig access to the cluster. A stolen console login alone can then
-never enroll an attacker's device.
+Only operators with kubeconfig access to the cluster can issue the required code.
+A stolen console login alone cannot authorize an attacker's device.
 
 The code is valid for 15 minutes and single-use. Issuing a new code for
 the same email replaces any unused one.
 
-A lost phone without recovery codes is recovered at host level:
+If a user loses their phone and has no recovery codes, a host operator can
+restore access with these commands.
   kip 2fa remove admin@example.com
   kip 2fa bootstrap admin@example.com
-Then the user re-enrolls with the fresh code.
+The user can then enroll a replacement device with the new code.
 
 Example:
   kip 2fa bootstrap admin@example.com`,
@@ -48,10 +54,12 @@ var twofaRemoveCmd = &cobra.Command{
 	Short: "Remove a console user's 2FA factor",
 	Long: `Deletes the user's enrolled 2FA factor, leaving the account unenrolled.
 Re-enrollment requires a fresh bootstrap code, and the new factor waits
-out the full eligibility period before it can authorize a migration.
+out the full eligibility period before it can authorize a migration. If the
+cluster asks for a code at sign-in, the user's sessions end as well.
 
 This is the host-level recovery path for a lost phone when no recovery
-codes are left.
+codes are left. Without a working session of your own, the command connects
+to the server over SSH.
 
 Example:
   kip 2fa remove admin@example.com`,
@@ -62,13 +70,17 @@ Example:
 func init() {
 	twofaCmd.AddCommand(twofaBootstrapCmd)
 	twofaCmd.AddCommand(twofaRemoveCmd)
+	twofaSignInOnCmd.Flags().BoolVar(&twofaSignInAssumeYes, "yes", false, "skip the confirmation prompt")
+	twofaSignInCmd.AddCommand(twofaSignInOnCmd, twofaSignInOffCmd, twofaSignInStatusCmd)
+	twofaCmd.AddCommand(twofaSignInCmd)
+	twofaCmd.PersistentFlags().String("ssh-key", "", "private key for connecting over SSH instead of with your session")
 	rootCmd.AddCommand(twofaCmd)
 }
 
 func runTwofaBootstrap(cmd *cobra.Command, args []string) error {
 	email := args[0]
 
-	_, k8sClient, err := loadCurrentCluster()
+	cs, dyn, err := twofaClients(cmd)
 	if err != nil {
 		return err
 	}
@@ -82,7 +94,7 @@ func runTwofaBootstrap(cmd *cobra.Command, args []string) error {
 	defer cancel()
 
 	secret := twofa.BuildSecret(email, code, time.Now())
-	secrets := k8sClient.Clientset().CoreV1().Secrets(twofa.Namespace)
+	secrets := cs.CoreV1().Secrets(twofa.Namespace)
 	if _, err := secrets.Create(ctx, secret, metav1.CreateOptions{}); err != nil {
 		if !errors.IsAlreadyExists(err) {
 			return fmt.Errorf("storing enrollment code: %w", err)
@@ -101,6 +113,14 @@ func runTwofaBootstrap(cmd *cobra.Command, args []string) error {
 	fmt.Printf("  ✔  Enrollment code for %s\n\n", email)
 	fmt.Printf("     %s\n\n", code)
 	fmt.Printf("  Valid for %d minutes, single-use.\n", int(twofa.BootstrapTTL.Minutes()))
+	setupPage, err := signInSetupPage(ctx, clusteridentity.New(dyn))
+	if err != nil {
+		return err
+	}
+	if setupPage != "" {
+		fmt.Printf("  Enter the code at %s along with the account's password.\n", setupPage)
+		return nil
+	}
 	fmt.Println("  Enter it in Console → Settings → Two-factor authentication to enroll.")
 	return nil
 }
@@ -108,37 +128,47 @@ func runTwofaBootstrap(cmd *cobra.Command, args []string) error {
 func runTwofaRemove(cmd *cobra.Command, args []string) error {
 	email := args[0]
 
-	_, k8sClient, err := loadCurrentCluster()
+	cs, dyn, err := twofaClients(cmd)
 	if err != nil {
 		return err
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	return removeDevice(ctx, cmd.OutOrStdout(), cs, dyn, email)
+}
 
-	// Factor Secrets are keyed by a hash of the token identity, so the
-	// user's is found by matching the email recorded in the payload.
-	secrets := k8sClient.Clientset().CoreV1().Secrets(twofa.Namespace)
-	list, err := secrets.List(ctx, metav1.ListOptions{LabelSelector: "kipper.run/twofa=true"})
+// removeDevice also revokes local Dex and service UI sessions when two-factor
+// sign-in is enabled so the old device holder cannot keep a session.
+func removeDevice(ctx context.Context, out io.Writer, cs kubernetes.Interface, dyn dynamic.Interface, email string) error {
+	subject, err := localSubject(ctx, cs, email)
 	if err != nil {
-		return fmt.Errorf("listing 2FA factors: %w", err)
+		return err
 	}
-
-	for i := range list.Items {
-		secret := &list.Items[i]
-		var payload struct {
-			Email string `json:"email"`
-		}
-		if err := json.Unmarshal(secret.Data["factor"], &payload); err != nil || payload.Email != email {
-			continue
-		}
-		if err := secrets.Delete(ctx, secret.Name, metav1.DeleteOptions{}); err != nil {
-			return fmt.Errorf("removing 2FA factor: %w", err)
-		}
-		fmt.Printf("  ✔  Removed the 2FA factor of %s\n", email)
-		fmt.Println("  Re-enrollment needs a fresh code: kip 2fa bootstrap " + email)
-		return nil
+	removed, err := twofa.RemoveFactors(ctx, cs, email, subject)
+	if err != nil {
+		return err
 	}
-
-	return fmt.Errorf("no 2FA factor found for %s", email)
+	signInAsks := subject != "" && asksForCodes(ctx, cs)
+	if signInAsks {
+		err := (&signinfactor.Store{Client: dyn}).EndSessionsOf(ctx, subject)
+		if err == nil {
+			err = uisessions.DeleteFor(ctx, cs, uisessions.Namespace, subject)
+		}
+		if err != nil {
+			return fmt.Errorf("%w\n\n  The device was removed. Some sessions for %s may still be open. Run the command again", err, email)
+		}
+	}
+	if removed == 0 && signInAsks {
+		return fmt.Errorf("no 2FA factor found for %s. Sessions that were still open are ended", email)
+	}
+	if removed == 0 {
+		return fmt.Errorf("no 2FA factor found for %s", email)
+	}
+	_, _ = fmt.Fprintf(out, "  ✔  Removed the 2FA factor of %s\n", email)
+	if signInAsks {
+		_, _ = fmt.Fprintln(out, "  The user's sessions have ended. An open console may keep working for up to 15 minutes.")
+	}
+	_, _ = fmt.Fprintln(out, "  Re-enrollment needs a fresh code: kip 2fa bootstrap "+email)
+	return nil
 }

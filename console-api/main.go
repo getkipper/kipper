@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strings"
@@ -52,6 +53,8 @@ import (
 	"github.com/getkipper/kipper/console-api/uisession"
 	"github.com/getkipper/kipper/console-api/ws"
 	"github.com/getkipper/kipper/controller/pkg/capability"
+	"github.com/getkipper/kipper/controller/pkg/serving"
+	"github.com/getkipper/kipper/controller/pkg/signinfactor"
 )
 
 // controllerLogger adapts console-api's slog handler for controller-runtime.
@@ -267,10 +270,7 @@ func serveUntilStopped(ctx context.Context, srv *http.Server, ln net.Listener, m
 // router, so anything that builds a router and walks away has to be able to
 // stop them.
 func buildRouter(ctx context.Context, clientset kubernetes.Interface, dynClient dynamic.Interface, restConfig *rest.Config, crClient crclient.Client) http.Handler {
-	issuer := os.Getenv("DEX_ISSUER")
-	if issuer == "" {
-		issuer = "https://dex.localhost/dex"
-	}
+	issuer := dexIssuer()
 	audience := os.Getenv("DEX_CLIENT_ID")
 	if audience == "" {
 		audience = middleware.DefaultAudience
@@ -369,6 +369,7 @@ func buildRouter(ctx context.Context, clientset kubernetes.Interface, dynClient 
 	authHandler.UISessions = uisession.NewRecordStore(clientset, uisession.SigningSecretNamespace)
 	authHandler.UISessionReset = func(ctx context.Context) error { return uisession.ResetKeyring(ctx, clientset) }
 	authHandler.RoleOf = roleStore.GetRole
+	authHandler.LiveRoleOf = roleStore.LiveRole
 	authHandler.MonitoringAccess = roleStore.MonitoringAccess
 	grafanaRoute := controllers.NewGrafanaRouteCache(crClient, 10*time.Second)
 	authHandler.GrafanaHosts = grafanaRoute.Hosts
@@ -492,15 +493,30 @@ func buildRouter(ctx context.Context, clientset kubernetes.Interface, dynClient 
 	go migrationHandler.RunTransferLeaseSweeper(ctx, 15*time.Minute)
 	go migrationHandler.SweepAbandonedTransfers(ctx, 15*time.Minute)
 
-	// Step-up 2FA for destructive operations (migration start and cutover).
-	twofaIssuer := os.Getenv("CLUSTER_DOMAIN")
-	if twofaIssuer == "" {
-		twofaIssuer = "Kipper"
+	// Sign-in, migration start, and cutover share a factor and its record of
+	// used codes.
+	signInFactors := newSignInFactors(clientset, dynClient, crClient)
+	users.Factors = signInFactors
+	twofaHandler := twofa.NewHandler(signInFactors.Store, signInFactors.Issuer, securityNotifier)
+	twofaHandler.SignIn = signInFactors
+	codePage := &twofa.CodePage{
+		Handler:  twofaHandler,
+		Dex:      &url.URL{Scheme: "http", Host: "dex.dex.svc.cluster.local:5556"},
+		SetupURL: authHandler.ConsoleURL + "/two-factor-setup",
 	}
-	twofaHandler := twofa.NewHandler(&twofa.Store{Client: clientset}, twofaIssuer, securityNotifier)
+	r.Method(http.MethodGet, serving.SignInCodesPath, codePage)
+	r.Method(http.MethodGet, serving.SignInCodesPath+"/totp", codePage)
+	r.Method(http.MethodPost, serving.SignInCodesPath+"/totp", codePage)
+	r.Method(http.MethodGet, serving.SignInFormPath, codePage)
+	r.Method(http.MethodPost, serving.SignInFormPath, codePage)
+	r.Get("/auth/2fa/setup", twofaHandler.SetupInfoHandler)
+	r.Post("/auth/2fa/setup/enroll", twofaHandler.WithPassword(twofaHandler.EnrollHandler))
+	r.Post("/auth/2fa/setup/recover", twofaHandler.WithPassword(twofaHandler.RecoverHandler))
+	r.Post("/auth/2fa/setup/confirm", twofaHandler.WithPassword(twofaHandler.ConfirmHandler))
 	twofa.WarnIfWeakened()
 	migrationHandler.StepUp = twofaHandler.VerifyStepUp
 	migrationHandler.StepUpStatus = twofaHandler.StatusFor
+	aiSettingsHandler.VerifyCode = twofaHandler.VerifySignInChange
 
 	// Register migration WebSocket on the raw mux. WebSocket upgrades bypass
 	// the Chi auth chain, so authenticate the Dex JWT from the subprotocol and
@@ -995,7 +1011,7 @@ func buildRouter(ctx context.Context, clientset kubernetes.Interface, dynClient 
 			r.Post("/settings/git-credentials/{name}/reveal", gitCredentialsHandler.Reveal)
 			r.Delete("/settings/git-credentials/*", gitCredentialsHandler.Remove)
 			r.Get("/settings/auth", (&handlers.AuthConnectors{Client: clientset}).List)
-			r.Put("/settings/auth", (&handlers.AuthConnectors{Client: clientset}).Update)
+			r.Put("/settings/auth", (&handlers.AuthConnectors{Client: clientset, VerifyCode: twofaHandler.VerifySignInChange}).Update)
 			r.Get("/invites", invites.List)
 			r.Post("/invites", invites.Create)
 			r.Delete("/invites/{token}", invites.Revoke)
@@ -1024,6 +1040,33 @@ func (c consoleRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	c.api.ServeHTTP(w, req)
+}
+
+func dexIssuer() string {
+	if issuer := os.Getenv("DEX_ISSUER"); issuer != "" {
+		return issuer
+	}
+	return "https://dex.localhost/dex"
+}
+
+func newSignInFactors(clientset kubernetes.Interface, dynClient dynamic.Interface, crClient crclient.Client) *twofa.SignIn {
+	displayName := os.Getenv("CLUSTER_DOMAIN")
+	if displayName == "" {
+		displayName = "Kipper"
+	}
+	return &twofa.SignIn{
+		Store:       &twofa.Store{Client: clientset},
+		Dex:         &signinfactor.Store{Client: dynClient},
+		Issuer:      displayName,
+		TokenIssuer: dexIssuer(),
+		Required:    func(ctx context.Context) (bool, error) { return controllers.TwoFactorRequired(ctx, crClient) },
+		EndUISessions: func(ctx context.Context) error {
+			if err := uisession.NewRecordStore(clientset, uisession.SigningSecretNamespace).DeleteAll(ctx); err != nil {
+				return fmt.Errorf("deleting the UI sessions: %w", err)
+			}
+			return uisession.ResetKeyring(ctx, clientset)
+		},
+	}
 }
 
 // shareGrantStoreFor builds the grant store the service reconciler uses
@@ -1150,7 +1193,7 @@ func startControllerManager(ctx context.Context, cfg *rest.Config, direct crclie
 		{"Build", (&controllers.BuildReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), APIReader: mgr.GetAPIReader()}).SetupWithManager},
 		{"PlatformConfig", (&controllers.PlatformConfigReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager},
 		{"PodOOM", (&controllers.PodOOMReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager},
-		{"ClusterIdentity", (&controllers.ClusterIdentityReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), Metrics: controllers.NewAPIServerMetricsReader(kubernetes.NewForConfigOrDie(cfg))}).SetupWithManager},
+		{"ClusterIdentity", (&controllers.ClusterIdentityReconciler{Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Scheme: mgr.GetScheme(), Metrics: controllers.NewAPIServerMetricsReader(kubernetes.NewForConfigOrDie(cfg)), SignInFactors: newSignInFactors(clientset, dynamic.NewForConfigOrDie(cfg), direct)}).SetupWithManager},
 		{"DataTransfer", (&controllers.DataTransferReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme(), APIReader: mgr.GetAPIReader(), DatamoverImage: datamoverImage()}).SetupWithManager},
 	}
 

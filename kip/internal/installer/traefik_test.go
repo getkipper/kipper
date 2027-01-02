@@ -265,3 +265,9 @@ func TestTraefikDropsHeadersWithAliasingNames(t *testing.T) {
 	assert.Contains(t, got, "--entryPoints.websecure.http.aliasHeadersStrategy=delete")
 	assert.Contains(t, got, "--entryPoints.metrics.http.aliasHeadersStrategy=delete")
 }
+
+func TestTraefikKeepsRoutesWithoutARunningBackend(t *testing.T) {
+	// Keep the route during console-api restarts so requests cannot fall
+	// through to Dex and bypass sign-in checks.
+	assert.Equal(t, true, dig(t, traefikValues(t), "providers", "kubernetesIngress", "allowEmptyServices"))
+}

@@ -163,6 +163,14 @@ spec:
                   until this time, giving external clients a grace period after cutover.
                 format: date-time
                 type: string
+              requireTwoFactor:
+                description: |-
+                  RequireTwoFactor prompts users for an authenticator app code after
+                  their Kipper password in the console and in kip. Single sign-on
+                  providers manage their own second factors.
+                  The command 'kip 2fa sign-in on' first checks that a local admin has
+                  enrolled a device. Use 'kip 2fa sign-in off' to disable the prompt.
+                type: boolean
             required:
             - domain
             type: object
@@ -204,7 +212,7 @@ spec:
                 description: |-
                   Conditions are the latest observations of serving state: IngressesReady,
                   CertificatesReady, DNSReady, GatewayRouted, OIDCAligned, ExternalCallbacks,
-                  Ready.
+                  TwoFactorSignIn, Ready.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

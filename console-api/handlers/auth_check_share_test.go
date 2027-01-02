@@ -64,6 +64,7 @@ func shareHandler(t *testing.T) *shareFixture {
 		}
 		return ""
 	}
+	h.LiveRoleOf = func(_ context.Context, email string) (string, error) { return h.RoleOf(email), nil }
 	h.Now = func() time.Time { return f.now }
 	f.h = h
 	return f

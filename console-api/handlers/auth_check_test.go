@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
@@ -84,6 +86,7 @@ func uiHandler(now time.Time) *uiFixture {
 		}
 		return ""
 	}
+	h.LiveRoleOf = func(_ context.Context, email string) (string, error) { return h.RoleOf(email), nil }
 	h.Now = func() time.Time { return now }
 	return &uiFixture{h: h, kr: kr, store: store, client: client, now: now}
 }
@@ -241,6 +244,44 @@ func TestUISession_CodeRedemptionSetsCookieAndStrips(t *testing.T) {
 		assert.True(t, c.Secure && c.HttpOnly && c.Path == "/")
 		assert.Equal(t, http.SameSiteLaxMode, c.SameSite)
 	}
+}
+
+func TestUISession_CodeOfARemovedUserRefused(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	f := uiHandler(now)
+	roles := k8sfake.NewClientset(roleConfigMap(`{"ops@example.com":"admin","leaver@example.com":"viewer"}`))
+	store := middleware.NewRoleStore(roles)
+	f.h.RoleOf, f.h.LiveRoleOf = store.GetRole, store.LiveRole
+	code, _, err := uisession.MintCode(f.kr, "u2", "leaver@example.com", uiHost, now)
+	if err != nil {
+		t.Fatalf("MintCode: %v", err)
+	}
+	assert.Equal(t, middleware.RoleViewer, store.GetRole("leaver@example.com"), "the cache knows the role")
+	redeem := func(users string) *http.Cookie {
+		t.Helper()
+		if _, err := roles.CoreV1().ConfigMaps("kipper-system").Update(context.Background(), roleConfigMap(users), metav1.UpdateOptions{}); err != nil {
+			t.Fatalf("updating the roles: %v", err)
+		}
+		w := httptest.NewRecorder()
+		f.h.Check(w, uiRequest(uiHost, "/messages?kipper_sso="+code))
+		return uiCookie(w, uiHost)
+	}
+
+	assert.Nil(t, redeem(`{"ops@example.com":"admin"}`), "removed a moment ago")
+	assert.Nil(t, redeem(`{"ops@example.com":"admin","leaver@example.com":"viewer"}`), "someone else has the address now, and the code is used up")
+}
+
+func TestUISession_CodeRefusedWithoutARoleAnswer(t *testing.T) {
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	f := uiHandler(now)
+	f.h.LiveRoleOf = func(context.Context, string) (string, error) { return middleware.RoleAdmin, errors.New("down") }
+	code, _, err := uisession.MintCode(f.kr, "u6", "ops@example.com", uiHost, now)
+	if err != nil {
+		t.Fatalf("MintCode: %v", err)
+	}
+	w := httptest.NewRecorder()
+	f.h.Check(w, uiRequest(uiHost, "/messages?kipper_sso="+code))
+	assert.Nil(t, uiCookie(w, uiHost))
 }
 
 func TestUISession_ReplayedCodeRefused(t *testing.T) {

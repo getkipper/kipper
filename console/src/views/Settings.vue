@@ -2,6 +2,7 @@
 import { ref, computed, onMounted } from 'vue'
 import { Sparkles, Eye, EyeOff, Shield, Gauge, AlertTriangle, Bell, Container, GitBranch, Plus, Trash2, Mail, Palette } from 'lucide-vue-next'
 import SaveButton from '@/components/SaveButton.vue'
+import { getTwoFactorStatus } from '@/api/twofa'
 import TwoFactorPanel from '@/components/TwoFactorPanel.vue'
 import CredentialHealthBadge from '@/components/CredentialHealthBadge.vue'
 import NoticeCallout from '@/components/NoticeCallout.vue'
@@ -207,6 +208,8 @@ const provider = ref('')
 const apiKey = ref('')
 const model = ref('')
 const ollamaUrl = ref('')
+const aiCode = ref('')
+const aiNeedsCode = ref(false)
 
 const providers = [
   { value: '', label: 'None: AI features disabled' },
@@ -239,11 +242,14 @@ async function handleSave() {
       api_key: apiKey.value,
       model: model.value,
       ollama_url: ollamaUrl.value,
+      code: aiCode.value.trim(),
     })
     toast.success('AI settings saved')
     showKey.value = false
-  } catch {
-    toast.error('Failed to save settings')
+    aiCode.value = ''
+  } catch (e) {
+    const status = (e as { response?: { status?: number } })?.response?.status
+    toast.error(status === 403 ? 'Enter a current code from your authenticator app to save AI settings.' : 'Failed to save settings')
   } finally {
     saving.value = false
   }
@@ -399,14 +405,21 @@ const connOrg = ref('')
 const connDomain = ref('')
 const connBaseUrl = ref('')
 const savingConnector = ref(false)
+const connCode = ref('')
+const connectorsNeedCode = ref(false)
 
 async function loadConnectors() {
   try {
     const { data } = await client.get<Connector[]>('/settings/auth')
     connectors.value = data
+    connectorsNeedCode.value = (await getTwoFactorStatus()).required_at_sign_in === true
   } catch {
     // ignore
   }
+}
+
+function connectorError(e: unknown, fallback: string): string {
+  return (e as { response?: { data?: { error?: string } } }).response?.data?.error || fallback
 }
 
 function editConnector(type: string) {
@@ -429,13 +442,15 @@ async function saveConnector(type: string, enabled: boolean) {
       domain: connDomain.value,
       base_url: connBaseUrl.value,
       enabled,
+      code: connCode.value.trim(),
     })
     toast.success(`${type} ${enabled ? 'enabled' : 'disabled'}, Dex restarting`)
     editingConnector.value = ''
     await loadConnectors()
-  } catch {
-    toast.error(`Failed to update ${type}`)
+  } catch (e: unknown) {
+    toast.error(connectorError(e, `Failed to update ${type}`))
   } finally {
+    connCode.value = ''
     savingConnector.value = false
   }
 }
@@ -443,12 +458,15 @@ async function saveConnector(type: string, enabled: boolean) {
 async function disableConnector(type: string) {
   savingConnector.value = true
   try {
-    await client.put('/settings/auth', { type, enabled: false, client_id: '', client_secret: '' })
+    await client.put('/settings/auth', {
+      type, enabled: false, client_id: '', client_secret: '', code: connCode.value.trim(),
+    })
     toast.success(`${type} disabled`)
     await loadConnectors()
-  } catch {
-    toast.error(`Failed to disable ${type}`)
+  } catch (e: unknown) {
+    toast.error(connectorError(e, `Failed to disable ${type}`))
   } finally {
+    connCode.value = ''
     savingConnector.value = false
   }
 }
@@ -483,15 +501,17 @@ async function handleSaveFaviconColour(colour: string) {
 onMounted(async () => {
   loading.value = true
   try {
-    const [config, modeResp] = await Promise.all([
+    const [config, modeResp, twofa] = await Promise.all([
       getAISettings().catch(() => ({ provider: '', api_key: '', model: '', ollama_url: '' })),
       getMode().catch(() => ({ mode: 'auto' as const })),
+      getTwoFactorStatus().catch(() => ({ required_at_sign_in: false })),
     ])
     faviconColour.value = (await getAppearance().catch(() => ({ faviconColour: DEFAULT_FAVICON_COLOUR }))).faviconColour
     provider.value = config.provider || ''
     apiKey.value = config.api_key || ''
     model.value = config.model || ''
     ollamaUrl.value = config.ollama_url || ''
+    aiNeedsCode.value = twofa.required_at_sign_in === true
     resourceMode.value = modeResp.mode
   } catch {
     // No config yet
@@ -682,6 +702,13 @@ onMounted(async () => {
               :placeholder="modelPlaceholder"
               class="block w-full max-w-md rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder-slate-400 focus:border-kipper-500 focus:outline-hidden dark:border-slate-600 dark:bg-slate-800 dark:text-slate-50"
             />
+          </div>
+
+          <!-- Authenticator code, required while two-factor sign-in is on -->
+          <div v-if="aiNeedsCode">
+            <label for="ai-code" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">Code from your authenticator app</label>
+            <input id="ai-code" v-model="aiCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" class="block w-32 rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm placeholder-slate-400 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-50" />
+            <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Use a new code each time you change these settings.</p>
           </div>
 
           <!-- Save button -->
@@ -1026,6 +1053,11 @@ onMounted(async () => {
         </div>
 
         <div class="p-6 space-y-4">
+          <div v-if="connectorsNeedCode">
+            <label for="connector-code" class="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">Code from your authenticator app</label>
+            <input id="connector-code" v-model="connCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000" class="block w-32 rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-sm placeholder-slate-400 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-50" />
+            <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Use a new code each time you change a provider.</p>
+          </div>
           <div
             v-for="conn in connectors"
             :key="conn.type"

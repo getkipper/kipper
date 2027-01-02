@@ -104,6 +104,14 @@ jobs:
           go install sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.0.0-20260305142021-f9589b9f2b9d
           assets="$(setup-envtest use 1.35.0 -p path)"
           echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+      # The sign-in tests run against the Dex release that kip installs.
+      - name: Copy Dex out of its pinned image
+        run: |
+          digest="$(grep -o 'sha256:[0-9a-f]\{64\}' kip/internal/installer/dex.go)"
+          container="$(docker create "ghcr.io/dexidp/dex@$digest")"
+          docker cp "$container:/usr/local/bin/dex" "$RUNNER_TEMP/dex"
+          docker rm -fv "$container"
+          echo "KIPPER_TEST_DEX=$RUNNER_TEMP/dex" >> "$GITHUB_ENV"
       - run: go test ./...
         working-directory: console-api
 

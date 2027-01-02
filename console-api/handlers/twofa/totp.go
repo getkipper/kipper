@@ -1,24 +1,21 @@
-// Package twofa implements step-up TOTP authentication for destructive
-// operations. Login stays Dex's job; this package owns a second factor that
-// console-api verifies itself, so operations like cluster migration require
-// possession of the admin's enrolled device on top of a valid JWT.
+// Package twofa manages authenticator app enrollment. The console API checks
+// codes before destructive operations such as cluster migrations. When
+// two-factor sign-in is enabled, Dex checks the same factor after the
+// password.
 package twofa
 
 import (
 	"crypto/hmac"
-	"crypto/sha1" //nolint:gosec // RFC 6238 mandates HMAC-SHA1 for TOTP interoperability
+	"crypto/sha1" //nolint:gosec // HMAC-SHA1 matches the algorithm in the enrollment URI
 	"crypto/subtle"
-	"encoding/base32"
 	"encoding/binary"
 	"fmt"
-	"net/url"
 	"time"
 )
 
 const (
 	// totpStep is the RFC 6238 time step.
-	totpStep = 30 * time.Second
-	// totpDigits is the code length every authenticator app defaults to.
+	totpStep   = 30 * time.Second
 	totpDigits = 6
 	// totpSkew accepts one step either side of now, absorbing clock drift
 	// between the server and the phone.
@@ -38,10 +35,9 @@ func totpCode(secret []byte, counter uint64) string {
 	return fmt.Sprintf("%0*d", totpDigits, code%1_000_000)
 }
 
-// matchCode reports which counter in [now-skew, now+skew] the presented code
-// matches, requiring it to be strictly newer than lastCounter so an observed
-// code cannot be replayed within its validity window. Every candidate is
-// compared in constant time, and all candidates are always evaluated.
+// matchCode returns the first matching time step within the clock skew window.
+// It skips used counters to prevent replay and checks all remaining candidates
+// with subtle.ConstantTimeCompare.
 func matchCode(secret []byte, code string, now time.Time, lastCounter uint64) (uint64, bool) {
 	current := uint64(now.Unix()) / uint64(totpStep.Seconds()) //nolint:gosec // G115: Unix time is positive for all relevant dates
 	matched := uint64(0)
@@ -62,12 +58,4 @@ func matchCode(secret []byte, code string, now time.Time, lastCounter uint64) (u
 		}
 	}
 	return matched, found
-}
-
-// otpauthURI renders the enrollment URI authenticator apps consume, usually
-// via a QR code.
-func otpauthURI(issuer, account string, secret []byte) string {
-	encoded := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(secret)
-	return fmt.Sprintf("otpauth://totp/%s:%s?secret=%s&issuer=%s&algorithm=SHA1&digits=%d&period=%d",
-		url.PathEscape(issuer), url.PathEscape(account), encoded, url.QueryEscape(issuer), totpDigits, int(totpStep.Seconds()))
 }

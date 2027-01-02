@@ -26,7 +26,10 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	"github.com/getkipper/kipper/controller/pkg/authncfg"
+	"github.com/getkipper/kipper/controller/pkg/twofa"
+	"github.com/getkipper/kipper/controller/pkg/uisessions"
 	"github.com/getkipper/kipper/controller/pkg/usergrants"
+	"github.com/getkipper/kipper/kip/internal/clusteridentity"
 )
 
 var userCmd = &cobra.Command{
@@ -150,6 +153,11 @@ func runUserAdd(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Printf("\n  ✔  User %s added with role %s\n\n", email, role)
+	if setupPage, err := signInSetupPage(ctx, clusteridentity.New(k8sClient.Dynamic())); err == nil && setupPage != "" {
+		fmt.Printf("  This cluster asks for an authenticator app code at sign-in. Run this command to issue a setup code.\n\n")
+		fmt.Printf("      kip 2fa bootstrap %s\n\n", email)
+		fmt.Printf("  Send the user the code and this setup link: %s\n\n", setupPage)
+	}
 	return nil
 }
 
@@ -336,17 +344,39 @@ func runUserRemove(_ *cobra.Command, args []string) error {
 		return err
 	}
 
-	ctx := context.Background()
-	cs := k8sClient.Clientset()
-
-	_ = removeFromDex(ctx, cs, email)
-
-	if err := removeRole(ctx, cs, email); err != nil {
-		return fmt.Errorf("removing role: %w", err)
+	if err := removeUser(context.Background(), k8sClient.Clientset(), email); err != nil {
+		return err
 	}
 
 	fmt.Printf("\n  ✔  User %s removed\n\n", email)
 	return nil
+}
+
+func removeUser(ctx context.Context, cs kubernetes.Interface, email string) error {
+	subject, err := localSubject(ctx, cs, email)
+	if err != nil {
+		return err
+	}
+	accounts, err := serviceSessionAccounts(ctx, cs, email, subject)
+	if err != nil {
+		return err
+	}
+	if err := uisessions.DeleteFor(ctx, cs, uisessions.Namespace, accounts...); err != nil {
+		return err
+	}
+	if err := removeFromDex(ctx, cs, email); err != nil {
+		return fmt.Errorf("removing the sign-in: %w", err)
+	}
+
+	if err := removeRole(ctx, cs, email); err != nil {
+		return fmt.Errorf("removing role: %w", err)
+	}
+	// Revoke sessions created between the first cleanup and role removal.
+	if err := uisessions.DeleteFor(ctx, cs, uisessions.Namespace, accounts...); err != nil {
+		return fmt.Errorf("%w\n\n  The user was removed. Run kip auth sessions revoke-all to end any remaining sessions", err)
+	}
+	_, err = twofa.RemoveFactors(ctx, cs, email, subject)
+	return err
 }
 
 func runUserMonitoring(email string, granted bool) error {
@@ -451,6 +481,24 @@ func setRole(ctx context.Context, cs kubernetes.Interface, email, role string) e
 	return err
 }
 
+// serviceSessionAccounts collects the subject and known email spellings
+// because session labels are case-sensitive. A surviving session could regain
+// access if the address is reassigned.
+func serviceSessionAccounts(ctx context.Context, cs kubernetes.Interface, email, subject string) ([]string, error) {
+	cfg, err := dexConfig(ctx, cs)
+	if err != nil {
+		return nil, err
+	}
+	account, _, _ := cfg.LocalAccount(email)
+	accounts := []string{subject, email, account.Email}
+	for stored := range getRoles(ctx, cs) {
+		if strings.EqualFold(stored, email) {
+			accounts = append(accounts, stored)
+		}
+	}
+	return accounts, nil
+}
+
 func removeRole(ctx context.Context, cs kubernetes.Interface, email string) error {
 	cm, err := cs.CoreV1().ConfigMaps("kipper-system").Get(ctx, "kipper-users", metav1.GetOptions{})
 	if err != nil {
@@ -460,11 +508,16 @@ func removeRole(ctx context.Context, cs kubernetes.Interface, email string) erro
 	if err := json.Unmarshal([]byte(cm.Data["users"]), &roles); err != nil {
 		return nil //nolint:nilerr // corrupt store, nothing to remove
 	}
-	delete(roles, email)
-	data, _ := json.Marshal(roles)
-	cm.Data["users"] = string(data)
 	// A malformed grant list is left for console-api to refuse.
 	_ = usergrants.SetMonitoring(cm.Data, email, false)
+	for stored := range roles {
+		if strings.EqualFold(stored, email) {
+			delete(roles, stored)
+			_ = usergrants.SetMonitoring(cm.Data, stored, false)
+		}
+	}
+	data, _ := json.Marshal(roles)
+	cm.Data["users"] = string(data)
 	_, err = cs.CoreV1().ConfigMaps("kipper-system").Update(ctx, cm, metav1.UpdateOptions{})
 	return err
 }
@@ -528,7 +581,7 @@ func removeFromDex(ctx context.Context, cs kubernetes.Interface, email string) e
 	var filtered []interface{}
 	for _, p := range passwords {
 		if entry, ok := p.(map[string]interface{}); ok {
-			if entry["email"] == email {
+			if stored, _ := entry["email"].(string); strings.EqualFold(stored, email) {
 				continue
 			}
 		}

@@ -5,6 +5,9 @@ export interface AIConfig {
   api_key: string
   model: string
   ollama_url: string
+  // code is a current authenticator app code, required while two-factor
+  // sign-in is on because console-api posts to the saved Ollama URL.
+  code?: string
 }
 
 export async function getAISettings(): Promise<AIConfig> {

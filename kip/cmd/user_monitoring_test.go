@@ -9,8 +9,12 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
+	"github.com/getkipper/kipper/controller/pkg/signinfactor"
+	"github.com/getkipper/kipper/controller/pkg/uisessions"
 	"github.com/getkipper/kipper/controller/pkg/usergrants"
 )
 
@@ -54,6 +58,56 @@ func TestRemoveRole_DropsMonitoringGrant(t *testing.T) {
 
 	require.NoError(t, removeRole(context.Background(), cs, "dev@test.com"))
 	assert.Equal(t, `["viewer@test.com"]`, storedMonitoringKey(t, cs))
+}
+
+func TestRemovingAUserIgnoresCase(t *testing.T) {
+	ctx := context.Background()
+	cs := k8sfake.NewClientset(grantsCM(`["dev@test.com"]`), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "dex-config", Namespace: "dex"},
+		Data:       map[string]string{"config.yaml": "staticPasswords:\n- {email: dev@test.com, hash: H, username: dev, userID: u1}\n"},
+	})
+
+	require.NoError(t, removeFromDex(ctx, cs, "Dev@Test.com"))
+	require.NoError(t, removeRole(ctx, cs, "Dev@Test.com"))
+	subject, err := localSubject(ctx, cs, "dev@test.com")
+	require.NoError(t, err)
+	assert.Empty(t, subject)
+	assert.NotContains(t, getRoles(ctx, cs), "dev@test.com")
+	assert.Equal(t, `[]`, storedMonitoringKey(t, cs))
+}
+
+func TestRemovingAUserEndsServiceSessions(t *testing.T) {
+	ctx := context.Background()
+	cs := k8sfake.NewClientset(grantsCM(""), &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "dex-config", Namespace: "dex"},
+		Data:       map[string]string{"config.yaml": "staticPasswords:\n- {email: dev@test.com, hash: H, username: dev, userID: u1}\n"},
+	})
+	for name, labels := range map[string]map[string]string{
+		"address": {uisessions.EmailLabel: uisessions.Hash("dev@test.com")},
+		"subject": {uisessions.SubjectLabel: uisessions.Hash(signinfactor.Subject("u1", signinfactor.LocalConnector))},
+		"other":   {uisessions.EmailLabel: uisessions.Hash("viewer@test.com")},
+	} {
+		_, err := cs.CoreV1().Secrets(uisessions.Namespace).Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels}}, metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+
+	started := false
+	cs.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if !started && action.GetNamespace() == "kipper-system" {
+			started = true
+			require.NoError(t, cs.Tracker().Add(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: uisessions.Namespace,
+				Name: "started-meanwhile", Labels: map[string]string{uisessions.EmailLabel: uisessions.Hash("dev@test.com")}}}))
+		}
+		return false, nil, nil
+	})
+
+	require.NoError(t, removeUser(ctx, cs, "Dev@Test.com"))
+	assert.True(t, started)
+	left, err := cs.CoreV1().Secrets(uisessions.Namespace).List(ctx, metav1.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, left.Items, 1)
+	assert.Equal(t, "other", left.Items[0].Name)
+	assert.NotContains(t, getRoles(ctx, cs), "dev@test.com")
 }
 
 func TestSetRole_NewUserStartsWithoutStaleGrant(t *testing.T) {

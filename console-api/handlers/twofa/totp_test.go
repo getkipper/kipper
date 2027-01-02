@@ -3,6 +3,8 @@ package twofa
 import (
 	"testing"
 	"time"
+
+	"github.com/getkipper/kipper/controller/pkg/signinfactor"
 )
 
 // rfcSecret is the RFC 6238 Appendix B test secret for HMAC-SHA1.
@@ -74,7 +76,7 @@ func TestMatchCodeRefusesReplay(t *testing.T) {
 }
 
 func TestOtpauthURI(t *testing.T) {
-	uri := otpauthURI("console.example.com", "admin@example.com", rfcSecret)
+	uri := signinfactor.OTPAuthURI("console.example.com", "admin@example.com", rfcSecret)
 	want := "otpauth://totp/console.example.com:admin@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=console.example.com&algorithm=SHA1&digits=6&period=30"
 	if uri != want {
 		t.Errorf("otpauthURI = %s, want %s", uri, want)

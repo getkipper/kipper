@@ -88,6 +88,20 @@ func (s *RoleStore) GetRole(email string) string {
 	return ""
 }
 
+// LiveRole reads the role directly from the ConfigMap and returns an empty
+// string for an unknown email.
+func (s *RoleStore) LiveRole(ctx context.Context, email string) (string, error) {
+	cm, err := s.client.CoreV1().ConfigMaps(roleConfigMapNamespace).Get(ctx, roleConfigMapName, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("reading the user roles: %w", err)
+	}
+	var roles map[string]string
+	if err := json.Unmarshal([]byte(cm.Data[usergrants.UsersKey]), &roles); err != nil {
+		return "", fmt.Errorf("reading the user roles: %w", err)
+	}
+	return roles[email], nil
+}
+
 func (s *RoleStore) refresh() {
 	s.mu.RLock()
 	if s.now().Sub(s.lastFetch) < s.cacheTTL {

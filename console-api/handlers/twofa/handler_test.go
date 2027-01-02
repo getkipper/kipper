@@ -457,3 +457,17 @@ func TestRecoveryCodeStrength(t *testing.T) {
 		}
 	}
 }
+
+func TestEnrollDoesNotSpendTheCodeOnConflict(t *testing.T) {
+	h := newTestHandler(t)
+	claims := testClaims("admin@example.com")
+	enrollAndConfirm(t, h, claims)
+
+	seedBootstrap(t, h, claims.Email, "SECOND-CODE")
+	if rec := doRequest(h.EnrollHandler, claims, map[string]string{"bootstrap_code": "SECOND-CODE"}); rec.Code != http.StatusConflict {
+		t.Fatalf("enroll over an active factor returned %d, want 409", rec.Code)
+	}
+	if _, err := h.Store.Client.CoreV1().Secrets(factorNamespace).Get(context.Background(), ctrltwofa.SecretName(claims.Email), metav1.GetOptions{}); err != nil {
+		t.Fatalf("a conflict must not consume the bootstrap code: %v", err)
+	}
+}

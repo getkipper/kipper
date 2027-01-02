@@ -13,6 +13,7 @@ const ESCALATE_AFTER_DAYS = 14
 
 const auth = useAuthStore()
 const unenrolled = ref(false)
+const asksAtSignIn = ref(false)
 const dismissedThisSession = ref(sessionStorage.getItem(DISMISSED_KEY) === '1')
 
 const escalated = computed(() => {
@@ -23,7 +24,8 @@ const escalated = computed(() => {
 
 const visible = computed(() => {
   if (!unenrolled.value || dismissedThisSession.value) return false
-  // Before escalation a dismissal sticks; afterwards only for the session.
+  // A persistent dismissal expires when the reminder escalates after
+  // 14 days.
   if (!escalated.value && localStorage.getItem(DISMISSED_KEY) === '1') return false
   return true
 })
@@ -38,6 +40,7 @@ onMounted(async () => {
   if (!auth.isAdmin) return
   try {
     const status = await getTwoFactorStatus()
+    asksAtSignIn.value = status.required_at_sign_in === true
     if (status.state !== 'active') {
       unenrolled.value = true
       if (!localStorage.getItem(FIRST_SEEN_KEY)) {
@@ -66,8 +69,11 @@ onMounted(async () => {
       :stroke-width="1.75"
     />
     <p class="flex-1">
-      <template v-if="escalated">
-        Your admin account still has no two-factor authentication. Until a factor is enrolled, a stolen password is all it takes to act as you.
+      <template v-if="escalated && asksAtSignIn">
+        Set up an authenticator app for your Kipper admin account before you can start a cluster migration.
+      </template>
+      <template v-else-if="escalated">
+        Your admin account still lacks two-factor authentication. Once you set it up, an operator can require a code at sign-in so a stolen password alone won’t give someone access.
       </template>
       <template v-else>
         Set up two-factor authentication for your admin account. It keeps the cluster's most sensitive operations tied to a device you hold.

@@ -59,6 +59,14 @@ type ClusterIdentitySpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	AckSSOCallbacksFor string `json:"ackSSOCallbacksFor,omitempty"`
 
+	// RequireTwoFactor prompts users for an authenticator app code after
+	// their Kipper password in the console and in kip. Single sign-on
+	// providers manage their own second factors.
+	// The command 'kip 2fa sign-in on' first checks that a local admin has
+	// enrolled a device. Use 'kip 2fa sign-in off' to disable the prompt.
+	// +optional
+	RequireTwoFactor bool `json:"requireTwoFactor,omitempty"`
+
 	// KeepOldHostsUntil optionally delays contraction (pruning the old hosts)
 	// until this time, giving external clients a grace period after cutover.
 	// +optional
@@ -157,7 +165,7 @@ type ClusterIdentityStatus struct {
 
 	// Conditions are the latest observations of serving state: IngressesReady,
 	// CertificatesReady, DNSReady, GatewayRouted, OIDCAligned, ExternalCallbacks,
-	// Ready.
+	// TwoFactorSignIn, Ready.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

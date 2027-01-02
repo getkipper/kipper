@@ -2,6 +2,8 @@ package migrate
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -86,6 +88,10 @@ func MergeDexBackup(liveConfigYAML, snapshotConfigYAML []byte, snapshotSecrets m
 	livePws, _ := live["staticPasswords"].([]any)
 	snapPws, _ := snap["staticPasswords"].([]any)
 	merged, added, present := mergeListByKey(livePws, snapPws, "email")
+	if err := giveOwnUserIDs(merged, len(livePws)); err != nil {
+		return nil, report, nil, err
+	}
+	renameSecondAdmin(merged)
 	report.StaticPasswordsAdded = added
 	report.AlreadyPresent += present
 	live["staticPasswords"] = merged
@@ -282,6 +288,47 @@ func mergeListByKey(dst, src []any, key string) ([]any, []string, int) {
 		merged = append(merged, item)
 	}
 	return merged, added, alreadyPresent
+}
+
+// giveOwnUserIDs replaces missing or duplicate IDs starting at index first.
+// The installer leaves the initial admin ID empty, and Dex treats accounts
+// sharing an ID as one user.
+func giveOwnUserIDs(accounts []any, first int) error {
+	taken := map[string]bool{}
+	for i, item := range accounts {
+		account, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		userID, _ := account["userID"].(string)
+		if i >= first && (userID == "" || taken[userID]) {
+			raw := make([]byte, 16)
+			if _, err := rand.Read(raw); err != nil {
+				return fmt.Errorf("generating a user ID: %w", err)
+			}
+			userID = hex.EncodeToString(raw)
+			account["userID"] = userID
+		}
+		taken[userID] = true
+	}
+	return nil
+}
+
+// renameSecondAdmin preserves the first admin username so Kipper can identify
+// the installer account. Later accounts named admin use their email as their
+// username.
+func renameSecondAdmin(accounts []any) {
+	found := false
+	for _, item := range accounts {
+		account, _ := item.(map[string]any)
+		if account["username"] != "admin" {
+			continue
+		}
+		if found {
+			account["username"] = account["email"]
+		}
+		found = true
+	}
 }
 
 // DexConfigMap is exposed so the CLI command can use it as a fake-client

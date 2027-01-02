@@ -12,6 +12,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+
+	"github.com/getkipper/kipper/controller/pkg/uisessions"
 )
 
 func newTestStore() (*RecordStore, *fake.Clientset, *time.Time) {
@@ -144,10 +146,10 @@ func TestRecordCarriesBothHashes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Get: %v", err)
 	}
-	if sec.Labels[subjectHashLabel] != hashLabel("sub-a") {
+	if sec.Labels[uisessions.SubjectLabel] != uisessions.Hash("sub-a") {
 		t.Fatal("subject hash label missing/wrong")
 	}
-	if sec.Labels[emailHashLabel] != hashLabel("a@example.com") {
+	if sec.Labels[uisessions.EmailLabel] != uisessions.Hash("a@example.com") {
 		t.Fatal("email hash label missing/wrong")
 	}
 	if _, ok := sec.Data["email"]; !ok {

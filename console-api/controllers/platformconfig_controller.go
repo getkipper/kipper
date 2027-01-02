@@ -709,13 +709,8 @@ func mapIngressControllerConfig(_ context.Context, o client.Object) []reconcile.
 // ensureGrafanaNetworkPolicy allows the configured ingress controller and
 // Prometheus to reach Grafana. ensureGrafanaAdminSecret creates its namespace.
 func (r *PlatformConfigReconciler) ensureGrafanaNetworkPolicy(ctx context.Context) error {
-	peer := platform.IngressPeer{}
-	var cm corev1.ConfigMap
-	err := r.Get(ctx, types.NamespacedName{Namespace: ingressControllerConfigMapNamespace, Name: ingressControllerConfigMapName}, &cm)
-	switch {
-	case err == nil:
-		peer = platform.IngressPeer{Namespace: cm.Data["namespace"], LabelKey: cm.Data["labelKey"], LabelValue: cm.Data["labelValue"]}
-	case !errors.IsNotFound(err):
+	peer, err := ingressControllerPeer(ctx, r.Client)
+	if err != nil {
 		return err
 	}
 	desired := platform.GrafanaNetworkPolicyObject(peer)
@@ -725,4 +720,18 @@ func (r *PlatformConfigReconciler) ensureGrafanaNetworkPolicy(ctx context.Contex
 		return nil
 	})
 	return err
+}
+
+// ingressControllerPeer returns the pod selector for public ingress traffic. A
+// missing ConfigMap selects Kipper's default Traefik settings.
+func ingressControllerPeer(ctx context.Context, c client.Reader) (platform.IngressPeer, error) {
+	var cm corev1.ConfigMap
+	err := c.Get(ctx, types.NamespacedName{Namespace: ingressControllerConfigMapNamespace, Name: ingressControllerConfigMapName}, &cm)
+	if errors.IsNotFound(err) {
+		return platform.IngressPeer{}, nil
+	}
+	if err != nil {
+		return platform.IngressPeer{}, err
+	}
+	return platform.IngressPeer{Namespace: cm.Data["namespace"], LabelKey: cm.Data["labelKey"], LabelValue: cm.Data["labelValue"]}, nil
 }

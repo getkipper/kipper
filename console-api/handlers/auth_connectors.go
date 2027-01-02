@@ -14,12 +14,14 @@ import (
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/yaml"
 
+	"github.com/getkipper/kipper/console-api/middleware"
 	"github.com/getkipper/kipper/controller/pkg/dexsecrets"
 )
 
 // AuthConnectors handles OAuth connector configuration.
 type AuthConnectors struct {
-	Client kubernetes.Interface
+	Client     kubernetes.Interface
+	VerifyCode func(ctx context.Context, claims *middleware.Claims, code string) error
 }
 
 type connectorConfig struct {
@@ -30,6 +32,7 @@ type connectorConfig struct {
 	Domain       string `json:"domain,omitempty"`
 	BaseURL      string `json:"base_url,omitempty"`
 	Enabled      bool   `json:"enabled"`
+	Code         string `json:"code,omitempty"`
 }
 
 type connectorResponse struct {
@@ -75,7 +78,9 @@ func (ac *AuthConnectors) List(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, result)
 }
 
-// Update configures an OAuth connector.
+// Update configures an OAuth connector after checking the caller's code if
+// VerifyCode is set. A new provider can assert an email address and bypass
+// local two-factor sign-in.
 // PUT /api/v1/settings/auth
 func (ac *AuthConnectors) Update(w http.ResponseWriter, r *http.Request) {
 	var req connectorConfig
@@ -96,6 +101,14 @@ func (ac *AuthConnectors) Update(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+
+	if ac.VerifyCode != nil {
+		claims, _ := r.Context().Value(middleware.UserContextKey).(*middleware.Claims)
+		if err := ac.VerifyCode(ctx, claims, req.Code); err != nil {
+			respondError(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
 
 	if enable {
 		// A unique key preserves the client ID and secret pair used by an existing

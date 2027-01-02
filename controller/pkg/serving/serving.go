@@ -101,8 +101,9 @@ type Spec struct {
 	// is the one case where the render clears the gateway env instead of leaving
 	// an unknown value alone: refusing to register is a decision, and it has to
 	// reach the running cluster.
-	GatewayDisabled bool
-	Transition      *Transition // nil in steady state
+	GatewayDisabled  bool
+	RequireTwoFactor bool
+	Transition       *Transition // nil in steady state
 }
 
 // Carry is live state Render cannot recompute and must preserve verbatim.
@@ -211,6 +212,10 @@ func Render(s Spec, c Carry) (Objects, error) {
 		ConsoleAPIEnv: s.consoleAPIEnv(r.active),
 		AdminEmail:    "admin@" + s.Domain,
 	}
+	if s.RequireTwoFactor {
+		// Apply rate limits before exposing new Dex hosts.
+		objs.Ingresses = append([]networkingv1.Ingress{s.withSecurityHeaders(signInCodesIngress(r.dexHosts))}, objs.Ingresses...)
+	}
 	if c.ExistingDexConfig != "" {
 		dex, adminEmail, err := s.mergeDexConfig(c.ExistingDexConfig, r)
 		if err != nil {
@@ -274,6 +279,11 @@ func (s Spec) mergeDexConfig(existing string, r resolved) (yaml string, adminEma
 	}
 	cfg.RehostConnectors(r.active.Issuer())
 	cfg.SetFrontend(r.active.LogoURL())
+	if s.RequireTwoFactor {
+		cfg.RequireTwoFactor(s.Domain)
+	} else {
+		cfg.DropTwoFactor()
+	}
 	// The admin login email tracks the base domain. It only changes on a
 	// base-domain move (a dash migration keeps the same base label), and only
 	// once the identity has flipped, so the old email keeps working during
@@ -503,6 +513,29 @@ func dexIngress(hosts []string) networkingv1.Ingress {
 	return ingress("dex", dexNS, "dex-tls", hosts, []networkingv1.HTTPIngressPath{
 		{Path: "/", PathType: pathTypePrefix(), Backend: backend("dex", 5556)},
 	})
+}
+
+const (
+	// SignInCodesIngressName identifies the Ingress that routes Dex password
+	// and code forms through console-api for account checks and rate
+	// limiting.
+	SignInCodesIngressName = "sign-in-codes"
+	// SignInCodesPath is where Dex asks for a second factor.
+	SignInCodesPath = "/dex/mfa"
+	// SignInFormPath is Dex's password form.
+	SignInFormPath = "/dex/auth/local/login"
+)
+
+// signInCodesIngress relies on Traefik to serve the Dex Ingress certificate
+// for the same hosts.
+func signInCodesIngress(hosts []string) networkingv1.Ingress {
+	ing := ingress(SignInCodesIngressName, kipperSystemNS, "", hosts, []networkingv1.HTTPIngressPath{
+		{Path: SignInCodesPath, PathType: pathTypePrefix(), Backend: backend("console-api", 8080)},
+		{Path: SignInFormPath, PathType: pathTypePrefix(), Backend: backend("console-api", 8080)},
+	})
+	ing.ObjectMeta = ingressMeta(SignInCodesIngressName, kipperSystemNS, false)
+	ing.Spec.TLS = []networkingv1.IngressTLS{{Hosts: hosts}}
+	return ing
 }
 
 func union(a, b string) []string {

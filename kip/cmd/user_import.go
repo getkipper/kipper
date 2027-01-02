@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
@@ -152,7 +153,7 @@ func runUserImport(cmd *cobra.Command, args []string) error {
 // rolloutRestartDex annotates the Dex pod template to trigger a rolling
 // restart, using the same pattern as kubectl rollout restart. Write conflicts,
 // including concurrent restarts by console-api, trigger a fresh read and retry.
-func rolloutRestartDex(ctx context.Context, clientset kubernetes.Interface) error {
+func rolloutRestartDex(ctx context.Context, clientset kubernetes.Interface, edits ...func(*appsv1.Deployment)) error {
 	deploys := clientset.AppsV1().Deployments(migrate.DexNamespace)
 	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		deploy, err := deploys.Get(ctx, "dex", metav1.GetOptions{})
@@ -163,6 +164,9 @@ func rolloutRestartDex(ctx context.Context, clientset kubernetes.Interface) erro
 			deploy.Spec.Template.Annotations = map[string]string{}
 		}
 		deploy.Spec.Template.Annotations["kipper.run/user-imported-at"] = time.Now().Format(time.RFC3339)
+		for _, edit := range edits {
+			edit(deploy)
+		}
 		if _, err := deploys.Update(ctx, deploy, metav1.UpdateOptions{}); err != nil {
 			return fmt.Errorf("updating dex Deployment: %w", err)
 		}

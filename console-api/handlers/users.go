@@ -22,6 +22,8 @@ import (
 	"github.com/getkipper/kipper/console-api/middleware"
 	"github.com/getkipper/kipper/console-api/security"
 	"github.com/getkipper/kipper/console-api/uisession"
+	"github.com/getkipper/kipper/controller/pkg/dexcfg"
+	"github.com/getkipper/kipper/controller/pkg/signinfactor"
 )
 
 // Users provides handlers for user management.
@@ -40,6 +42,16 @@ type Users struct {
 	UISessions *uisession.RecordStore
 	// GrafanaURL returns the public Grafana URL while its route is live, "" otherwise. Nil means no route.
 	GrafanaURL func(ctx context.Context) string
+	Factors    AccountFactors
+}
+
+// AccountFactors maintains second factors across password resets and account
+// removal.
+type AccountFactors interface {
+	// Move associates the existing factor with the user's new ID.
+	Move(ctx context.Context, from, to signinfactor.Account) error
+	// Forget deletes the factor of a removed account.
+	Forget(ctx context.Context, account signinfactor.Account) error
 }
 
 // recipientSnapshot captures who must hear about an account mutation,
@@ -247,6 +259,14 @@ func (u *Users) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Revoke sessions created between the first cleanup and role removal.
+	if u.UISessions != nil {
+		if err := u.UISessions.DeleteBySubject(ctx, email); err != nil {
+			respondError(w, http.StatusInternalServerError, "The user was removed. Try again to end their remaining service sessions.")
+			return
+		}
+	}
+
 	u.emitUserEvent(r, recipients, "user_deleted",
 		fmt.Sprintf("user %s (%s) deleted", email, removedRole),
 		security.Field{Key: "user", Value: email},
@@ -308,9 +328,16 @@ func (u *Users) ResetPassword(w http.ResponseWriter, r *http.Request) {
 
 	recipients := u.recipientSnapshot(email)
 
-	// Remove old entry and add new one
-	_ = u.removeDexUser(ctx, email)
-	if err := u.addDexUser(ctx, email, newPassword); err != nil {
+	// Service UI sessions identify users by email, so changing the Dex user
+	// ID alone leaves them active.
+	if u.UISessions != nil {
+		if err := u.UISessions.DeleteBySubject(ctx, email); err != nil {
+			respondError(w, http.StatusInternalServerError, "The password reset failed because the user's service sessions could not be ended. Try again.")
+			return
+		}
+	}
+
+	if err := u.resetDexPassword(ctx, email, newPassword); err != nil {
 		respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to reset password: %v", err))
 		return
 	}
@@ -343,6 +370,53 @@ func (u *Users) Me(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, resp)
 }
 
+// resetDexPassword creates a missing account or replaces its password and user
+// ID, then restarts Dex. Moving the factor to the new ID is best effort.
+func (u *Users) resetDexPassword(ctx context.Context, email, password string) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hashing password: %w", err)
+	}
+	userID, err := newDexUserID()
+	if err != nil {
+		return err
+	}
+	cm, err := u.Client.CoreV1().ConfigMaps("dex").Get(ctx, "dex-config", metav1.GetOptions{})
+	if err != nil {
+		return fmt.Errorf("reading Dex config: %w", err)
+	}
+	cfg, err := dexcfg.Load(cm.Data["config.yaml"])
+	if err != nil {
+		return err
+	}
+	previous, found := cfg.ReplaceCredentials(email, string(hash), userID)
+	if !found {
+		return u.addDexUser(ctx, email, password)
+	}
+	if cm.Data["config.yaml"], err = cfg.Marshal(); err != nil {
+		return err
+	}
+	if _, err := u.Client.CoreV1().ConfigMaps("dex").Update(ctx, cm, metav1.UpdateOptions{}); err != nil {
+		return fmt.Errorf("updating Dex config: %w", err)
+	}
+	if u.Factors != nil {
+		// The password is already saved. Return it to the admin even if
+		// the user needs to enroll again.
+		if err := u.Factors.Move(ctx, previous, signinfactor.Account{UserID: userID, Email: email}); err != nil {
+			log.Printf("resetDexPassword: the second factor was not kept: %v", err)
+		}
+	}
+	return u.restartDex(ctx)
+}
+
+func newDexUserID() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", fmt.Errorf("generating user ID: %w", err)
+	}
+	return hex.EncodeToString(raw), nil
+}
+
 // addDexUser adds a static password entry to the Dex ConfigMap.
 func (u *Users) addDexUser(ctx context.Context, email, password string) error {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
@@ -350,9 +424,9 @@ func (u *Users) addDexUser(ctx context.Context, email, password string) error {
 		return fmt.Errorf("hashing password: %w", err)
 	}
 
-	userID := make([]byte, 16)
-	if _, err := rand.Read(userID); err != nil {
-		return fmt.Errorf("generating user ID: %w", err)
+	userID, err := newDexUserID()
+	if err != nil {
+		return err
 	}
 
 	cm, err := u.Client.CoreV1().ConfigMaps("dex").Get(ctx, "dex-config", metav1.GetOptions{})
@@ -374,7 +448,9 @@ func (u *Users) addDexUser(ctx context.Context, email, password string) error {
 	username := strings.Split(email, "@")[0]
 	for _, p := range passwords {
 		if entry, ok := p.(map[string]interface{}); ok {
-			if entry["email"] == email {
+			// Dex treats email addresses that differ only in case as the
+			// same account.
+			if stored, _ := entry["email"].(string); strings.EqualFold(stored, email) {
 				return fmt.Errorf("user %s already exists", email)
 			}
 		}
@@ -384,7 +460,7 @@ func (u *Users) addDexUser(ctx context.Context, email, password string) error {
 		"email":    email,
 		"hash":     string(hash),
 		"username": username,
-		"userID":   hex.EncodeToString(userID),
+		"userID":   userID,
 	}
 	passwords = append(passwords, newEntry)
 	config["staticPasswords"] = passwords
@@ -418,9 +494,12 @@ func (u *Users) removeDexUser(ctx context.Context, email string) error {
 	passwords, _ := config["staticPasswords"].([]interface{})
 	originalCount := len(passwords)
 	var filtered []interface{}
+	var removed []signinfactor.Account
 	for _, p := range passwords {
 		if entry, ok := p.(map[string]interface{}); ok {
 			if entry["email"] == email {
+				userID, _ := entry["userID"].(string)
+				removed = append(removed, signinfactor.Account{UserID: userID, Email: email})
 				log.Printf("removeDexUser: removing entry for %s", email)
 				continue
 			}
@@ -450,6 +529,13 @@ func (u *Users) removeDexUser(ctx context.Context, email string) error {
 	}
 
 	log.Printf("removeDexUser: successfully updated ConfigMap, %d -> %d passwords", originalCount, len(filtered))
+	if u.Factors != nil {
+		for _, account := range removed {
+			if err := u.Factors.Forget(ctx, account); err != nil {
+				log.Printf("removeDexUser: failed to delete the removed account's second factor: %v", err)
+			}
+		}
+	}
 	return u.restartDex(ctx)
 }
 

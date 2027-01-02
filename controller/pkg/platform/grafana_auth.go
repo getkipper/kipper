@@ -44,17 +44,24 @@ type IngressPeer struct {
 	LabelValue string
 }
 
+// orDefault uses Traefik defaults for a missing namespace or an incomplete
+// label pair.
+func (p IngressPeer) orDefault() IngressPeer {
+	if p.Namespace == "" {
+		p.Namespace = TraefikNamespace
+	}
+	if p.LabelKey == "" || p.LabelValue == "" {
+		p.LabelKey, p.LabelValue = defaultIngressLabelKey, defaultIngressLabelVal
+	}
+	return p
+}
+
 // GrafanaNetworkPolicyObject admits traffic to Grafana's container port only
 // from the ingress controller and from Prometheus, each pinned to its
 // namespace and pod labels. In auth-proxy mode any other client that reached
 // the port could claim any identity.
 func GrafanaNetworkPolicyObject(peer IngressPeer) *networkingv1.NetworkPolicy {
-	if peer.Namespace == "" {
-		peer.Namespace = TraefikNamespace
-	}
-	if peer.LabelKey == "" || peer.LabelValue == "" {
-		peer.LabelKey, peer.LabelValue = defaultIngressLabelKey, defaultIngressLabelVal
-	}
+	peer = peer.orDefault()
 	tcp := networkingv1.NetworkPolicyPort{Port: &intstr.IntOrString{Type: intstr.Int, IntVal: grafanaContainerPort}}
 	proto := corev1.ProtocolTCP
 	tcp.Protocol = &proto
