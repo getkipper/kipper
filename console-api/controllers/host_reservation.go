@@ -398,11 +398,12 @@ func resolveRedirectFromHosts(ctx context.Context, reader client.Reader, writer 
 	return accepted, refused, nil
 }
 
-// namespaceServedHosts collects sibling apps' canonical hosts and aliases plus
-// hosts from Ingresses other than this app's main, redirect, and guard
-// Ingresses. Apps in a project can share a host by path, but redirects cover
-// every path. Checking sibling declarations on each pass consistently rejects
-// both sides of a mutual alias conflict so the route condition can explain it.
+// namespaceServedHosts returns hosts that would conflict with a redirect.
+// Apps in a project can share a host by path, but a redirect covers every path.
+// Checking sibling apps' canonical hosts and aliases on every pass lets both
+// apps report a conflicting alias in RouteReady, regardless of which runs first.
+// Ingress rules also count, except for this app's main, redirect, and guard
+// Ingresses and cert-manager's temporary HTTP-01 solver Ingresses.
 func namespaceServedHosts(ctx context.Context, reader client.Reader, app *kipperv1.App, clusterDomain string) (map[string]bool, error) {
 	namespace := app.Namespace
 	served := map[string]bool{}
@@ -434,9 +435,10 @@ func namespaceServedHosts(ctx context.Context, reader client.Reader, app *kipper
 		return nil, fmt.Errorf("listing ingresses in %s: %w", namespace, err)
 	}
 	for i := range ingresses.Items {
-		// The app's own Ingresses may still serve its previous host, which must
-		// remain eligible as an alias during a host change.
-		if isAppRouteIngress(&ingresses.Items[i], app) {
+		// The app's previous host can become an alias while its old Ingress
+		// still exists. A temporary solver must also leave the alias available
+		// during certificate issuance and renewal.
+		if isAppRouteIngress(&ingresses.Items[i], app) || isChallengeSolverIngress(&ingresses.Items[i]) {
 			continue
 		}
 		for _, rule := range ingresses.Items[i].Spec.Rules {
@@ -459,6 +461,14 @@ func isAppRouteIngress(ing *networkingv1.Ingress, app *kipperv1.App) bool {
 		return ownedByWorkload(ing, appOwner(app))
 	}
 	return false
+}
+
+// isChallengeSolverIngress reports whether ing has the HTTP-01 solver label
+// and names a cert-manager Challenge as its controller.
+func isChallengeSolverIngress(ing *networkingv1.Ingress) bool {
+	owner := metav1.GetControllerOf(ing)
+	return ing.Labels["acme.cert-manager.io/http01-solver"] == "true" &&
+		owner != nil && owner.Kind == "Challenge" && strings.HasPrefix(owner.APIVersion, "acme.cert-manager.io/")
 }
 
 // aliasTLSSecretName derives the TLS secret name for a redirectFrom host.

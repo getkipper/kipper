@@ -19,28 +19,26 @@ import (
 	"github.com/getkipper/kipper/controller/pkg/routename"
 )
 
-// Reasons on RouteReady for the app's route name.
 const (
 	reasonRouteNameTaken       = "RouteNameTaken"
 	reasonRouteNamePlatform    = "RouteNameReservedForPlatform"
 	reasonRouteNameShared      = "RouteNameShared"
 	reasonRouteNamePending     = "RouteNamePending"
 	reasonHostUnavailable      = "HostUnavailable"
+	reasonRedirectHostRefused  = "RedirectHostUnavailable"
 	routeNameIndistinguishable = "This name conflicts with another app or service. Choose a different name to create the route."
 	routeNamePlatformReserved  = "This name is reserved for a Kipper component. Choose a different name to create the route."
 )
 
 const (
-	// routeNameTakenRetry is how often a refused route looks again, so it
-	// recovers once its name is free.
 	routeNameTakenRetry = 10 * time.Minute
-	// routeNamePendingRetry is how soon a route waiting for its generation
-	// looks again.
+
 	routeNamePendingRetry = 5 * time.Second
 )
 
-// RefusedRoute returns the refusal message for the current app generation
-// if the app name or route host blocks publication. Otherwise it returns "".
+// RefusedRoute returns the current app generation's refusal message if the
+// app name or primary host blocks publication. It returns "" in all other
+// cases, including when only a redirect host was refused.
 func RefusedRoute(app *kipperv1.App) string {
 	cond := apimeta.FindStatusCondition(app.Status.Conditions, kipperv1.ConditionRouteReady)
 	if cond == nil || cond.Status != metav1.ConditionFalse || cond.ObservedGeneration != app.Generation {
@@ -53,15 +51,18 @@ func RefusedRoute(app *kipperv1.App) string {
 	return ""
 }
 
-// routeNameRetry returns how soon the app's route-name state should be looked
-// at again, or 0 when nothing is waiting.
+// routeNameRetry returns the delay until the next route check, or zero if
+// no retry is needed. Pending name checks retry soon because a closed gate
+// or a race for a name can resolve quickly. A taken name or a refused primary
+// or redirect host gets periodic checks because it can become available
+// without triggering reconciliation.
 func routeNameRetry(app *kipperv1.App) time.Duration {
 	cond := apimeta.FindStatusCondition(app.Status.Conditions, kipperv1.ConditionRouteReady)
 	if cond == nil {
 		return 0
 	}
 	switch cond.Reason {
-	case reasonRouteNameTaken:
+	case reasonRouteNameTaken, reasonHostUnavailable, reasonRedirectHostRefused:
 		return routeNameTakenRetry
 	case reasonRouteNamePending:
 		return routeNamePendingRetry

@@ -1435,9 +1435,13 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	}
 
 	if route == nil || host == "" {
-		// Removing the route or its host deletes its Ingresses while the project
-		// keeps its host claim.
-		return r.deleteOwnedRouteIngresses(ctx, app)
+		// The project keeps its host claim after the Ingresses are removed.
+		// Clear RouteReady so a past refusal stops triggering retries.
+		if err := r.deleteOwnedRouteIngresses(ctx, app); err != nil {
+			return err
+		}
+		apimeta.RemoveStatusCondition(&app.Status.Conditions, kipperv1.ConditionRouteReady)
+		return nil
 	}
 
 	path := "/"
@@ -1510,13 +1514,13 @@ func (r *AppReconciler) reconcileIngress(ctx context.Context, app *kipperv1.App)
 	if len(refused) > 0 {
 		parts := make([]string, len(refused))
 		for i, ref := range refused {
-			parts[i] = fmt.Sprintf("redirectFrom host %q is %s", ref.host, ref.reason)
+			parts[i] = fmt.Sprintf("The redirectFrom host %q is %s.", ref.host, ref.reason)
 		}
 		apimeta.SetStatusCondition(&app.Status.Conditions, metav1.Condition{
 			Type:    kipperv1.ConditionRouteReady,
 			Status:  metav1.ConditionFalse,
-			Reason:  "RedirectHostUnavailable",
-			Message: strings.Join(parts, "; "),
+			Reason:  reasonRedirectHostRefused,
+			Message: strings.Join(parts, " "),
 		})
 	}
 

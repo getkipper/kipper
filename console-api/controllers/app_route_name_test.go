@@ -223,10 +223,12 @@ func TestRouteNameRetry(t *testing.T) {
 		reason string
 		want   time.Duration
 	}{
-		"taken":   {reasonRouteNameTaken, routeNameTakenRetry},
-		"pending": {reasonRouteNamePending, routeNamePendingRetry},
-		"shared":  {reasonRouteNameShared, 0},
-		"other":   {"HostUnavailable", 0},
+		"taken":         {reasonRouteNameTaken, routeNameTakenRetry},
+		"pending":       {reasonRouteNamePending, routeNamePendingRetry},
+		"host":          {reasonHostUnavailable, routeNameTakenRetry},
+		"redirect host": {reasonRedirectHostRefused, routeNameTakenRetry},
+		"shared":        {reasonRouteNameShared, 0},
+		"platform":      {reasonRouteNamePlatform, 0},
 	}
 	for name, tc := range cases {
 		app := namedRoutedApp("web", "shop", 8080)
