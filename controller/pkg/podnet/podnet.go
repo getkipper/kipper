@@ -1,14 +1,8 @@
-// Package podnet decides what a workload's egress policy may except, from the
-// only evidence that settles it: the pod network's address family.
-//
-// Both the tenant egress policy and the build-isolation policy allow public
-// egress through a single IPv4 ipBlock, and both need the same answer to the
-// same question — can a pod here originate traffic the ipBlock cannot describe?
-// Asking it in two places got it wrong in two places: each read the node's own
-// addresses, and every node on ordinary hosting has a public IPv6 address while
-// its pods are IPv4-only. One treated that as a reason to refuse installing
-// isolation at all; the other silently dropped the public-egress rule and cut
-// every tenant workload off from the internet.
+// Package podnet computes IPv4 egress exclusions for tenant workloads, builds,
+// and Grafana. Pod CIDRs determine the address family because a node with a
+// public IPv6 address can still host IPv4-only pods. Inferring the pod network
+// from node addresses previously blocked internet access for all tenant
+// workloads and prevented installation of build isolation on such clusters.
 package podnet
 
 import (
@@ -16,13 +10,12 @@ import (
 	"net"
 )
 
-// internalExcepts are the ranges a workload must never reach on egress: RFC1918
-// covers the default pod (10.42/16) and service (10.43/16) CIDRs so a pod cannot
-// reach another tenant's pods or cluster-internal services; 169.254.0.0/16 blocks
-// the cloud instance-metadata endpoint (IAM credential theft); 100.64.0.0/10 is
-// CGNAT. Node addresses are added on top, because on bare metal — Kipper's
-// primary target — node IPs are public, so the static ranges alone would leave
-// kubelet and the apiserver reachable.
+// RFC 1918 ranges cover the default pod and service networks (10.42.0.0/16
+// and 10.43.0.0/16), keeping other tenants' pods and internal services out
+// of the public rule. The link-local range protects cloud instance credentials
+// at the metadata endpoint. The remaining range covers CGNAT.
+// Bare-metal nodes often have public IPs, so EgressExcepts also excludes
+// individual node addresses to protect the kubelet and API server.
 var internalExcepts = []string{
 	"10.0.0.0/8",
 	"172.16.0.0/12",
@@ -31,26 +24,23 @@ var internalExcepts = []string{
 	"100.64.0.0/10",
 }
 
-// Node is the per-node evidence the decision rests on. Addresses holds the
-// InternalIP and ExternalIP values only; anything else on Node status is not an
-// address a pod could route to.
+// Node supplies the pod CIDRs and node addresses used by [EgressExcepts].
+// Include only InternalIP and ExternalIP values in Addresses.
 type Node struct {
 	Name      string
 	PodCIDRs  []string
 	Addresses []string
 }
 
-// EgressExcepts returns the CIDRs an IPv4 public-egress ipBlock must exclude.
+// EgressExcepts returns a new slice of CIDRs to exclude from a public IPv4
+// ipBlock. After the fixed internal ranges, it lists each node's pod CIDRs
+// followed by its IPv4 addresses as /32s, preserving input order. It skips
+// node addresses that fail [IsIPv4Address].
 //
-// It fails unless every node positively reports IPv4-only pod CIDRs, because a
-// pod holding an IPv6 address escapes an IPv4 ipBlock entirely and a node that
-// has not published its pod CIDRs has told us nothing to rely on. A node's own
-// IPv6 address is a different matter: with an IPv4-only pod network no workload
-// has an IPv6 address to send from, so that address is unreachable from a pod and
-// is left out of the list rather than treated as a reason to refuse.
-//
-// Callers must fail closed on an error — deny external egress, or decline to
-// install — never fall back to an unconstrained policy.
+// An IPv4 ipBlock cannot describe IPv6 traffic. EgressExcepts returns nil
+// and an error if the node list is empty, a node reports no pod CIDRs, or
+// any pod CIDR fails to parse as IPv4. On error, callers must deny public
+// egress or stop installation to avoid allowing unrestricted access.
 func EgressExcepts(nodes []Node) ([]string, error) {
 	if len(nodes) == 0 {
 		return nil, fmt.Errorf("no nodes reported, so the pod address family is unknown")
@@ -58,17 +48,16 @@ func EgressExcepts(nodes []Node) ([]string, error) {
 	excepts := append([]string(nil), internalExcepts...)
 	for _, n := range nodes {
 		if len(n.PodCIDRs) == 0 {
-			return nil, fmt.Errorf("node %s has not published a pod CIDR, so its pod address family is unknown; retry once it is Ready", n.Name)
+			return nil, fmt.Errorf("node %s has not published a pod CIDR, so its pod address family is unknown. Retry when the node is Ready", n.Name)
 		}
 		for _, cidr := range n.PodCIDRs {
 			if !isIPv4CIDR(cidr) {
-				return nil, fmt.Errorf("node %s does not report an IPv4 pod network (%q); an IPv4 ipBlock cannot constrain what its pods can reach", n.Name, cidr)
+				return nil, fmt.Errorf("node %s does not report an IPv4 pod network (%q). An IPv4 ipBlock cannot limit all traffic from its pods", n.Name, cidr)
 			}
+			excepts = append(excepts, cidr)
 		}
 		for _, addr := range n.Addresses {
-			// Only a parseable IPv4 address can go in an IPv4 ipBlock. Skipping
-			// anything else is safe for IPv6 — an IPv4-only pod cannot reach it —
-			// and the pod-CIDR check above is what establishes that.
+			// The pod CIDR check above lets us ignore a node's own IPv6 addresses.
 			if !IsIPv4Address(addr) {
 				continue
 			}
@@ -78,16 +67,15 @@ func EgressExcepts(nodes []Node) ([]string, error) {
 	return excepts, nil
 }
 
-// isIPv4CIDR reports whether s parses as an IPv4 CIDR. Anything unparseable is
-// not positive evidence of an IPv4-only pod network, so it must not pass: the
-// whole point of this package is that only positive evidence permits public
-// egress.
+// isIPv4CIDR requires a valid CIDR because malformed input leaves the
+// pod network's address family unknown.
 func isIPv4CIDR(s string) bool {
 	ip, _, err := net.ParseCIDR(s)
 	return err == nil && ip.To4() != nil
 }
 
-// IsIPv4Address reports whether s parses as IPv4, as required by EgressExcepts.
+// IsIPv4Address reports whether s parses as an IPv4 address, including
+// an IPv4-mapped IPv6 address.
 func IsIPv4Address(s string) bool {
 	ip := net.ParseIP(s)
 	return ip != nil && ip.To4() != nil
