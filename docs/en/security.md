@@ -512,6 +512,35 @@ The public route removes client-supplied identity and authorization headers befo
 
 Grafana trusts these forwarded identity headers, so direct network access must be restricted. Kipper's NetworkPolicy allows the ingress controller and Prometheus pods, selected by namespace and labels, to reach Grafana. The cluster must enforce NetworkPolicies for this protection to work. Kipper applies the policy before submitting the monitoring chart during installation, upgrades, and monitoring enablement. For a custom ingress controller, configure the [ingress controller selector](/en/service-uis#ingress-controller-selector).
 
+A second NetworkPolicy, `grafana-egress`, limits Grafana's outbound connections. It allows access to Prometheus, Loki, cluster DNS, the Kubernetes API, and the public internet. This lets Grafana display dashboards, search logs, and send alerts to internet services such as Slack or an email provider. By default, the policy blocks connections to the internal addresses of your apps and other Kipper components, to the cluster's nodes, to private networks, and to cloud metadata.
+
+If Kipper cannot read the cluster's nodes or verify that the pod network uses only IPv4, it also blocks internet access. Grafana can still query Prometheus and Loki for dashboards and log searches. The Kubernetes API rule allows connections on TCP port 6443 only to IPv4 addresses reported by control plane nodes. Kipper restores both policies if someone changes them.
+
+To let Grafana reach an internal address, such as a chat server in the same cluster, add your own NetworkPolicy in the `monitoring` namespace. This example allows connections on any port to the `chat` app in the `tools-prod` namespace. It selects pods labeled `app: chat`.
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: grafana-to-chat
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: grafana
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tools-prod
+          podSelector:
+            matchLabels:
+              app: chat
+```
+
+In Grafana, use the app's internal address and the port you deployed it on, for example `http://chat.tools-prod:8065`. If the app's public address points to a node IP, Grafana still cannot reach it through that address.
+
 Every request checks cached roles and grants. Requests refresh the cache when it is at least 30 seconds old. If the grant list is malformed or the last successful read is more than one minute old, Grafana access is denied for everyone, including admins.
 
 Use a current kip version when removing and re-adding users. Older versions can leave a monitoring grant attached to an email address, restoring that access if the account is added again.
