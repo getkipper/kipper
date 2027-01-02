@@ -97,7 +97,7 @@ func TestProbingNamesNothingOwnsAnswersConsistently(t *testing.T) {
 
 	for i := 0; i < 100; i++ {
 		name := "ghost-" + strconv.Itoa(i)
-		got, err := r.projectForName(ctx, name)
+		got, _, err := r.projectForName(ctx, name)
 		if err != nil {
 			t.Fatalf("projectForName(%s): %v", name, err)
 		}

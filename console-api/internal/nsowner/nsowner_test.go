@@ -216,3 +216,23 @@ func TestTheOlderRecordAnswersWhenNoClaimNamesTheNamespace(t *testing.T) {
 		t.Error("a namespace the project never recorded was read as held")
 	}
 }
+
+func TestASystemNamespaceNeedsAClaimOnTheObject(t *testing.T) {
+	// Cleanup could delete a replacement system namespace if a name alone sufficed.
+	for name, tc := range map[string]struct {
+		claims []kipperv1.NamespaceClaim
+		want   bool
+	}{
+		"name only":                     {nil, false},
+		"a claim on a former namespace": {[]kipperv1.NamespaceClaim{{Name: "kipper-ai", UID: "former"}}, false},
+		"a claim on this namespace":     {[]kipperv1.NamespaceClaim{{Name: "kipper-ai", UID: "current"}}, true},
+	} {
+		status := kipperv1.ProjectStatus{Namespaces: []string{"kipper-ai"}, NamespaceClaims: tc.claims}
+		if got := HoldsObject(status, "kipper-ai", "current"); got != tc.want {
+			t.Errorf("%s: HoldsObject = %v, want %v", name, got, tc.want)
+		}
+		if got := EverHeld(status, "kipper-ai", "current"); got != tc.want {
+			t.Errorf("%s: EverHeld = %v, want %v", name, got, tc.want)
+		}
+	}
+}

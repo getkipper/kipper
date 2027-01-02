@@ -491,6 +491,10 @@ Two project/environment combinations can resolve to the same namespace name. The
 
 The console API checks project membership before operating with its platform service account. That account can manage Secrets and execute commands in pods across namespaces to support deployment, database tools, and migration. Protect its credentials and administrative access to `kipper-system`.
 
+For system namespaces that no project owns, such as `kipper-system`, `dex`, and `longhorn-system`, cluster admins can view alerts, workload health, and resource usage in the console. No console user, including an admin, can open a terminal, browse files, or read workload secrets there. Those operations require direct Kubernetes permissions for the namespace, which the `cluster-admin` role includes. A project that already owns a reserved namespace keeps its usual access if the project label and namespace UID claim match.
+
+Admins can still manage values stored in system namespaces, such as registry and Git credentials, through Settings. Anyone with monitoring access can view logs from these namespaces in [Grafana](#grafana-access).
+
 Direct Kubernetes access uses the operator’s own Kubernetes role bindings. A kubeconfig identifies the connection and authentication method; its permissions depend on the identity it uses. The server’s k3s admin kubeconfig grants cluster-admin access. See [Team Access](/en/team-access).
 
 ### Grafana access {#grafana-access}

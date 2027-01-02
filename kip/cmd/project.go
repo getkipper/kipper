@@ -810,21 +810,20 @@ func runProjectRemoveEnv(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// refuseNamespaceCollision stops a project whose environments would use a
-// namespace another project already uses.
-//
-// The reconciler refuses to adopt a namespace another project owns, so a
-// collision cannot silently merge two projects. What it cannot do is prevent
-// the second project from being created: it lands, half its namespaces work,
-// and the rest carry a conflict condition. Catching it here means the operator
-// is told before that happens rather than after.
-//
-// It is a check, not a guarantee. A direct kubectl write or two concurrent
-// creates still reach the reconciler, which is where the actual protection is.
+// refuseNamespaceCollision checks for reserved names and competing project
+// declarations before creation. Otherwise, a project can be created with
+// some working environments and others blocked by namespace conflicts.
+// The reconciler enforces ownership even for concurrent creates and direct
+// kubectl writes that bypass this check.
 func refuseNamespaceCollision(ctx context.Context, dynClient dynamic.Interface, projectName string, envs []string) error {
 	wanted := make(map[string]string, len(envs))
 	for _, env := range envs {
-		wanted[projectNamespace(projectName, env)] = env
+		ns := projectNamespace(projectName, env)
+		if platform.IsSystemNamespace(ns) {
+			return fmt.Errorf("environment %q would use namespace %q, which Kipper keeps for its own components.\n"+
+				"    Choose another name for the project or the environment", env, ns)
+		}
+		wanted[ns] = env
 	}
 
 	list, err := dynClient.Resource(manifest.ProjectGVR).List(ctx, metav1.ListOptions{})

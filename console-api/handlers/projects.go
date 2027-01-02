@@ -1618,33 +1618,21 @@ func respondEnvironmentNamespace(w http.ResponseWriter, err error) {
 	respondError(w, http.StatusInternalServerError, "resolving the environment's namespace")
 }
 
-// refuseNamespaceCollision rejects a project whose environments would resolve to
-// a namespace another project already resolves to.
-//
-// Namespace names are not unique across projects: project "shop" with an
-// environment "prod" and project "shop-prod" with a default environment both
-// resolve to "shop-prod". Allowing both to exist means whichever reconciles last
-// owns the namespace, relabels it, and installs its own member RoleBindings
-// there — so two sets of members end up with access to one namespace and to
-// whatever is running in it. The reconciler refuses to adopt a namespace another
-// project claims, which contains the damage; this is what stops the collision
-// being created in the first place.
+// refuseNamespaceCollision rejects unavailable namespaces before writing the
+// project. For example, shop's prod environment and shop-prod's default
+// environment both resolve to shop-prod. Without ownership checks, relabeling
+// it and installing both projects' RoleBindings could expose its workloads
+// to both sets of members. The reconciler also checks for competing claims.
 func (p *Projects) refuseNamespaceCollision(ctx context.Context, projectName string, envs []string) error {
 	wanted := make(map[string]string, len(envs))
 	for _, env := range envs {
 		wanted[controllers.ResolveNamespace(projectName, env)] = env
 	}
 
-	// A namespace that exists and is not this project's stops the request here,
-	// before the Project CR is written. Comparing declarations alone misses it
-	// entirely: a namespace created outside Kipper, or left behind by a deleted
-	// project, is declared by nobody — and the reconciler will refuse to adopt
-	// it, so the environment would be created and never work.
-	//
-	// It is also what stops AddEnvironment copying into it. The assertion before
-	// the copy covers the race; this covers the ordinary case, and covers it
-	// before anything has been changed.
-	for ns := range wanted {
+	// Project declarations miss namespaces created outside Kipper or left
+	// behind by deleted projects. Check ownership before creating an unusable
+	// environment. AddEnvironment checks again before copying to cover races.
+	for ns, env := range wanted {
 		err := namespaceBelongsTo(ctx, p.Client, p.CRClient, ns, projectName)
 		if err == nil {
 			continue
@@ -1653,9 +1641,13 @@ func (p *Projects) refuseNamespaceCollision(ctx context.Context, projectName str
 		if !goerrors.As(err, &foreign) {
 			return err
 		}
-		// A name nothing has taken is the normal case here: the reconciler has
-		// not created the namespace yet. It is the one shape this must allow.
+		// The reconciler creates missing namespaces unless the name is reserved.
 		if foreign.absent {
+			if platform.IsSystemNamespace(ns) {
+				return &namespaceCollisionError{msg: fmt.Sprintf(
+					"environment %q would use namespace %q, which Kipper keeps for its own components. "+
+						"Choose a different project or environment name.", env, ns)}
+			}
 			continue
 		}
 		return foreign
@@ -1678,8 +1670,8 @@ func (p *Projects) refuseNamespaceCollision(ctx context.Context, projectName str
 			ns := controllers.ResolveNamespace(other.Name, env.Name)
 			if env, clash := wanted[ns]; clash {
 				return &namespaceCollisionError{msg: fmt.Sprintf(
-					"environment %q would use namespace %q, which project %q already uses; "+
-						"rename this project or that environment", env, ns, other.Name)}
+					"environment %q would use namespace %q, which project %q already uses. "+
+						"Choose a different project or environment name.", env, ns, other.Name)}
 			}
 		}
 	}
