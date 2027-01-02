@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -432,19 +433,15 @@ func probeHint(host string) string {
 	return "cert-manager may still be issuing its certificate"
 }
 
-// EnsureOperatorAuth converges the API server's OIDC authentication onto
-// exactly dexHosts, maintaining one invariant at every instant: the
-// /etc/hosts pin set is a superset of the authenticator config's issuer
-// hosts. Every trusted issuer's discovery and JWKS fetch therefore stays
-// loopback-bound, and a re-registered old domain can never feed the apiserver
-// foreign JWKS.
+// EnsureOperatorAuth configures the API server to trust exactly the Dex
+// issuers in dexHosts. It requires at least one valid host and treats
+// consecutive duplicates as one host. Other duplicates are invalid.
 //
-// The single ordering — pin-superset, then config, then pin-exact — holds the
-// invariant in both directions. Expanding (staging a new issuer): the pin
-// gains the new host before the config trusts it. Contracting (dropping an
-// old issuer): the config drops it while the pin still covers it, then the
-// pin tightens. Certificate authentication is untouched throughout, so a
-// failure here never severs cluster access.
+// It pins new hosts to loopback in /etc/hosts before trusting them and
+// removes old pins only after confirming the desired configuration is active.
+// This keeps discovery and JWKS requests local so a new owner of an old
+// domain cannot supply signing keys. A failure can leave extra pins in place.
+// Certificate authentication remains available throughout.
 func EnsureOperatorAuth(client CommandRunner, dexHosts ...string) error {
 	if len(dexHosts) == 0 {
 		return fmt.Errorf("no dex hosts given")
@@ -455,16 +452,19 @@ func EnsureOperatorAuth(client CommandRunner, dexHosts ...string) error {
 		}
 	}
 
-	// The anchor the API server will be given for a gateway-fronted issuer, and
-	// the one this function's own probe verifies with. Absent is not an error:
-	// a cluster that only ever served a custom domain has none and needs none.
+	// A domain change can pass the same Dex host as both the old and new host.
+	// The API server requires unique issuer URLs.
+	dexHosts = slices.Compact(slices.Clone(dexHosts))
+
+	// The probe and API server must use the same CA for gateway hosts.
+	// Clusters that have only served custom domains use system roots and
+	// may have no cluster CA file.
 	caPEM, err := readHopCA(client)
 	if err != nil {
 		return err
 	}
 
-	// 1. Pin superset: union the current pin with the requested hosts, so
-	// every host the config is about to trust is already loopback-bound.
+	// Keep existing pins while the API server still trusts the old issuers.
 	current, perr := readPinnedHosts(client)
 	if perr != nil {
 		return perr
@@ -473,9 +473,8 @@ func EnsureOperatorAuth(client CommandRunner, dexHosts ...string) error {
 		return err
 	}
 
-	// 2. Verify discovery through each loopback pin using the API server's
-	// trust roots. Before cutover a new host may still advertise the old issuer,
-	// so the probe requires an issuer field but permits its current value.
+	// Before cutover, a new host may still advertise the old issuer, so the
+	// discovery probe checks for "issuer" without comparing its value.
 	for _, h := range dexHosts {
 		probeCmd, cerr := probeCommand(h, caPEM)
 		if cerr != nil {
@@ -493,13 +492,9 @@ func EnsureOperatorAuth(client CommandRunner, dexHosts ...string) error {
 		}
 	}
 
-	// 3. Config: write and verify only on a real change. The active hash
-	// match proves the running apiserver loaded this exact content.
-	//
-	// The anchor is re-read first: the probes above take up to two minutes, and
-	// installing a config rendered from an anchor that has since been replaced
-	// is how the API server ends up trusting an authority the cluster no longer
-	// serves.
+	// Discovery can take over two minutes per host. If the CA changed during
+	// the probes, a matching hash would confirm trust in the old CA. Recheck
+	// the CA before deciding whether to skip the write.
 	if err := refuseChangedAnchor(client, caPEM); err != nil {
 		return err
 	}
@@ -508,7 +503,13 @@ func EnsureOperatorAuth(client CommandRunner, dexHosts ...string) error {
 	if err != nil {
 		return err
 	}
-	if !active {
+	onDisk, err := client.Run("cat " + authnConfigPath + " 2>/dev/null || true")
+	if err != nil {
+		return fmt.Errorf("reading the authentication config: %w", err)
+	}
+	// The hash identifies the exact bytes the API server loaded. A rejected
+	// update can still be on disk and prevent the next startup.
+	if !active || onDisk != desired {
 		if werr := writeAuthnConfigFenced(client, desired, caPEM); werr != nil {
 			return werr
 		}
@@ -516,12 +517,11 @@ func EnsureOperatorAuth(client CommandRunner, dexHosts ...string) error {
 			`for i in $(seq 1 30); do kubectl get --raw /metrics | grep 'apiserver_authentication_config_controller_last_config_info' | grep -q '%s' && exit 0; sleep 2; done; exit 1`,
 			authncfg.Hash(desired))
 		if _, werr := client.Run(waitCmd); werr != nil {
-			return fmt.Errorf("the API server did not activate the authentication config (OIDC is not active; certificate auth is unaffected): %w", werr)
+			return fmt.Errorf("could not confirm that the API server activated the requested OIDC configuration. Certificate authentication is unaffected: %w", werr)
 		}
 	}
 
-	// 4. Pin exact: tighten the pin to exactly the trusted hosts now that the
-	// config no longer references any dropped host.
+	// It is now safe to remove pins for issuers the API server no longer trusts.
 	return writePinLine(client, unionHosts(dexHosts, nil))
 }
 

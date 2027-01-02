@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"encoding/base64"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/yaml"
+
+	"github.com/getkipper/kipper/controller/pkg/authncfg"
 )
 
 type authnConfigDoc struct {
@@ -430,5 +433,36 @@ func TestNoAnchorContentCanBeInterpretedByTheShell(t *testing.T) {
 	}
 	if written, _ := os.ReadFile(configPath); string(written) != hostileConfig {
 		t.Errorf("config = %q, want it written verbatim", written)
+	}
+}
+
+func TestEnsureOperatorAuthTrustsARepeatedHostOnce(t *testing.T) {
+	// Staging passes the login host twice when a domain change leaves it
+	// unchanged. The API server can reject the duplicate issuer and keep
+	// the previous configuration active.
+	const dexHost = "dex.example.com"
+	once := authncfg.Render("", dexHost)
+	for name, tc := range map[string]struct {
+		onDisk string
+		writes bool
+	}{
+		"already trusted":                {onDisk: once},
+		"a refused configuration stayed": {onDisk: authncfg.Render("", dexHost, dexHost), writes: true},
+		"the file was damaged":           {onDisk: " " + once, writes: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			host := &hostScript{reply: func(cmd string) (string, error) {
+				switch {
+				case strings.Contains(cmd, "last_config_info"):
+					return `apiserver_authentication_config_controller_last_config_info{hash="` + authncfg.Hash(once) + `"} 1`, nil
+				case strings.HasPrefix(cmd, "cat "+authnConfigPath):
+					return tc.onDisk, nil
+				}
+				return "", nil
+			}}
+
+			require.NoError(t, EnsureOperatorAuth(host, dexHost, dexHost))
+			assert.Equal(t, tc.writes, host.sent(base64.StdEncoding.EncodeToString([]byte(once))))
+		})
 	}
 }
