@@ -162,3 +162,19 @@ func TestReplaceCredentialsIgnoresCase(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "newid", acc.UserID)
 }
+
+func TestEntriesThatDifferInCase(t *testing.T) {
+	// Lookups and resets must select the same account even when only the case differs.
+	for asked, want := range map[string]string{
+		"dev@example.com": "first", "Dev@example.com": "second", "DEV@example.com": "second",
+	} {
+		c, err := Load(strings.Replace(fixture, "  username: admin\n", "  username: admin\n- {email: dev@example.com, userID: first, hash: a}\n- {email: Dev@example.com, userID: second, hash: b}\n", 1))
+		require.NoError(t, err)
+		account, _, found := c.LocalAccount(asked)
+		require.True(t, found)
+		assert.Equal(t, want, account.UserID, asked)
+		previous, found := c.ReplaceCredentials(asked, "NEW", "new")
+		require.True(t, found)
+		assert.Equal(t, want, previous.UserID, asked)
+	}
+}

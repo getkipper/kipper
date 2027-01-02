@@ -21,12 +21,16 @@ import (
 )
 
 const (
-	codePagePath    = "/dex/mfa"
-	codeEntryPath   = "/dex/mfa/totp"
-	loginFormPath   = "/dex/auth/local/login"
-	codePageTimeout = 15 * time.Second
-	maxFormLength   = 4 << 10
+	codePagePath  = "/dex/mfa"
+	codeEntryPath = "/dex/mfa/totp"
+	loginFormPath = "/dex/auth/local/login"
+	maxFormLength = 4 << 10
 )
+
+// codePageTimeout bounds sign-in processing. Tests shorten it to simulate timeouts.
+var codePageTimeout = 15 * time.Second
+
+var errSignInRefused = stderrors.New("the accepted code could not be recorded")
 
 var errRepeatedField = stderrors.New("a field appears more than once")
 
@@ -118,6 +122,18 @@ func (p *CodePage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.message(w, http.StatusTooManyRequests, "Too many wrong codes for this account. Sign in again in "+inWords(wait)+".")
 		return
 	}
+	// Another submission may have confirmed or ended this sign-in
+	// while we waited for the lock.
+	request, found, err = p.Handler.SignIn.Dex.FindRequest(ctx, query.Get("req"))
+	if err != nil {
+		log.Printf("twofa: looking up a sign-in: %v", err)
+		p.message(w, http.StatusServiceUnavailable, "We couldn't verify your sign-in. Try again in a moment.")
+		return
+	}
+	if !found || !request.LoggedIn || !request.Local || request.Account != account {
+		p.message(w, http.StatusBadRequest, "This sign-in has expired. Start again from the login page.")
+		return
+	}
 	// Refresh the factor here so device changes take effect immediately.
 	enrolled, err := p.Handler.SignIn.prepareLocked(ctx, account, key)
 	if err != nil {
@@ -137,11 +153,24 @@ func (p *CodePage) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), codePageTimeout)
 		defer cancel()
-		// Count the attempt even if the proxy panics on a disconnected
-		// client.
-		defer func() { p.count(ctx, key, account.Email, status) }()
+		// Dex skips the code check for confirmed requests, so retries must
+		// leave the failure count intact. Defer counting new attempts in
+		// case the proxy panics after the client disconnects.
+		if !request.Confirmed {
+			defer func() { p.count(ctx, key, account.Email, status) }()
+		}
 	}
-	p.forward(ctx, w, r, query, form, &status, func() error { return p.Handler.SignIn.rememberCode(ctx, account, key) })
+	p.forward(ctx, w, r, query, form, &status, func() error {
+		err := p.Handler.SignIn.rememberCode(ctx, account, key, request.Confirmed)
+		if err != nil {
+			// Dex would let this confirmed request continue without another
+			// code. Give cleanup its own deadline in case recording timed out.
+			ending, cancel := context.WithTimeout(context.WithoutCancel(ctx), codePageTimeout)
+			defer cancel()
+			err = stderrors.Join(errSignInRefused, err, p.Handler.SignIn.Dex.EndRequest(ending, query.Get("req")))
+		}
+		return err
+	})
 }
 
 // servePassword allows password retries only for the account already
@@ -251,6 +280,10 @@ func (p *CodePage) forward(ctx context.Context, w http.ResponseWriter, r *http.R
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
 			log.Printf("twofa: passing a sign-in to Dex: %v", err)
+			if stderrors.Is(err, errSignInRefused) {
+				p.message(w, http.StatusBadGateway, "We couldn't finish this sign-in. Start again from the login page and use a new code.")
+				return
+			}
 			var network *net.OpError
 			if stderrors.As(err, &network) && network.Op == "dial" {
 				// A failed connection gives Dex no chance to check the

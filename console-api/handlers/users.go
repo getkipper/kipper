@@ -15,6 +15,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/crypto/bcrypt"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/yaml"
@@ -185,7 +186,9 @@ func (u *Users) Create(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, userResponse{Email: req.Email, Role: req.Role})
 }
 
-// UpdateRole changes a user's role.
+// UpdateRole changes the role for the exact email address. When security alerts
+// are enabled, it includes the affected user and the admins identified before
+// the change as recipients.
 // PUT /api/v1/users/{email}/role
 func (u *Users) UpdateRole(w http.ResponseWriter, r *http.Request) {
 	email, _ := url.PathUnescape(chi.URLParam(r, "email"))
@@ -204,6 +207,9 @@ func (u *Users) UpdateRole(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	if !u.requireStoredSpelling(ctx, w, email, false) {
+		return
+	}
 	previousRole := u.RoleStore.GetRole(email)
 	recipients := u.recipientSnapshot(email)
 	if err := u.RoleStore.SetRole(ctx, email, req.Role); err != nil {
@@ -219,7 +225,10 @@ func (u *Users) UpdateRole(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, userResponse{Email: email, Role: req.Role})
 }
 
-// Delete removes a user from both Dex and the role store.
+// Delete removes the exact email address from Dex and the role store.
+// When session cleanup is configured, it runs before and after removal.
+// If the second pass fails, the account stays deleted and a retry can return
+// 404 if another address differs only in capitalization.
 // DELETE /api/v1/users/{email}
 func (u *Users) Delete(w http.ResponseWriter, r *http.Request) {
 	email, _ := url.PathUnescape(chi.URLParam(r, "email"))
@@ -227,19 +236,16 @@ func (u *Users) Delete(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
+	if !u.requireStoredSpelling(ctx, w, email, false) {
+		return
+	}
 	recipients := u.recipientSnapshot(email)
 	removedRole := u.RoleStore.GetRole(email)
 
-	// Revoke the user's service-UI sessions first, and treat a failure as
-	// fatal to the whole deletion. Record deletion is the authoritative
-	// revocation path, so it must not be downgraded to best effort: if it
-	// were and only Dex + the role were removed, the surviving records would
-	// resurrect the user's old session cookies the moment the same email is
-	// re-added (the role check goes live again). Doing it first means a
-	// failure aborts before anything else changes, and removeDexUser /
-	// RemoveUser are both idempotent, so the admin simply retries. Records
-	// are labeled by an email hash too, so removal (which knows the email,
-	// not the Dex subject) still targets them.
+	// Revoke sessions first because reusing the email would reactivate old
+	// cookies once the role check passes again. The email hash on session
+	// records lets us find them without the Dex subject. If revocation fails,
+	// leave the account intact so the admin can retry safely.
 	if u.UISessions != nil {
 		if err := u.UISessions.DeleteBySubject(ctx, email); err != nil {
 			respondError(w, http.StatusInternalServerError, "failed to revoke user sessions: no account state changed, retry")
@@ -247,19 +253,17 @@ func (u *Users) Delete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Remove from Dex
 	if err := u.removeDexUser(ctx, email); err != nil {
 		respondError(w, http.StatusInternalServerError, fmt.Sprintf("failed to remove from Dex: %v", err))
 		return
 	}
 
-	// Remove from role store
 	if err := u.RoleStore.RemoveUser(ctx, email); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to remove role")
 		return
 	}
 
-	// Revoke sessions created between the first cleanup and role removal.
+	// New sessions can start between the first cleanup and role removal.
 	if u.UISessions != nil {
 		if err := u.UISessions.DeleteBySubject(ctx, email); err != nil {
 			respondError(w, http.StatusInternalServerError, "The user was removed. Try again to end their remaining service sessions.")
@@ -280,7 +284,7 @@ func (u *Users) GrantMonitoring(w http.ResponseWriter, r *http.Request) {
 	u.setMonitoring(w, r, true)
 }
 
-// RevokeMonitoring removes the explicit grant; admins retain access through their role.
+// RevokeMonitoring removes the explicit grant. Admins retain access through their role.
 // DELETE /api/v1/users/{email}/monitoring
 func (u *Users) RevokeMonitoring(w http.ResponseWriter, r *http.Request) {
 	u.setMonitoring(w, r, false)
@@ -292,6 +296,9 @@ func (u *Users) setMonitoring(w http.ResponseWriter, r *http.Request, granted bo
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
+	if !u.requireStoredSpelling(ctx, w, email, false) {
+		return
+	}
 	recipients := u.recipientSnapshot(email)
 	if err := u.RoleStore.SetMonitoring(ctx, email, granted); err != nil {
 		if errors.Is(err, middleware.ErrUnknownUser) {
@@ -304,13 +311,16 @@ func (u *Users) setMonitoring(w http.ResponseWriter, r *http.Request, granted bo
 
 	kind, summary := "user_monitoring_granted", fmt.Sprintf("%s can now see every project's metrics and logs in Grafana", email)
 	if !granted {
-		kind, summary = "user_monitoring_revoked", fmt.Sprintf("Monitoring grant removed for %s; cluster admins retain access", email)
+		kind, summary = "user_monitoring_revoked", fmt.Sprintf("The monitoring grant for %s was removed. Cluster admins retain access.", email)
 	}
 	u.emitUserEvent(r, recipients, kind, summary, security.Field{Key: "user", Value: email})
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ResetPassword generates a new password for a user.
+// ResetPassword returns a generated password after creating or updating the
+// local Dex account and attempting to restart Dex. It revokes service sessions when
+// configured and rejects an address that differs from the local account
+// only in case.
 // POST /api/v1/users/{email}/reset-password
 func (u *Users) ResetPassword(w http.ResponseWriter, r *http.Request) {
 	email, _ := url.PathUnescape(chi.URLParam(r, "email"))
@@ -318,7 +328,6 @@ func (u *Users) ResetPassword(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	// Generate new password
 	passBytes := make([]byte, 12)
 	if _, err := rand.Read(passBytes); err != nil {
 		respondError(w, http.StatusInternalServerError, "failed to generate password")
@@ -326,6 +335,9 @@ func (u *Users) ResetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	newPassword := hex.EncodeToString(passBytes)
 
+	if !u.requireStoredSpelling(ctx, w, email, true) {
+		return
+	}
 	recipients := u.recipientSnapshot(email)
 
 	// Service UI sessions identify users by email, so changing the Dex user
@@ -388,6 +400,10 @@ func (u *Users) resetDexPassword(ctx context.Context, email, password string) er
 	cfg, err := dexcfg.Load(cm.Data["config.yaml"])
 	if err != nil {
 		return err
+	}
+	// A local account may have been created since the first address check.
+	if account, _, found := cfg.LocalAccount(email); found && account.Email != email {
+		return fmt.Errorf("the stored address is %s", account.Email)
 	}
 	previous, found := cfg.ReplaceCredentials(email, string(hash), userID)
 	if !found {
@@ -479,6 +495,50 @@ func (u *Users) addDexUser(ctx context.Context, email, password string) error {
 	return u.restartDex(ctx)
 }
 
+// requireStoredSpelling allows unknown addresses so callers can retry a
+// deletion or create a missing password account. It returns false and writes
+// 404 for a case mismatch or 500 if the account lookup fails.
+//
+// Roles and sessions distinguish email case, so a password account and a
+// single sign-on account can differ only in case. For password resets, an
+// exact role match cannot override a differently cased Dex address.
+func (u *Users) requireStoredSpelling(ctx context.Context, w http.ResponseWriter, email string, reset bool) bool {
+	cm, err := u.Client.CoreV1().ConfigMaps("dex").Get(ctx, "dex-config", metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		respondError(w, http.StatusInternalServerError, "We couldn't read the user account. Nothing changed. Try again.")
+		return false
+	}
+	other := ""
+	if err == nil {
+		cfg, err := dexcfg.Load(cm.Data["config.yaml"])
+		if err != nil {
+			respondError(w, http.StatusInternalServerError, "We couldn't read the user account. Nothing changed.")
+			return false
+		}
+		if account, _, found := cfg.LocalAccount(email); found {
+			if account.Email == email {
+				return true
+			}
+			other = account.Email
+		}
+	}
+	if other == "" || !reset {
+		for name := range u.RoleStore.ListUsers() {
+			if name == email {
+				return true
+			}
+			if strings.EqualFold(name, email) {
+				other = name
+			}
+		}
+	}
+	if other == "" {
+		return true
+	}
+	respondError(w, http.StatusNotFound, fmt.Sprintf("The requested address %s differs only in capitalization from the stored address %s.", email, other))
+	return false
+}
+
 // removeDexUser removes a static password entry from the Dex ConfigMap.
 func (u *Users) removeDexUser(ctx context.Context, email string) error {
 	cm, err := u.Client.CoreV1().ConfigMaps("dex").Get(ctx, "dex-config", metav1.GetOptions{})
@@ -509,11 +569,6 @@ func (u *Users) removeDexUser(ctx context.Context, email string) error {
 
 	if len(filtered) == originalCount {
 		log.Printf("removeDexUser: email %q not found in %d static passwords", email, originalCount)
-		for i, p := range passwords {
-			if entry, ok := p.(map[string]interface{}); ok {
-				log.Printf("  password[%d]: email=%v (type %T)", i, entry["email"], entry["email"])
-			}
-		}
 	}
 
 	config["staticPasswords"] = filtered

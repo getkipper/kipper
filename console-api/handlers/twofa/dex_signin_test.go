@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -24,6 +25,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 
 	"github.com/getkipper/kipper/console-api/internal/apiservertest"
 	"github.com/getkipper/kipper/console-api/internal/dextest"
@@ -70,6 +72,17 @@ func (c codePageTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp := rec.Result()
 	resp.Request = r
 	return resp, nil
+}
+
+// refuseUpdates simulates an API server that stalls on PUT until the request expires.
+type refuseUpdates struct{ next http.RoundTripper }
+
+func (u refuseUpdates) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodPut {
+		<-r.Context().Done()
+		return nil, errors.New("the API server is unavailable")
+	}
+	return u.next.RoundTrip(r)
 }
 
 func newSignIn(t *testing.T, issuer string) *signIn {
@@ -357,7 +370,7 @@ staticPasswords:
 	})
 
 	t.Run("a sign-in stays with the account that started it", func(t *testing.T) {
-		// Forget the last code, so that the test need not wait for the next one.
+		// Reset both stores so the test can reuse the current code without waiting.
 		key, err := userKey(h.SignIn.claims(newcomer))
 		require.NoError(t, err)
 		f, stored, err := h.Store.get(ctx, key)
@@ -395,6 +408,90 @@ staticPasswords:
 		assert.Equal(t, http.StatusForbidden, rec.Code)
 		status, _ := setup(h.RecoverHandler, map[string]string{"code": used})
 		assert.Equal(t, http.StatusBadRequest, status, "the setup page takes recovery codes only")
+	})
+
+	t.Run("sending the same code twice signs in once", func(t *testing.T) {
+		// Reset both stores so the test can reuse the current code without waiting.
+		key, err := userKey(h.SignIn.claims(newcomer))
+		require.NoError(t, err)
+		f, stored, err := h.Store.get(ctx, key)
+		require.NoError(t, err)
+		f.LastCounter = 0
+		require.NoError(t, h.Store.update(ctx, stored, f))
+		require.NoError(t, store.Remove(ctx, newcomer))
+
+		s := newSignInThrough(t, page, dex.Issuer, "local")
+		s.password(newcomer.Email)
+		codeForm, code := s.action, codeNow(deviceSecret(), 1)
+		// Hold the lock to give both submissions time to pass the initial checks.
+		unlock := h.Store.lock(key)
+		statuses := make(chan int, 2)
+		for range 2 {
+			go func() {
+				r := httptest.NewRequest(http.MethodPost, codeForm, strings.NewReader(url.Values{"totp": {code}}.Encode()))
+				r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				rec := httptest.NewRecorder()
+				page.ServeHTTP(rec, r)
+				statuses <- rec.Code
+			}()
+		}
+		time.Sleep(300 * time.Millisecond)
+		unlock()
+		for range 2 {
+			assert.Equal(t, http.StatusSeeOther, <-statuses)
+		}
+
+		h.limiter.recordFailure(key)
+		s.hold = true
+		s.action = codeForm
+		s.code("000000")
+		assert.Len(t, h.limiter.failures[key], 1, "a confirmed sign-in must not clear the failures")
+		h.limiter.forgive(key)
+		s.hold = false
+		s.action = codeForm
+		s.code(code)
+		s.exchange(dex.Issuer)
+
+		t.Setenv(envMinAgeDays, "0")
+		assert.Error(t, h.VerifyStepUp(ctx, h.SignIn.claims(newcomer), code, "migration"), "the code is spent")
+		again := newSignInThrough(t, page, dex.Issuer, "local")
+		again.password(newcomer.Email)
+		again.code(code)
+		assert.Nil(t, again.final, "the code must not start a second sign-in")
+	})
+
+	t.Run("a sign-in whose code could not be recorded has ended", func(t *testing.T) {
+		key, err := userKey(h.SignIn.claims(newcomer))
+		require.NoError(t, err)
+		f, stored, err := h.Store.get(ctx, key)
+		require.NoError(t, err)
+		f.LastCounter = 0
+		require.NoError(t, h.Store.update(ctx, stored, f))
+		require.NoError(t, store.Remove(ctx, newcomer))
+
+		// Cleanup needs a fresh deadline after the update times out.
+		limit := codePageTimeout
+		codePageTimeout = time.Second
+		defer func() { codePageTimeout = limit }()
+		readOnly := rest.CopyConfig(cfg)
+		readOnly.Wrap(func(next http.RoundTripper) http.RoundTripper { return refuseUpdates{next} })
+		failing, err := kubernetes.NewForConfig(readOnly)
+		require.NoError(t, err)
+		broken := NewHandler(&Store{Client: failing}, "example.com", nil)
+		broken.SignIn = &SignIn{Store: broken.Store, Dex: store, Issuer: "example.com", TokenIssuer: dex.Issuer, Required: h.SignIn.Required}
+
+		s := newSignInThrough(t, &CodePage{Handler: broken, Dex: page.Dex, SetupURL: setupURL}, dex.Issuer, "local")
+		s.password(newcomer.Email)
+		codeForm, code := s.action, codeNow(deviceSecret(), 1)
+		s.code(code)
+		require.Equal(t, http.StatusBadGateway, s.status)
+		assert.Contains(t, s.page, "Start again from the login page")
+
+		s.client.Transport = codePageTransport{page}
+		s.action = codeForm
+		s.code(code)
+		assert.Nil(t, s.final, "sending the form again must not finish a refused sign-in")
+		assert.Equal(t, http.StatusBadRequest, s.status)
 	})
 
 	t.Run("wrong codes lock the account, also for the right code", func(t *testing.T) {

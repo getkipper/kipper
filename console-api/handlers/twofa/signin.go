@@ -148,10 +148,11 @@ func (s *SignIn) Forget(ctx context.Context, account signinfactor.Account) error
 	}
 }
 
-// rememberCode saves the time step Dex accepted so the code cannot be reused
-// for another operation or after replacing the Dex factor. The caller must
-// hold the account lock.
-func (s *SignIn) rememberCode(ctx context.Context, account signinfactor.Account, key string) error {
+// rememberCode saves the time step Dex accepted to prevent reuse across
+// operations or after replacing the Dex factor. The counter must advance
+// unless this request was already confirmed and the stored counter matches.
+// The caller must hold the account lock.
+func (s *SignIn) rememberCode(ctx context.Context, account signinfactor.Account, key string, confirmed bool) error {
 	counter, err := s.Dex.LastUsedCounter(ctx, account)
 	if err != nil {
 		return err
@@ -161,6 +162,9 @@ func (s *SignIn) rememberCode(ctx context.Context, account signinfactor.Account,
 		return err
 	}
 	accepted := uint64(max(counter, 0)) //nolint:gosec // not negative
+	if confirmed && accepted == f.LastCounter {
+		return nil
+	}
 	if accepted <= f.LastCounter {
 		return stderrors.New("dex accepted a code without advancing the stored counter")
 	}

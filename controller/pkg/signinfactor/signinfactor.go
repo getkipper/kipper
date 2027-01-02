@@ -223,11 +223,13 @@ func storedFactor(identity *unstructured.Unstructured) (mfaSecret, bool) {
 
 // Request describes a Dex sign-in. LoggedIn means the password or provider has
 // identified the account. Local distinguishes password sign-ins from single
-// sign-on.
+// sign-on. Confirmed means Dex has validated the second factor and will
+// skip the code check on subsequent submissions for this request.
 type Request struct {
-	LoggedIn bool
-	Account  Account
-	Local    bool
+	LoggedIn  bool
+	Account   Account
+	Local     bool
+	Confirmed bool
 }
 
 // FindRequest looks up a Dex sign-in. Invalid and unknown IDs both return
@@ -244,9 +246,20 @@ func (s *Store) FindRequest(ctx context.Context, id string) (request Request, fo
 		return Request{}, false, fmt.Errorf("reading the sign-in request: %w", err)
 	}
 	request.LoggedIn = loggedIn(obj)
+	request.Confirmed, _, _ = unstructured.NestedBool(obj.Object, "mfa_validated")
 	request.Local = stringField(obj, "connectorID") == LocalConnector
 	request.Account = Account{UserID: stringField(obj, "claims", "userID"), Email: stringField(obj, "claims", "email")}
 	return request, true, nil
+}
+
+// EndRequest deletes the Dex request to prevent further sign-in attempts
+// with that ID. It succeeds if the request is already gone.
+func (s *Store) EndRequest(ctx context.Context, id string) error {
+	err := s.Client.Resource(authRequestGVR).Namespace(dexNamespace).Delete(ctx, id, metav1.DeleteOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("ending the sign-in request: %w", err)
+	}
+	return nil
 }
 
 func loggedIn(request *unstructured.Unstructured) bool {

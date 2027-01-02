@@ -228,6 +228,8 @@ PUT /api/v1/settings/slack
 
 The webhook URL is stored as a Kubernetes secret (`kipper-slack` in the `kipper-system` namespace). The console displays a masked version for security.
 
+Kipper connects directly to the webhook without a proxy and rejects private IP addresses. If your chat server runs on an internal network, its webhook must be reachable at a public IP address before Kipper can post to it.
+
 ### What gets sent
 
 When Slack is configured, Kipper posts resource controller alerts with a severity indicator.

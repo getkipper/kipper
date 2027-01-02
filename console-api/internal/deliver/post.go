@@ -26,6 +26,8 @@ var Transport = guardedTransport()
 
 func guardedTransport() http.RoundTripper {
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	// With a proxy, the dialer would check the proxy's IP instead of the webhook's.
+	t.Proxy = nil
 	t.DialContext = netguard.Dialer(postTimeout).DialContext
 	return t
 }
